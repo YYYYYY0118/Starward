@@ -1,6 +1,7 @@
 import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
+import { goalRepository } from '../data/GoalRepository';
 
 const DOMAIN: number = 0x0000;
 const TAG: string = 'GoalKeeper';
@@ -8,6 +9,8 @@ const TAG: string = 'GoalKeeper';
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onCreate');
+    // C2：注入 AbilityContext，使仓库加载/落盘今日打卡状态（持久化）
+    goalRepository.init(this.context);
   }
 
   onDestroy(): void {

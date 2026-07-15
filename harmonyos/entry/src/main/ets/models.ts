@@ -239,7 +239,10 @@ export type ThemeName = 'liquid' | 'warm' | 'dark' | 'paper';
 
 export interface ThemeTokens {
   bgColors: [ResourceColor, number][]; // 背景径向晕染（从中心到边缘）
-  cardBg: string;               // 卡片/输入区底色
+  cardBg: string;               // 卡片/输入区底色（liquid 下 transparent，仅作兜底；玻璃感由 cardGrad 渐变提供）
+  cardBlurStyle: BlurStyle;      // 卡片玻璃材质：liquid/warm/dark/paper 均 NONE（Mate X5 上 app 内系统模糊路径不可用，玻璃改视觉模拟）
+  cardGrad: [ResourceColor, number][]; // 卡片玻璃渐变（liquid 折射高光，其余主题纯色等效）
+  sheetBg: string;               // 底部详情 Sheet 不透明底色（星图页目标详情 Sheet 不用玻璃，需不透明）
   textPrimary: string;          // 主文字
   textSecondary: string;        // 次文字
   textTertiary: string;         // 弱文字
@@ -252,6 +255,7 @@ export interface ThemeTokens {
   sendGrad: [ResourceColor, number][]; // 发送按钮渐变（180deg 用 colors）
   sendText: string;             // 发送按钮文字色
   inputAreaBg: ResourceColor;   // 输入区外层半透明背景
+  inputAreaGrad: [ResourceColor, number][]; // 输入区玻璃渐变（liquid 折射高光，其余主题纯色等效）
 }
 
 // 跨主题通用视觉令牌（不随主题变化，集中收口"反复微调"的视觉常量）
@@ -299,6 +303,9 @@ export function themeTokens(t: string): ThemeTokens {
       return {
         bgColors: [['#FCEFE3', 0.0], ['#FBE6DE', 0.4], ['#FBF4E6', 0.72], ['#FCF8F2', 1.0]],
         cardBg: '#FFFFFF',
+        cardBlurStyle: BlurStyle.NONE,
+        cardGrad: [['#FFFFFF', 0.0], ['#FFFFFF', 1.0]],
+        sheetBg: '#FFFFFF',
         textPrimary: '#1D1D1F',
         textSecondary: '#6E6E73',
         textTertiary: '#86868B',
@@ -310,12 +317,16 @@ export function themeTokens(t: string): ThemeTokens {
         inputPh: '#8d7a5e',
         sendGrad: [['#8a5c10', 0.0], ['#8a5c10', 1.0]],
         sendText: '#fdf6e8',
-        inputAreaBg: 'rgba(255,253,246,0.55)'
+        inputAreaBg: 'rgba(255,253,246,0.55)',
+        inputAreaGrad: [['rgba(255,253,246,0.55)', 0.0], ['rgba(255,253,246,0.55)', 1.0]]
       };
     case 'dark': // 暗黑：深蓝灰 + 微光
       return {
         bgColors: [['#2A2A3E', 0.0], ['#1F1F30', 0.45], ['#16161F', 0.8], ['#0F0F16', 1.0]],
         cardBg: '#1C1C28',
+        cardBlurStyle: BlurStyle.NONE,
+        cardGrad: [['#1C1C28', 0.0], ['#1C1C28', 1.0]],
+        sheetBg: '#1C1C28',
         textPrimary: '#F2F2F7',
         textSecondary: '#AEAEB2',
         textTertiary: '#8E8E93',
@@ -327,12 +338,16 @@ export function themeTokens(t: string): ThemeTokens {
         inputPh: '#8a7c62',
         sendGrad: [['#e9b64d', 0.0], ['#c08a1e', 1.0]],
         sendText: '#241a06',
-        inputAreaBg: 'rgba(28,28,40,0.6)'
+        inputAreaBg: 'rgba(28,28,40,0.6)',
+        inputAreaGrad: [['rgba(28,28,40,0.6)', 0.0], ['rgba(28,28,40,0.6)', 1.0]]
       };
     case 'paper': // 精致纸本：米白纸感，几乎纯色
       return {
         bgColors: [['#FBF7EF', 0.0], ['#F7F1E6', 0.4], ['#FDFBF6', 0.72], ['#FBF8F1', 1.0]],
         cardBg: '#FFFFFF',
+        cardBlurStyle: BlurStyle.NONE,
+        cardGrad: [['#FFFFFF', 0.0], ['#FFFFFF', 1.0]],
+        sheetBg: '#FFFFFF',
         textPrimary: '#2B2620',
         textSecondary: '#7A7066',
         textTertiary: '#9A9088',
@@ -344,12 +359,16 @@ export function themeTokens(t: string): ThemeTokens {
         inputPh: '#98876d',
         sendGrad: [['#c8922e', 0.0], ['#a9720f', 1.0]],
         sendText: '#fdf6e8',
-        inputAreaBg: 'rgba(255,253,246,0.55)'
+        inputAreaBg: 'rgba(255,253,246,0.55)',
+        inputAreaGrad: [['rgba(255,253,246,0.55)', 0.0], ['rgba(255,253,246,0.55)', 1.0]]
       };
     default: // liquid 液态玻璃：淡紫蓝绿极光
       return {
-        bgColors: [['#F4EEFB', 0.0], ['#EEF6FD', 0.4], ['#F3FAF4', 0.72], ['#FAFAFC', 1.0]],
-        cardBg: '#FFFFFF',
+        bgColors: [['#00000000', 0.0], ['#00000000', 0.4], ['#00000000', 0.72], ['#00000000', 1.0]],
+        cardBg: 'transparent',
+        cardBlurStyle: BlurStyle.NONE,
+        cardGrad: [['rgba(255,255,255,0.6)', 0.0], ['rgba(255,255,255,0.34)', 0.5], ['rgba(255,255,255,0.18)', 1.0]],
+        sheetBg: '#FFFFFF',
         textPrimary: '#1D1D1F',
         textSecondary: '#6E6E73',
         textTertiary: '#86868B',
@@ -357,11 +376,12 @@ export function themeTokens(t: string): ThemeTokens {
         pageBg: '#FAFAFC',
         isDark: false,
         inputBg: 'rgba(255,255,255,0.5)',
-        inputBorder: 'rgba(0,0,0,0.12)',
+        inputBorder: 'rgba(255,255,255,0.6)',
         inputPh: '#8a8a92',
         sendGrad: [['#1d1d1f', 0.0], ['#1d1d1f', 1.0]],
         sendText: '#ffffff',
-        inputAreaBg: 'rgba(255,255,255,0.55)'
+        inputAreaBg: 'transparent',
+        inputAreaGrad: [['rgba(255,255,255,0.6)', 0.0], ['rgba(255,255,255,0.34)', 0.5], ['rgba(255,255,255,0.18)', 1.0]]
       };
   }
 }

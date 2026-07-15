@@ -1,34 +1,7 @@
 // 长期目标详情 Sheet（底部上拉弹窗）。由 BoardPage 配合 BottomSheet 使用，
 // 自身负责 70% 高度、顶部圆角与上滑过渡；关闭通过 @Link show 反写。
 import { Goal, Milestone, MilestoneStatus, themeTokens, uiTokens } from '../models';
-
-// 里程碑状态点颜色
-function milestoneColor(s: MilestoneStatus): string {
-  if (s === 'done') {
-    return '#57A64B';
-  }
-  if (s === 'active') {
-    return '#2F6FE4';
-  }
-  if (s === 'paused') {
-    return '#E0443E';
-  }
-  return '#C7C7CC';
-}
-
-// 里程碑状态文案
-function milestoneLabel(s: MilestoneStatus): string {
-  if (s === 'done') {
-    return '已完成';
-  }
-  if (s === 'active') {
-    return '进行中';
-  }
-  if (s === 'paused') {
-    return '已停滞';
-  }
-  return '未开始';
-}
+import { milestoneColor, milestoneLabel, ACCENT_WARN, SUCCESS_GREEN, SUCCESS_BG } from '../utils/goalLogic';
 
 @Component
 export struct LongGoalDetailSheet {
@@ -65,7 +38,7 @@ export struct LongGoalDetailSheet {
           // 类型标签
           Text('长期目标')
             .fontSize(12)
-            .fontColor('#E6A53C')
+            .fontColor(ACCENT_WARN)
             .alignSelf(ItemAlign.Start)
 
           // 标题
@@ -113,7 +86,7 @@ export struct LongGoalDetailSheet {
                     if (m.note) {
                       Text(`${milestoneLabel(m.status)} · ${m.note}`)
                         .fontSize(12)
-                        .fontColor(m.status === 'active' ? '#E6A53C' : themeTokens(this.theme).textTertiary)
+                        .fontColor(m.status === 'active' ? ACCENT_WARN : themeTokens(this.theme).textTertiary)
                     }
                   }
                   .layoutWeight(1)
@@ -149,16 +122,16 @@ export struct LongGoalDetailSheet {
             Column({ space: 6 }) {
               Text('AI 可行性评估')
                 .fontSize(12)
-                .fontColor('#57A64B')
+                .fontColor(SUCCESS_GREEN)
                 .alignSelf(ItemAlign.Start)
               Text(this.goal.aiAssessment)
                 .fontSize(14)
-                .fontColor('#57A64B')
+                .fontColor(SUCCESS_GREEN)
                 .alignSelf(ItemAlign.Start)
             }
             .width('100%')
             .padding(12)
-            .backgroundColor('rgba(87,166,75,0.08)')
+            .backgroundColor(SUCCESS_BG)
             .borderRadius(12)
             .alignItems(HorizontalAlign.Start)
           }
@@ -182,8 +155,8 @@ export struct LongGoalDetailSheet {
     }
     .width('100%')
     .height('70%')
-    .backgroundColor(themeTokens(this.theme).cardBg)
-    .borderRadius({ topLeft: 24, topRight: 24 })
+    .backgroundColor(themeTokens(this.theme).sheetBg)
+    .borderRadius({ topLeft: uiTokens.sheetRadius, topRight: uiTokens.sheetRadius })
     .hitTestBehavior(HitTestMode.Block)
     .transition(TransitionEffect.translate({ y: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }))
   }

@@ -1,6 +1,7 @@
 // 短期目标详情 Sheet（底部上拉弹窗）。由 BoardPage 配合 BottomSheet 使用，
 // 自身负责 70% 高度、顶部圆角与上滑过渡；关闭通过 @Link show 反写。
 import { Goal, themeTokens, uiTokens } from '../models';
+import { ACCENT_WARN, SUCCESS_GREEN, SUCCESS_BG } from '../utils/goalLogic';
 
 @Component
 export struct ShortGoalDetailSheet {
@@ -30,7 +31,7 @@ export struct ShortGoalDetailSheet {
             Column({ space: 4 }) {
               Text('短期冲刺')
                 .fontSize(12)
-                .fontColor('#E6A53C')
+                .fontColor(ACCENT_WARN)
               Text(this.goal.title)
                 .fontSize(24)
                 .fontWeight(FontWeight.Medium)
@@ -79,16 +80,16 @@ export struct ShortGoalDetailSheet {
           Column({ space: 8 }) {
             Text('AI 可行性评估')
               .fontSize(12)
-              .fontColor('#57A64B')
+              .fontColor(SUCCESS_GREEN)
               .alignSelf(ItemAlign.Start)
             Text(this.goal.aiAssessment ?? '-')
               .fontSize(14)
-              .fontColor('#57A64B')
+              .fontColor(SUCCESS_GREEN)
               .alignSelf(ItemAlign.Start)
           }
           .width('100%')
           .padding(12)
-          .backgroundColor('rgba(87,166,75,0.08)')
+          .backgroundColor(SUCCESS_BG)
           .borderRadius(12)
           .alignItems(HorizontalAlign.Start)
 
@@ -99,7 +100,7 @@ export struct ShortGoalDetailSheet {
               .fontColor(themeTokens(this.theme).textTertiary)
             Text('模拟按时完成')
               .fontSize(12)
-              .fontColor('#E6A53C')
+              .fontColor(ACCENT_WARN)
           }
           .width('100%')
           .justifyContent(FlexAlign.SpaceBetween)
@@ -117,8 +118,8 @@ export struct ShortGoalDetailSheet {
     }
     .width('100%')
     .height('70%')
-    .backgroundColor(themeTokens(this.theme).cardBg)
-    .borderRadius({ topLeft: 24, topRight: 24 })
+    .backgroundColor(themeTokens(this.theme).sheetBg)
+    .borderRadius({ topLeft: uiTokens.sheetRadius, topRight: uiTokens.sheetRadius })
     .hitTestBehavior(HitTestMode.Block)
     .transition(TransitionEffect.translate({ y: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }))
   }

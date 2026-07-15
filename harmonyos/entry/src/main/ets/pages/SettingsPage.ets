@@ -210,7 +210,7 @@ export struct SettingsPage {
             .fontColor(themeTokens(this.theme).textPrimary)
             .alignSelf(ItemAlign.Start)
           Row({ space: 8 }) {
-            ForEach(goalRepository.reminderOptions, (t: string) => {
+            ForEach(goalRepository.getReminderOptions().slice(), (t: string) => {
               this.timeButton(t);
             }, (t: string) => t)
           }
@@ -221,7 +221,7 @@ export struct SettingsPage {
         // 星徽册 / 关于 / 隐私（合并卡片）
         AppCard({ pad: 0 }) {
         Column({ space: 0 }) {
-          EntryRow({ title: '星徽册', rightText: `${goalRepository.allBadges.length} 枚`, onClickRow: () => this.showTodo('星徽册') })
+          EntryRow({ title: '星徽册', rightText: `${goalRepository.getAllBadges().length} 枚`, onClickRow: () => this.showTodo('星徽册') })
 
           Divider()
             .strokeWidth(uiTokens.dividerWidth)
@@ -249,5 +249,7 @@ export struct SettingsPage {
       radius: '90%',
       colors: themeTokens(this.theme).bgColors
     })
+    .backgroundImage(this.theme === 'liquid' ? $r('app.media.glass_bg') : $r('app.media.transparent'))
+    .backgroundImageSize(ImageSize.Cover)
   }
 }

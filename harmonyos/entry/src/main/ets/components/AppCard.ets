@@ -16,7 +16,11 @@ export struct AppCard {
     }
     .width('100%')
     .padding(this.pad)
-    .backgroundColor(themeTokens(this.theme).cardBg)
-    .borderRadius(this.radius);
+    .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
+    .borderRadius(this.radius)
+    .border({
+      width: this.theme === 'liquid' ? 1 : 0,
+      color: this.theme === 'liquid' ? 'rgba(255,255,255,0.55)' : '#00000000'
+    });
   }
 }

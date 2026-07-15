@@ -15,16 +15,7 @@ import { goalRepository } from '../data/GoalRepository';
 import { BottomSheet } from '../components/BottomSheet';
 import { LongGoalDetailSheet } from '../sheets/LongGoalDetailSheet';
 import { ShortGoalDetailSheet } from '../sheets/ShortGoalDetailSheet';
-// 健康色：直接返回十六进制（与 color.json 一致；$r 不能用于模块级函数，见 ArkTS 避坑）
-function healthColor(h: Health): string {
-  if (h === 'green') {
-    return '#57A64B';
-  }
-  if (h === 'yellow') {
-    return '#E6A53C';
-  }
-  return '#E0443E';
-}
+import { healthColor, formatDueDays, PREVIEW_GOAL_COUNT, ACCENT_WARN } from '../utils/goalLogic';
 
 // 星系装饰小星（显式类型，规避 arkts-no-untyped-obj-literals / arkts-no-noninferrable-arr-literals）
 interface DecorStar {
@@ -58,10 +49,10 @@ function longCardSubtitle(g: Goal): string {
 
 @Component
 export struct BoardPage {
-  @State longCount: number = goalRepository.goals.filter((g: Goal) => g.type === 'long').length;
-  @State shortCount: number = goalRepository.goals.filter((g: Goal) => g.type === 'short').length;
-  @State totalStardust: number = goalRepository.goals.reduce((sum: number, g: Goal) => sum + (g.stardust ?? 0), 0);
-  @State alertCount: number = goalRepository.alerts.length;
+  @State longCount: number = goalRepository.getGoals().filter((g: Goal) => g.type === 'long').length;
+  @State shortCount: number = goalRepository.getGoals().filter((g: Goal) => g.type === 'short').length;
+  @State totalStardust: number = goalRepository.getGoals().reduce((sum: number, g: Goal) => sum + (g.stardust ?? 0), 0);
+  @State alertCount: number = goalRepository.getAlerts().length;
   @State showDetail: boolean = false;
   @State selectedGoal: Goal = {} as Goal;
   @State showShortDetail: boolean = false;
@@ -162,7 +153,7 @@ export struct BoardPage {
 
     // 节点布局：仅展示两个计划，分布在北极星下方的半圆（左右+下边），带确定性随机抖动避免重绘乱跳
     // canvas 的 y 轴向下，极角 φ∈[0,π] 时 sin(φ)>0 即落在北极星正下方，cos(φ) 决定左右
-    const allGoals = goalRepository.goals.slice(0, 2);
+    const allGoals = goalRepository.getGoals().slice(0, PREVIEW_GOAL_COUNT);
     const n = allGoals.length;
     const baseOrbitR = Math.min(w, h) * 0.46;
     const angleArr: number[] = [];
@@ -333,7 +324,7 @@ export struct BoardPage {
           // 长期目标区
           this.sectionTitle('长期目标', this.longCount)
           Column({ space: uiTokens.listSpace }) {
-            ForEach(goalRepository.goals.filter((g: Goal) => g.type === 'long'), (g: Goal) => {
+            ForEach(goalRepository.getGoals().filter((g: Goal) => g.type === 'long'), (g: Goal) => {
               LongGoalCard({
                 goal: g,
                 onTap: () => this.openDetail(g)
@@ -346,7 +337,7 @@ export struct BoardPage {
           // 短期冲刺区
           this.sectionTitle('短期冲刺', this.shortCount)
           Column({ space: uiTokens.listSpace }) {
-            ForEach(goalRepository.goals.filter((g: Goal) => g.type === 'short'), (g: Goal) => {
+            ForEach(goalRepository.getGoals().filter((g: Goal) => g.type === 'short'), (g: Goal) => {
               ShortGoalCard({
                 goal: g,
                 onTap: () => this.openShortDetail(g)
@@ -361,14 +352,14 @@ export struct BoardPage {
             Column({ space: uiTokens.listSpace }) {
               // 标题行：标题 + 展开/收起
               Row() {
-                Text(`候航区 · ${goalRepository.parkItems.length}`)
+                Text(`候航区 · ${goalRepository.getParkItems().length}`)
                   .fontSize(16)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(themeTokens(this.theme).textPrimary)
                   .layoutWeight(1)
                 Text(this.hangarExpanded ? '收起 ▲' : '展开 ▼')
                   .fontSize(14)
-                  .fontColor('#E6A53C')
+                  .fontColor(ACCENT_WARN)
               }
               .width('100%')
               .onClick(() => this.hangarExpanded = !this.hangarExpanded)
@@ -376,7 +367,7 @@ export struct BoardPage {
               // 展开时列出项目
               if (this.hangarExpanded) {
                 Column({ space: 10 }) {
-                  ForEach(goalRepository.parkItems, (p: ParkItem) => {
+                  ForEach(goalRepository.getParkItems().slice(), (p: ParkItem) => {
                     Row({ space: 8 }) {
                       Text('·')
                         .fontSize(20)
@@ -395,7 +386,7 @@ export struct BoardPage {
             }
             .width('100%')
             .padding(16)
-            .backgroundColor(themeTokens(this.theme).cardBg)
+            .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
             .borderRadius(uiTokens.cardRadius)
             .border({
               width: 0.5,
@@ -412,11 +403,13 @@ export struct BoardPage {
       }
       .width('100%')
       .height('100%')
-      .radialGradient({
-        center: ['38%', '26%'],
-        radius: '90%',
-        colors: themeTokens(this.theme).bgColors
-      })
+    .radialGradient({
+      center: ['38%', '26%'],
+      radius: '90%',
+      colors: themeTokens(this.theme).bgColors
+    })
+    .backgroundImage(this.theme === 'liquid' ? $r('app.media.glass_bg') : $r('app.media.transparent'))
+    .backgroundImageSize(ImageSize.Cover)
 
       // 长期目标详情 Sheet（底部弹窗，蒙层由 BottomSheet 统一处理）
       BottomSheet({ show: $showDetail }) {
@@ -488,7 +481,7 @@ struct LongGoalCard {
     }
     .width('100%')
     .padding(16)
-    .backgroundColor(themeTokens(this.theme).cardBg)
+    .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
     .borderRadius(uiTokens.cardRadius)
     .onClick(() => {
       if (this.onTap) {
@@ -536,7 +529,7 @@ struct ShortGoalCard {
           .layoutWeight(1)
         Row({ space: 4 }) {
           if (this.goal.dueDays !== undefined) {
-            Text(`D-${this.goal.dueDays}`)
+            Text(formatDueDays(this.goal.dueDays))
               .fontSize(13)
               .fontColor($r('app.color.countdown_text'))
               .padding({ left: 8, right: 8, top: 3, bottom: 3 })
@@ -572,7 +565,7 @@ struct ShortGoalCard {
     }
     .width('100%')
     .padding(16)
-    .backgroundColor(themeTokens(this.theme).cardBg)
+    .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
     .borderRadius(uiTokens.cardRadius)
     .onClick(() => {
       if (this.onTap) {

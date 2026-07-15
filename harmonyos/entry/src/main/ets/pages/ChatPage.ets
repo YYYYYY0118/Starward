@@ -1,32 +1,9 @@
 // 对话页（F1 创建 / F2 打开即达 / F4 纠偏 / 周检视 的统一入口，对齐手机版 2a/2c/2d/2e）
 import { ChatMessage, DraftStep, themeTokens, uiTokens, Goal, Health, TodayStatus, TodayTask } from '../models';
+import { healthColor, capsuleHealthColor, goalStatusText, formatDueDays, SUCCESS_GREEN } from '../utils/goalLogic';
 import { goalRepository } from '../data/GoalRepository';
-import { KeyboardAvoidMode } from '@kit.ArkUI';
+import { KeyboardAvoidMode, window } from '@kit.ArkUI';
 
-// 健康色：返回十六进制（与 color.json 一致；$r 不能用于模块级函数）
-function healthColor(h: Health): string {
-  if (h === 'green') {
-    return '#57A64B';
-  }
-  if (h === 'yellow') {
-    return '#E6A53C';
-  }
-  return '#E0443E';
-}
-
-// 计划状态文案：每个 goal 生成一条轮播文案（精简，避免过长；超长由卡片内跑马灯滚动）
-function goalStatusText(g: Goal): string {
-  if (g.health === 'red') {
-    return `「${g.title}」已停滞，需要介入 · 和 AI 聊聊`;
-  }
-  if (g.health === 'yellow') {
-    return `「${g.title}」进度偏慢`;
-  }
-  if (g.type === 'short' && g.streakDays !== undefined && g.streakDays > 0) {
-    return `「${g.title}」连续 ${g.streakDays} 天`;
-  }
-  return `「${g.title}」进度 ${g.progress}%`;
-}
 
 // 主题材质中文映射 + 颜色圆点
 function themeLabel(t: string): string {
@@ -51,21 +28,48 @@ function themeDot(t: string): string {
 export struct ChatPage {
   @State messages: ChatMessage[] = [];
   @State input: string = '';
+  @State inputBottom: number = 12; // 输入区底部 margin(vp)：键盘弹起时动态顶到键盘上方，收起为 12
   @StorageLink('theme')
   theme: string = 'liquid';
   @State dateTimeStr: string = '';
   @State statusIndex: number = 0;
   @State checkInIndex: number = 0; // 今日打卡卡片当前展示的计划索引
-  @State todayStatusMap: Map<string, TodayStatus> = new Map(); // 每个计划今日打卡状态
+  @State checkInTick: number = 0; // C2：打卡状态迁入仓库后，用 tick 作为响应式刷新信号（源真相在 goalRepository）
+  private checkInUnsub: (() => void) | null = null; // C2：仓库订阅注销句柄
   private dateTimer: number = -1;
   private statusTimer: number = -1;
+  private keyboardHandler: (height: number) => void = () => {};
+  private mainWindow: window.Window | null = null;
+  private navSafeHeight: number = 0; // 底部导航手势条安全区高度(vp)，键盘高度含此区，需扣除
+  private static readonly TAB_BAR_H: number = 50; // Index TabBar 内容高(vp)，输入区在其上方须一并扣除
 
   aboutToAppear(): void {
-    // 键盘弹起时页面 RESIZE（高度收缩）而非 OFFSET（整页上顶），顶部内容保持不动
-    this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
+    // 接管键盘避让：关闭系统自动避让（NONE），由页面监听键盘高度动态把底部输入区顶到键盘上方，
+    // 避免系统 OFFSET/RESIZE 把底部 TabBar 固定底栏一起上移后压住输入区
+    this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.NONE);
+    this.keyboardHandler = (height: number): void => {
+      // keyboardHeightChange 回调 height 单位是 px，须 px2vp 换算成 vp（否则高密度屏放大数倍，输入框飞到页顶）；
+      // 输入区在 TabContent 内容区底部（已在 TabBar 之上），键盘高度从屏幕最底算，故再扣 TabBar(50vp)+底部安全区
+      const raw: number = height > 0 ? px2vp(height) - ChatPage.TAB_BAR_H - this.navSafeHeight : 12;
+      const target: number = raw > 12 ? raw : 12;
+      // 平滑过渡，避免直接赋值造成的跳动
+      this.getUIContext().animateTo({ duration: 250, curve: Curve.EaseOut }, () => {
+        this.inputBottom = target;
+      });
+    };
+    window.getLastWindow(getContext(this)).then((win: window.Window) => {
+      this.mainWindow = win;
+      const area: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
+      this.navSafeHeight = px2vp(area.bottomRect.height);
+      win.on('keyboardHeightChange', this.keyboardHandler);
+    });
     this.updateTime();
     this.dateTimer = setInterval(() => this.updateTime(), 60000);
     this.statusTimer = setInterval(() => this.rotateStatus(), 3000);
+    // C2：订阅仓库打卡变更，触发本页重渲染（仓库为单例源真相，切 Tab 不再丢失状态）
+    this.checkInUnsub = goalRepository.subscribe(() => {
+      this.checkInTick++; // 作为响应式信号；currentTodayStatus 读取时依赖此值
+    });
   }
 
   aboutToDisappear(): void {
@@ -77,35 +81,46 @@ export struct ChatPage {
       clearInterval(this.statusTimer);
       this.statusTimer = -1;
     }
+    if (this.mainWindow) {
+      this.mainWindow.off('keyboardHeightChange', this.keyboardHandler);
+      this.mainWindow = null;
+    }
+    if (this.checkInUnsub) {
+      this.checkInUnsub();
+      this.checkInUnsub = null;
+    }
   }
 
   rotateStatus(): void {
-    this.statusIndex = (this.statusIndex + 1) % goalRepository.goals.length;
+    this.statusIndex = (this.statusIndex + 1) % goalRepository.getGoals().length;
   }
 
   // 上下滑动切换今日打卡卡片
   swipeCheckIn(dir: number): void {
     const next: number = this.checkInIndex + dir;
-    if (next >= 0 && next < goalRepository.goals.length) {
+    if (next >= 0 && next < goalRepository.getGoals().length) {
       this.checkInIndex = next;
     }
   }
 
-  // 读取某计划的今日打卡状态
+  // 读取某计划的今日打卡状态（源真相在仓库；checkInTick 仅用于建立响应式依赖）
   currentTodayStatus(gid: string): TodayStatus {
-    return this.todayStatusMap.has(gid) ? (this.todayStatusMap.get(gid) as TodayStatus) : 'none';
+    // 依赖 checkInTick：仓库经 subscribe 刷新 tick 后，本页重渲染并从此重读仓库
+    if (this.checkInTick < 0) {
+      return 'none';
+    }
+    return goalRepository.getTodayStatus(gid);
   }
 
-  // 设置今日打卡状态
+  // 设置今日打卡状态：写入仓库（仓库负责持久化 + 经 subscribe 通知本页刷新）
   setTodayStatus(gid: string, status: TodayStatus): void {
-    this.todayStatusMap.set(gid, status);
-    this.todayStatusMap = new Map(this.todayStatusMap); // 触发响应式刷新
+    goalRepository.setTodayStatus(gid, status);
   }
 
   // 当前打卡计划（注意：用方法而非 getter——ArkUI @Builder 内访问自定义 getter 首帧会返回
   // undefined 导致闪退；方法调用稳定。checkInIndex 变化仍响应式，因方法内读取 @State）
   getCheckInGoal(): Goal {
-    return goalRepository.goals[this.checkInIndex] ?? goalRepository.goals[0];
+    return goalRepository.getGoals()[this.checkInIndex] ?? goalRepository.getGoals()[0];
   }
 
   // 当前打卡计划的今日任务
@@ -148,7 +163,7 @@ export struct ChatPage {
           .fontColor('#B8A47D')
         Text(`连续 ${this.getCheckInTask()?.streakDays ?? 0} 天`)
           .fontSize(12)
-          .fontColor('#57A64B')
+          .fontColor(SUCCESS_GREEN)
       }
       .width('100%')
 
@@ -210,8 +225,8 @@ export struct ChatPage {
     }
     .width('100%')
     .padding({ left: 20, right: 20, top: 18, bottom: 18 })
-    .backgroundColor(themeTokens(this.theme).cardBg)
-    .borderRadius(20)
+      .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
+      .borderRadius(20)
     .border({ width: 1, color: themeTokens(this.theme).isDark ? 'rgba(255,255,255,0.12)' : '#E1E5EC' })
     .gesture(
       SwipeGesture({ direction: SwipeDirection.Vertical })
@@ -232,7 +247,7 @@ export struct ChatPage {
   @Builder
   progressBar() {
     List({ space: 8 }) {
-      ForEach(goalRepository.goals, (g: Goal) => {
+      ForEach(goalRepository.getGoals().slice(), (g: Goal) => {
         ListItem() {
           Row({ space: 6 }) {
             Circle()
@@ -246,12 +261,12 @@ export struct ChatPage {
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-            Text(g.type === 'short' && g.dueDays !== undefined ? `D-${g.dueDays}` : `${g.progress}%`)
+            Text(g.type === 'short' && g.dueDays !== undefined ? formatDueDays(g.dueDays) : `${g.progress}%`)
               .fontSize(13)
               .fontColor(themeTokens(this.theme).textTertiary)
           }
           .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-          .backgroundColor(themeTokens(this.theme).cardBg)
+          .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
           .borderRadius(uiTokens.pillRadius)
           .border({
             width: 0.5,
@@ -288,7 +303,7 @@ export struct ChatPage {
     }
     .width('100%')
     .padding(14)
-    .backgroundColor(themeTokens(this.theme).cardBg)
+    .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
     .borderRadius(uiTokens.cardRadius)
     .margin({ left: 16, right: 16 })
     .alignItems(HorizontalAlign.Start)
@@ -333,7 +348,7 @@ export struct ChatPage {
             .fontColor(themeTokens(this.theme).textSecondary)
         }
         .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-        .backgroundColor(themeTokens(this.theme).cardBg)
+        .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
         .borderRadius(14)
         .onClick(() => {
           const themes: string[] = ['liquid', 'warm', 'dark', 'paper'];
@@ -354,9 +369,9 @@ export struct ChatPage {
           Circle()
             .width(8)
             .height(8)
-            .fill(goalRepository.goals[this.statusIndex].health === 'red' ? '#D97706' : healthColor(goalRepository.goals[this.statusIndex].health))
+            .fill(capsuleHealthColor(goalRepository.getGoals()[this.statusIndex].health))
 
-          Text(goalStatusText(goalRepository.goals[this.statusIndex]))
+          Text(goalStatusText(goalRepository.getGoals()[this.statusIndex]))
             .fontSize(14)
             .fontColor(themeTokens(this.theme).textPrimary)
             .layoutWeight(1)
@@ -477,8 +492,9 @@ export struct ChatPage {
           })
       }
       .padding({ left: 16, right: 16, top: 12, bottom: 12 })
-      .margin({ left: 16, right: 16 , bottom: 12})
-      .backgroundColor(themeTokens(this.theme).inputAreaBg)
+      .margin({ left: 16, right: 16, bottom: this.inputBottom })
+      // 清透玻璃：去掉 Mate X5 上发白的 backgroundBlurStyle 蒙版，改用半透渐变模拟顶部折射光影
+      .linearGradient({ angle: 180, colors: themeTokens(this.theme).inputAreaGrad })
       .borderRadius(uiTokens.pillRadius)
       .border({ width: 1, color: themeTokens(this.theme).inputBorder })
     }
@@ -489,5 +505,7 @@ export struct ChatPage {
       radius: '90%',
       colors: themeTokens(this.theme).bgColors
     })
+    .backgroundImage(this.theme === 'liquid' ? $r('app.media.glass_bg') : $r('app.media.transparent'))
+    .backgroundImageSize(ImageSize.Cover)
   }
 }
