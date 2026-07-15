@@ -1,0 +1,125 @@
+// 短期目标详情 Sheet（底部上拉弹窗）。由 BoardPage 配合 BottomSheet 使用，
+// 自身负责 70% 高度、顶部圆角与上滑过渡；关闭通过 @Link show 反写。
+import { Goal, themeTokens, uiTokens } from '../models';
+
+@Component
+export struct ShortGoalDetailSheet {
+  goal: Goal = {} as Goal;
+  @Link show: boolean;
+  @StorageLink('theme')
+  theme: string = 'liquid';
+
+  build() {
+    Column({ space: 0 }) {
+      // 顶部短横条（固定，不随内容滚动；点击关闭）
+      Row()
+        .width(40)
+        .height(4)
+        .borderRadius(uiTokens.pillRadius)
+        .backgroundColor(themeTokens(this.theme).textTertiary)
+        .alignSelf(ItemAlign.Center)
+        .margin({ top: 12, bottom: 12 })
+        .onClick(() => {
+          this.show = false;
+        })
+
+      Scroll() {
+        Column({ space: 16 }) {
+          // 标题行：类型标签 + 标题 + 关闭
+          Row() {
+            Column({ space: 4 }) {
+              Text('短期冲刺')
+                .fontSize(12)
+                .fontColor('#E6A53C')
+              Text(this.goal.title)
+                .fontSize(24)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(themeTokens(this.theme).textPrimary)
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+            Text('✕')
+              .fontSize(24)
+              .fontColor(themeTokens(this.theme).textTertiary)
+              .onClick(() => {
+                this.show = false;
+              })
+          }
+          .width('100%')
+
+          // 描述
+          Text('短期冲刺不设里程碑，只排行动清单 + 截止倒计时')
+            .fontSize(14)
+            .fontColor(themeTokens(this.theme).textSecondary)
+            .alignSelf(ItemAlign.Start)
+
+          // 行动清单
+          Column({ space: 8 }) {
+            Text('行动清单')
+              .fontSize(12)
+              .fontColor(themeTokens(this.theme).textTertiary)
+              .alignSelf(ItemAlign.Start)
+            ForEach(this.goal.currentActions ?? [], (a: string) => {
+              Row({ space: 8 }) {
+                Text('·')
+                  .fontSize(20)
+                  .fontColor(themeTokens(this.theme).textSecondary)
+                Text(a)
+                  .fontSize(14)
+                  .fontColor(themeTokens(this.theme).textPrimary)
+                  .layoutWeight(1)
+              }
+              .width('100%')
+            }, (a: string, i: number) => a + i)
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+
+          // AI 可行性评估
+          Column({ space: 8 }) {
+            Text('AI 可行性评估')
+              .fontSize(12)
+              .fontColor('#57A64B')
+              .alignSelf(ItemAlign.Start)
+            Text(this.goal.aiAssessment ?? '-')
+              .fontSize(14)
+              .fontColor('#57A64B')
+              .alignSelf(ItemAlign.Start)
+          }
+          .width('100%')
+          .padding(12)
+          .backgroundColor('rgba(87,166,75,0.08)')
+          .borderRadius(12)
+          .alignItems(HorizontalAlign.Start)
+
+          // 底部截止信息 + 模拟按时完成
+          Row() {
+            Text(`截止 D-${this.goal.dueDays ?? '-'} · ${this.goal.endDate ?? '-'}`)
+              .fontSize(12)
+              .fontColor(themeTokens(this.theme).textTertiary)
+            Text('模拟按时完成')
+              .fontSize(12)
+              .fontColor('#E6A53C')
+          }
+          .width('100%')
+          .justifyContent(FlexAlign.SpaceBetween)
+
+          // 底部留白
+          Row().height(20)
+        }
+        .width('100%')
+        .padding({ left: 24, right: 24, top: 8, bottom: 24 })
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .scrollBar(BarState.Off)
+    }
+    .width('100%')
+    .height('70%')
+    .backgroundColor(themeTokens(this.theme).cardBg)
+    .borderRadius({ topLeft: 24, topRight: 24 })
+    .hitTestBehavior(HitTestMode.Block)
+    .transition(TransitionEffect.translate({ y: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }))
+  }
+}

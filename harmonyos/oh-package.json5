@@ -1,0 +1,10 @@
+{
+  "modelVersion": "6.1.1",
+  "name": "goalkeeper",
+  "version": "1.0.0",
+  "description": "北极星 GoalKeeper - HarmonyOS 前端 (ArkUI/ArkTS)",
+  "dependencies": {},
+  "devDependencies": {
+    "@ohos/hypium": "1.0.19"
+  }
+}

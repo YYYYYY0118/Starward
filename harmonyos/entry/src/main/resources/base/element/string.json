@@ -1,0 +1,7 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "入口模块" },
+    { "name": "EntryAbility_desc", "value": "主入口" },
+    { "name": "EntryAbility_label", "value": "北极星" }
+  ]
+}

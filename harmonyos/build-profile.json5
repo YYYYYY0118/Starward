@@ -1,0 +1,50 @@
+{
+  "app": {
+    "signingConfigs": [
+      {
+        "name": "default",
+        "type": "HarmonyOS",
+        "material": {
+          "certpath": "/Users/karroy/.ohos/config/default_harmonyos_NUq7ZExEacWROMhJmuJhRt4k27GcSWaOMQilDPLKuoA=.cer",
+          "keyAlias": "debugKey",
+          "keyPassword": "0000001A0238400CEBB75B3E7DBDA2E6AC0A5E922107215AD3CEA8508EE315F1D800CC21E6D69D49FC22",
+          "profile": "/Users/karroy/.ohos/config/default_harmonyos_NUq7ZExEacWROMhJmuJhRt4k27GcSWaOMQilDPLKuoA=.p7b",
+          "signAlg": "SHA256withECDSA",
+          "storeFile": "/Users/karroy/.ohos/config/default_harmonyos_NUq7ZExEacWROMhJmuJhRt4k27GcSWaOMQilDPLKuoA=.p12",
+          "storePassword": "0000001AFBA3C171098FC8E4EE6AB7B05B3532450747958CE3CB502422ECBE0706542907E07BE71FFD7F"
+        }
+      }
+    ],
+    "products": [
+      {
+        "name": "default",
+        "signingConfig": "default",
+        "compatibleSdkVersion": "5.0.0(12)",
+        "runtimeOS": "HarmonyOS",
+        "targetSdkVersion": "6.1.1(24)"
+      }
+    ],
+    "buildModeSet": [
+      {
+        "name": "debug"
+      },
+      {
+        "name": "release"
+      }
+    ]
+  },
+  "modules": [
+    {
+      "name": "entry",
+      "srcPath": "./entry",
+      "targets": [
+        {
+          "name": "default",
+          "applyToProducts": [
+            "default"
+          ]
+        }
+      ]
+    }
+  ]
+}

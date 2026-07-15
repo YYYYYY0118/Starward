@@ -1,0 +1,16 @@
+{
+  "color": [
+    { "name": "accent_blue", "value": "#2F6FE4" },
+    { "name": "text_primary", "value": "#1D1D1F" },
+    { "name": "text_secondary", "value": "#6E6E73" },
+    { "name": "text_tertiary", "value": "#86868B" },
+    { "name": "health_green", "value": "#57A64B" },
+    { "name": "health_yellow", "value": "#E6A53C" },
+    { "name": "health_red", "value": "#E0443E" },
+    { "name": "countdown_bg", "value": "#FDF1E3" },
+    { "name": "countdown_text", "value": "#B25000" },
+    { "name": "bg_page", "value": "#FAFAFC" },
+    { "name": "card_bg", "value": "#FFFFFF" },
+    { "name": "bubble_ai", "value": "#F2F2F7" }
+  ]
+}
