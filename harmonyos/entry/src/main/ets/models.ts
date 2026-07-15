@@ -245,7 +245,8 @@ export interface ThemeTokens {
   sheetBg: string;               // 底部详情 Sheet 不透明底色（星图页目标详情 Sheet 不用玻璃，需不透明）
   textPrimary: string;          // 主文字
   textSecondary: string;        // 次文字
-  textTertiary: string;         // 弱文字
+  textTertiary: string;
+  tabActive: string;           // 选中页签颜色（亮色主题实心黑，暗色主题回退浅色保证可见）         // 弱文字
   bubbleAi: string;             // AI 气泡底色
   pageBg: string;               // 兜底底色
   isDark: boolean;
@@ -309,6 +310,7 @@ export function themeTokens(t: string): ThemeTokens {
         textPrimary: '#1D1D1F',
         textSecondary: '#6E6E73',
         textTertiary: '#86868B',
+        tabActive: '#000000',
         bubbleAi: '#F2F2F7',
         pageBg: '#FCF8F2',
         isDark: false,
@@ -330,6 +332,7 @@ export function themeTokens(t: string): ThemeTokens {
         textPrimary: '#F2F2F7',
         textSecondary: '#AEAEB2',
         textTertiary: '#8E8E93',
+        tabActive: '#F2F2F7',
         bubbleAi: '#2A2A38',
         pageBg: '#0F0F16',
         isDark: true,
@@ -351,6 +354,7 @@ export function themeTokens(t: string): ThemeTokens {
         textPrimary: '#2B2620',
         textSecondary: '#7A7066',
         textTertiary: '#9A9088',
+        tabActive: '#000000',
         bubbleAi: '#F4EFE6',
         pageBg: '#FBF8F1',
         isDark: false,
@@ -372,6 +376,7 @@ export function themeTokens(t: string): ThemeTokens {
         textPrimary: '#1D1D1F',
         textSecondary: '#6E6E73',
         textTertiary: '#86868B',
+        tabActive: '#000000',
         bubbleAi: '#F2F2F7',
         pageBg: '#FAFAFC',
         isDark: false,

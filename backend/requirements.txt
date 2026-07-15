@@ -1,0 +1,18 @@
+# GoalKeeper 后端依赖（P0.1 最小骨架）
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.7.0
+
+# P0.2 配置与数据库
+sqlalchemy>=2.0
+greenlet
+aiosqlite
+asyncpg
+pydantic-settings
+python-dotenv
+
+# P0.4 JWT 鉴权（设备号换 token，无需密码哈希）
+PyJWT>=2.8.0
+
+# P0.6 LLM Provider（火山方舟调用骨架）
+httpx>=0.27

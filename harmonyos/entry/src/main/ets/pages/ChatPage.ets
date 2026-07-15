@@ -2,8 +2,20 @@
 import { ChatMessage, DraftStep, themeTokens, uiTokens, Goal, Health, TodayStatus, TodayTask } from '../models';
 import { healthColor, capsuleHealthColor, goalStatusText, formatDueDays, SUCCESS_GREEN } from '../utils/goalLogic';
 import { goalRepository } from '../data/GoalRepository';
+import { post, ApiError } from '../data/http';
+import { ensureAuthToken } from '../data/auth';
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
 
+
+// 对话请求/响应（P2：接 /api/chat）
+interface ChatRequest {
+  content: string;
+}
+
+interface ChatResponse {
+  role: string;
+  content: string;
+}
 
 // 主题材质中文映射 + 颜色圆点
 function themeLabel(t: string): string {
@@ -40,6 +52,7 @@ export struct ChatPage {
   private statusTimer: number = -1;
   private keyboardHandler: (height: number) => void = () => {};
   private mainWindow: window.Window | null = null;
+  private inputController: TextInputController = new TextInputController(); // 输入框控制器：发送后 stopEditing 收起键盘
   private navSafeHeight: number = 0; // 底部导航手势条安全区高度(vp)，键盘高度含此区，需扣除
   private static readonly TAB_BAR_H: number = 50; // Index TabBar 内容高(vp)，输入区在其上方须一并扣除
 
@@ -91,8 +104,38 @@ export struct ChatPage {
     }
   }
 
+  // 发送后收起键盘：页面接管了键盘避让（KeyboardAvoidMode.NONE），无系统自动收起；
+  // 用输入框控制器 stopEditing 关闭编辑态并收起键盘；keyboardHeightChange 回调会把输入区平滑落回 12vp。
+  private collapseKeyboard(): void {
+    this.inputController.stopEditing();
+  }
+
   rotateStatus(): void {
-    this.statusIndex = (this.statusIndex + 1) % goalRepository.getGoals().length;
+    const len: number = goalRepository.getGoals().length;
+    if (len === 0) {
+      return; // 空数据时不轮播，避免 NaN 索引
+    }
+    this.statusIndex = (this.statusIndex + 1) % len;
+  }
+
+  // 当前轮播计划（安全访问：goals 为空或索引越界时返回 undefined，避免首屏读 .health 崩溃）
+  statusGoal(): Goal | undefined {
+    const goals: ReadonlyArray<Goal> = goalRepository.getGoals();
+    if (goals.length === 0) {
+      return undefined;
+    }
+    return goals[this.statusIndex % goals.length];
+  }
+
+  // 轮播状态点颜色（goals 为空时回落到安全默认，供 @Builder 内无 const / 无 ! 场景使用）
+  statusHealth(): Health {
+    return this.statusGoal()?.health ?? 'green';
+  }
+
+  // 轮播状态文案（goals 为空时返回占位）
+  statusText(): string {
+    const g: Goal | undefined = this.statusGoal();
+    return g ? goalStatusText(g) : '暂无计划';
   }
 
   // 上下滑动切换今日打卡卡片
@@ -117,10 +160,17 @@ export struct ChatPage {
     goalRepository.setTodayStatus(gid, status);
   }
 
-  // 当前打卡计划（注意：用方法而非 getter——ArkUI @Builder 内访问自定义 getter 首帧会返回
-  // undefined 导致闪退；方法调用稳定。checkInIndex 变化仍响应式，因方法内读取 @State）
+  // 当前打卡计划（注意用方法而非 getter——ArkUI @Builder 内访问自定义 getter 首帧会返回 undefined 导致闪退）
+  // 调用方应先经 hasGoals() 判空；goals 为空时返回 undefined（类型上以 Goal 兼容，运行时由 hasGoals 拦截）
   getCheckInGoal(): Goal {
-    return goalRepository.getGoals()[this.checkInIndex] ?? goalRepository.getGoals()[0];
+    const goals: ReadonlyArray<Goal> = goalRepository.getGoals();
+    const idx: number = goals.length === 0 ? 0 : this.checkInIndex % goals.length;
+    return goals[idx] ?? goals[0];
+  }
+
+  // 是否存在目标（空数据兜底用：避免 getCheckInGoal() 在 Http 空数据时返回 undefined 触发崩溃）
+  hasGoals(): boolean {
+    return goalRepository.getGoals().length > 0;
   }
 
   // 当前打卡计划的今日任务
@@ -146,7 +196,20 @@ export struct ChatPage {
   // 今日打卡卡片（日检视）：上下滑动切换计划，点击按钮设置今日进度
   @Builder
   checkInCard() {
-    Column({ space: 16 }) {
+    // 空数据兜底：无目标时不渲染卡片内容，避免 getCheckInGoal().title/.id 崩溃
+    if (!this.hasGoals()) {
+      Column() {
+        Text('星图还是空的，先去「星图」添加目标吧')
+          .fontSize(14)
+          .fontColor(themeTokens(this.theme).isDark ? themeTokens(this.theme).textSecondary : '#8C6D36')
+      }
+      .width('100%')
+      .padding({ left: 20, right: 20, top: 18, bottom: 18 })
+      .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
+      .borderRadius(20)
+      .border({ width: 1, color: themeTokens(this.theme).isDark ? 'rgba(255,255,255,0.12)' : '#E1E5EC' })
+    } else {
+      Column({ space: 16 }) {
       // 顶部标签行：日检视 · 目标名 · 连续 N 天
       Row({ space: 8 }) {
         Text('日检视')
@@ -241,6 +304,7 @@ export struct ChatPage {
           }
         })
     )
+    }
   }
 
   // 所有计划进度条：横向滑动，每个计划一个胶囊
@@ -361,37 +425,47 @@ export struct ChatPage {
       .justifyContent(FlexAlign.SpaceBetween)
       .alignItems(VerticalAlign.Center)
 
-      // 顶部状态轮播卡：每个计划状态轮流展示
-      // 外层用 padding 16 包裹，与上方日期行机制一致（避免 width('100%')+margin 被钳制导致错位）；内层卡片 width('100%') 铺满
+      // 顶部状态轮播卡：每个计划状态轮流展示（goals 为空时降级为提示，避免首屏取 [0].health 崩溃）
       Row() {
-        Row({ space: 10 }) {
-          // 轮播状态点：按 UI 图，红色（停滞）用橙琥珀，黄/绿保持原健康色
-          Circle()
-            .width(8)
-            .height(8)
-            .fill(capsuleHealthColor(goalRepository.getGoals()[this.statusIndex].health))
+        if (this.statusGoal() !== undefined) {
+          Row({ space: 10 }) {
+            // 轮播状态点：按 UI 图，红色（停滞）用橙琥珀，黄/绿保持原健康色
+            Circle()
+              .width(8)
+              .height(8)
+              .fill(capsuleHealthColor(this.statusHealth()))
 
-          Text(goalStatusText(goalRepository.getGoals()[this.statusIndex]))
+            Text(this.statusText())
+              .fontSize(14)
+              .fontColor(themeTokens(this.theme).textPrimary)
+              .layoutWeight(1)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.MARQUEE })
+
+            Text('›')
+              .fontSize(16)
+              .fontColor(themeTokens(this.theme).textTertiary)
+          }
+          .width('100%')
+          .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+          // 暖黄奶油色卡片（非暗黑主题下，比原 #F5F2ED 更黄更深一档），细黄边框；暗黑主题仍用 theme cardBg 且不描黄边
+          .backgroundColor(themeTokens(this.theme).isDark ? themeTokens(this.theme).cardBg : '#FAFCE6')
+          .border({ width: themeTokens(this.theme).isDark ? 0 : 0.5, color: '#E8D49E' })
+          .borderRadius(uiTokens.cardRadius)
+          .alignItems(VerticalAlign.Center)
+          .onClick(() => {
+            this.rotateStatus();
+          })
+        } else {
+          Text('星图还是空的，去「星图」添加第一个目标吧')
             .fontSize(14)
-            .fontColor(themeTokens(this.theme).textPrimary)
-            .layoutWeight(1)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.MARQUEE })
-
-          Text('›')
-            .fontSize(16)
-            .fontColor(themeTokens(this.theme).textTertiary)
+            .fontColor(themeTokens(this.theme).isDark ? themeTokens(this.theme).textSecondary : '#8C6D36')
+            .width('100%')
+            .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+            .backgroundColor(themeTokens(this.theme).isDark ? themeTokens(this.theme).cardBg : '#FAFCE6')
+            .border({ width: themeTokens(this.theme).isDark ? 0 : 0.5, color: '#E8D49E' })
+            .borderRadius(uiTokens.cardRadius)
         }
-        .width('100%')
-        .padding({ left: 14, right: 14, top: 12, bottom: 12 })
-        // 暖黄奶油色卡片（非暗黑主题下，比原 #F5F2ED 更黄更深一档），细黄边框；暗黑主题仍用 theme cardBg 且不描黄边
-        .backgroundColor(themeTokens(this.theme).isDark ? themeTokens(this.theme).cardBg : '#FAFCE6')
-        .border({ width: themeTokens(this.theme).isDark ? 0 : 0.5, color: '#E8D49E' })
-        .borderRadius(uiTokens.cardRadius)
-        .alignItems(VerticalAlign.Center)
-        .onClick(() => {
-          this.rotateStatus();
-        })
       }
       .width('100%')
       .padding({ left: 16, right: 16 })
@@ -453,7 +527,7 @@ export struct ChatPage {
 
       // 底部输入区：参照 v2 截图——低矮半透明胶囊条 + 细边框
       Row({ space: 8 }) {
-        TextInput({ placeholder: '说点什么，或丢个新想法进来…', text: this.input })
+        TextInput({ placeholder: '说点什么，或丢个新想法进来…', text: this.input, controller: this.inputController })
           .onChange((v: string) => {
             this.input = v;
           })
@@ -480,14 +554,13 @@ export struct ChatPage {
           .onClick(() => {
             const text: string = this.input.trim();
             if (text) {
-              this.messages.push({ id: 'u' + Date.now().toString(), role: 'user', kind: 'text', text: text });
+              const userText: string = text;
+              this.messages.push({ id: 'u' + Date.now().toString(), role: 'user', kind: 'text', text: userText });
               this.input = '';
-              this.messages.push({
-                id: 'a' + Date.now().toString(),
-                role: 'ai',
-                kind: 'text',
-                text: '收到，我先记下了。需要我现在帮你拆解，还是先放候航区？'
-              });
+              this.collapseKeyboard();
+              const aiId: string = 'a' + Date.now().toString();
+              this.messages.push({ id: aiId, role: 'ai', kind: 'text', text: '正在思考…' });
+              this.sendToAI(userText, aiId);
             }
           })
       }
@@ -507,5 +580,29 @@ export struct ChatPage {
     })
     .backgroundImage(this.theme === 'liquid' ? $r('app.media.glass_bg') : $r('app.media.transparent'))
     .backgroundImageSize(ImageSize.Cover)
+  }
+
+  // P2：把用户消息发到后端 /api/chat，拿到回复后替换占位气泡；异常走 ApiError 兜底
+  private async sendToAI(userText: string, aiId: string): Promise<void> {
+    try {
+      // 确保 token 就绪再发请求：冷启动/内存回收后 memoryToken 可能为空，
+      // 若不先 ensure 会直接 401（board 由 bootstrap 保证，chat 需自行保证）。
+      await ensureAuthToken();
+      const req: ChatRequest = { content: userText };
+      const resp: ChatResponse = await post<ChatResponse>('/api/chat', req, 60000);
+      const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
+      if (idx >= 0) {
+        // 替换时改 id：ForEach keyGenerator 用 m.id 做 diff，若新消息 id 与占位消息相同，
+        // ForEach 判定 key 未变、跳过该项重渲染 → "正在思考…"永远不被替换。
+        // 改 id 让 ForEach 检测到 key 变化，销毁旧项、创建新项，UI 才会刷新。
+        this.messages.splice(idx, 1, { id: aiId + '_r', role: 'ai', kind: 'text', text: resp.content });
+      }
+    } catch (e) {
+      const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
+      const errMsg: string = (e instanceof ApiError) ? e.message : '网络异常，请稍后再试';
+      if (idx >= 0) {
+        this.messages.splice(idx, 1, { id: aiId + '_r', role: 'ai', kind: 'text', text: '[AI 暂时无法回复] ' + errMsg });
+      }
+    }
   }
 }

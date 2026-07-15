@@ -29,14 +29,14 @@ struct Index {
   }
 
   @Builder
-  tabBar(title: string, icon: Resource, index: number) {
+  tabBar(title: string, icon: Resource, iconActive: Resource, index: number) {
     Column({ space: 1 }) {
-      SymbolGlyph(icon)
+      SymbolGlyph(this.currentTab === index ? iconActive : icon)
         .fontSize(20)
-        .fontColor([this.currentTab === index ? $r('app.color.accent_blue') : themeTokens(this.theme).textTertiary])
+        .fontColor([this.currentTab === index ? themeTokens(this.theme).tabActive : themeTokens(this.theme).textTertiary])
       Text(title)
         .fontSize(10)
-        .fontColor(this.currentTab === index ? $r('app.color.accent_blue') : themeTokens(this.theme).textTertiary)
+        .fontColor(this.currentTab === index ? themeTokens(this.theme).tabActive : themeTokens(this.theme).textTertiary)
     }
     .height(50)
     .width('100%')
@@ -89,15 +89,15 @@ struct Index {
       Tabs({ barPosition: BarPosition.End }) {
         TabContent() {
           ChatPage()
-        }.tabBar(this.tabBar('今日', $r('sys.symbol.sun_min'), 0))
+        }.tabBar(this.tabBar('今日', $r('sys.symbol.sun_min'), $r('sys.symbol.sun_min_fill'), 0))
 
         TabContent() {
           BoardPage()
-        }.tabBar(this.tabBar('星图', $r('sys.symbol.star'), 1))
+        }.tabBar(this.tabBar('星图', $r('sys.symbol.star'), $r('sys.symbol.star_fill'), 1))
 
         TabContent() {
           SettingsPage()
-        }.tabBar(this.tabBar('我的', $r('sys.symbol.person'), 2))
+        }.tabBar(this.tabBar('我的', $r('sys.symbol.person'), $r('sys.symbol.person_fill'), 2))
       }
       .divider({ strokeWidth: 0 })
       .onChange((index: number) => {

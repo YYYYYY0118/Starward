@@ -21,7 +21,7 @@ export function getToken(): string | undefined {
 // 从 preferences 载入内存并返回；用于冷启动时恢复持久化 token。
 export async function loadToken(): Promise<string | undefined> {
   const pref: preferences.Preferences = await getPref();
-  const stored: string = await pref.get(KEY_TOKEN, '');
+  const stored: string = pref.getSync(KEY_TOKEN, '') as string;
   if (stored.length > 0) {
     memoryToken = stored;
     return memoryToken;

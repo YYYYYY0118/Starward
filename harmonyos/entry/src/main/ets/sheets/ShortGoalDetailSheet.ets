@@ -39,12 +39,6 @@ export struct ShortGoalDetailSheet {
             }
             .layoutWeight(1)
             .alignItems(HorizontalAlign.Start)
-            Text('✕')
-              .fontSize(24)
-              .fontColor(themeTokens(this.theme).textTertiary)
-              .onClick(() => {
-                this.show = false;
-              })
           }
           .width('100%')
 

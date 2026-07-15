@@ -13,7 +13,7 @@ import { getToken } from './tokenStore';
 // 后端基础地址。
 //  模拟器访问宿主机通常用 10.0.2.2；真机调试请改为电脑局域网 IP（如 http://192.168.x.x:8000）。
 // 也可在运行时调用 setApiBaseUrl() 覆盖（例如来自设置页/调试入口）。
-let API_BASE_URL: string = 'http://10.0.2.2:8000';
+let API_BASE_URL: string = 'http://192.168.1.77:8000';
 
 export function setApiBaseUrl(url: string): void {
   API_BASE_URL = url;
@@ -71,7 +71,8 @@ function extractErrorMessage(body: object): string {
 
 // 核心请求方法。body 为 undefined 时不带请求体（GET 等）。
 // T 约束为 object，使 `parsed as T` 合法（基类 object 断言到子类型 object）。
-export function request<T extends object>(method: http.RequestMethod, path: string, body?: object): Promise<T> {
+// timeout 为可选读取超时（ms），默认 10s；AI 对话等慢接口可传更大值（如 60000）。
+export function request<T extends object>(method: http.RequestMethod, path: string, body?: object, timeout?: number): Promise<T> {
   const url: string = API_BASE_URL + path;
   const headers: Record<string, string> = {
     'Content-Type': 'application/json'
@@ -85,7 +86,7 @@ export function request<T extends object>(method: http.RequestMethod, path: stri
     method: method,
     header: headers,
     connectTimeout: 10000,
-    readTimeout: 10000
+    readTimeout: timeout ?? 10000
   };
   if (body !== undefined) {
     options.extraData = JSON.stringify(body);
@@ -118,14 +119,14 @@ export function request<T extends object>(method: http.RequestMethod, path: stri
   });
 }
 
-export function get<T extends object>(path: string): Promise<T> {
-  return request<T>(http.RequestMethod.GET, path);
+export function get<T extends object>(path: string, timeout?: number): Promise<T> {
+  return request<T>(http.RequestMethod.GET, path, undefined, timeout);
 }
 
-export function post<T extends object>(path: string, body?: object): Promise<T> {
-  return request<T>(http.RequestMethod.POST, path, body);
+export function post<T extends object>(path: string, body?: object, timeout?: number): Promise<T> {
+  return request<T>(http.RequestMethod.POST, path, body, timeout);
 }
 
-export function put<T extends object>(path: string, body?: object): Promise<T> {
-  return request<T>(http.RequestMethod.PUT, path, body);
+export function put<T extends object>(path: string, body?: object, timeout?: number): Promise<T> {
+  return request<T>(http.RequestMethod.PUT, path, body, timeout);
 }

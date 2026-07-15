@@ -52,7 +52,13 @@ interface GoalBoardDTO {
   reminderOptions: string[];
 }
 
-// 今日打卡状态管理：内存 Map 为源真相，preferences 落盘（与后端无关的前端本地行为）
+// 今日打卡状态管理：内存 Map 为源真相，preferences 落盘（与后端无关的前端本地行为）。
+// 用单个 key(checkin_state) 存储整个 Map 的 JSON 数组，规避 getAll() 返回 Object 无法遍历 + obj[key] 索引禁用。
+interface CheckinRecord {
+  goalId: string;
+  status: TodayStatus;
+}
+
 class TodayStatusStore {
   private _pref: preferences.Preferences | undefined = undefined;
   private _todayStatus: Map<string, TodayStatus> = new Map<string, TodayStatus>();
@@ -61,18 +67,26 @@ class TodayStatusStore {
     if (this._pref !== undefined) {
       return; // 仅首次生效
     }
-    this._pref = preferences.getPreferences(context, PREF_NAME);
-    // 加载已持久化的打卡状态（键前缀 checkin_）
-    this._pref.getAll().then((all: Array<[string, preferences.ValueType]>) => {
-      for (const entry of all) {
-        const key: string = entry[0];
-        if (key.startsWith('checkin_')) {
-          this._todayStatus.set(key.substring(8), entry[1] as TodayStatus);
-        }
-      }
-    }).catch(() => {
-      // 首次无数据或读取失败：忽略，使用内存默认值
-    });
+    // getPreferences 是异步的（返回 Promise<Preferences>），必须在 .then 内取实例
+    preferences.getPreferences(context, PREF_NAME)
+      .then((pref: preferences.Preferences) => {
+        this._pref = pref;
+        const raw: string = pref.getSync('checkin_state', '[]') as string;
+        this.restore(raw);
+      })
+      .catch(() => {
+        // 首次无数据或读取失败：忽略，使用内存默认值
+      });
+  }
+
+  private restore(raw: string): void {
+    if (raw.length === 0) {
+      return;
+    }
+    const parsed: CheckinRecord[] = JSON.parse(raw) as CheckinRecord[];
+    for (const rec of parsed) {
+      this._todayStatus.set(rec.goalId, rec.status);
+    }
   }
 
   get(goalId: string): TodayStatus {
@@ -82,9 +96,17 @@ class TodayStatusStore {
   set(goalId: string, status: TodayStatus): void {
     this._todayStatus.set(goalId, status);
     if (this._pref !== undefined) {
-      this._pref.put('checkin_' + goalId, status).then(() => {
-        this._pref?.flush();
+      const arr: CheckinRecord[] = [];
+      this._todayStatus.forEach((st: TodayStatus, gid: string) => {
+        const rec: CheckinRecord = { goalId: gid, status: st };
+        arr.push(rec);
       });
+      const payload: string = JSON.stringify(arr);
+      this._pref.put('checkin_state', payload)
+        .then(() => {
+          this._pref?.flush();
+        })
+        .catch(() => {});
     }
   }
 }
@@ -234,5 +256,8 @@ class HttpGoalRepository implements GoalRepository {
   }
 }
 
-// 组合根：当前接真实后端；要回退 Mock 改这一行即可（DI 注入点不变，页面零改）。
-export const goalRepository: GoalRepository = new HttpGoalRepository();
+// 组合根：当前接 Mock 种子数据（UI 迭代 / 无后端时可见内容，避免首屏取 getGoals()[0].health 崩溃）。
+// 要接真实后端把下一行改回 `new HttpGoalRepository()` 即可（DI 注入点不变，页面零改）。
+// 说明：此前切到 Http 后，若 /api/board 返回空 goals（后端未就绪或无目标），ChatPage 首屏读
+// getGoals()[0].health 会直接崩；无后端时回退 Mock 是最稳的可见化方案，Http 实现保留待后端就绪切换。
+export const goalRepository: GoalRepository = new MockGoalRepository();

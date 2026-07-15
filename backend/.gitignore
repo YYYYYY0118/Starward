@@ -1,0 +1,28 @@
+# ===== 环境密钥（绝不提交，含真实 API Key） =====
+.env
+.env.local
+.env.*.local
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# ===== 本地数据库（开发库，可由 seed 重建，可能含隐私数据） =====
+*.db
+goalkeeper.db
+
+# ===== 鸿蒙构建产物 =====
+**/build/
+**/.hvigor/
+**/oh_modules/
+**/node_modules/
+**/.cxx/
+
+# ===== IDE 配置 =====
+.idea/

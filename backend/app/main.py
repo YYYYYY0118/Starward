@@ -1,0 +1,57 @@
+"""GoalKeeper 后端入口。
+
+P0.5：挂载 /api 完整数据路由（鉴权 + 看板 + goals/park/alerts/badges/reminder + dev），
+保留 /health 与 /db-check。
+"""
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import text
+
+from app.api import api_router
+from app.core.config import settings
+from app.core.db import engine, init_db
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # 启动时连库并建表（失败会直接暴露，便于提前发现问题）
+    await init_db()
+    yield
+
+
+app = FastAPI(
+    title=settings.PROJECT_NAME,
+    version="0.5.0",
+    description="AI 原生个人目标守护应用 · 后端服务",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.CORS_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/health", tags=["meta"])
+async def health() -> dict:
+    """存活探针：供本地联调与未来健康检查使用。"""
+    return {"status": "ok", "version": "0.5.0"}
+
+
+# 开发期连库校验端点：仅非生产环境注册（暴露 DB scheme，生产应移除）
+if settings.ENVIRONMENT != "production":
+    @app.get("/db-check", tags=["meta"])
+    async def db_check() -> dict:
+        """开发期连库校验：执行 SELECT 1，验证数据库可达。"""
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+        scheme = settings.DATABASE_URL.split("://")[0]
+        return {"db": "connected", "scheme": scheme}
+
+
+app.include_router(api_router, prefix=settings.API_V1_PREFIX)

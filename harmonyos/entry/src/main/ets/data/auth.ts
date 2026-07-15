@@ -27,7 +27,7 @@ function getPref(): Promise<preferences.Preferences> {
 // 用本地 UUID 而非 ODID，规避隐私权限依赖（最小 user 设计）。
 export async function getDeviceId(): Promise<string> {
   const pref: preferences.Preferences = await getPref();
-  const existing: string = await pref.get(KEY_DEVICE_ID, '');
+  const existing: string = pref.getSync(KEY_DEVICE_ID, '') as string;
   if (existing.length > 0) {
     return existing;
   }

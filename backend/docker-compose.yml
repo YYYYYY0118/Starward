@@ -1,0 +1,20 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: goalkeeper-db
+    environment:
+      POSTGRES_USER: goalkeeper
+      POSTGRES_PASSWORD: goalkeeper
+      POSTGRES_DB: goalkeeper
+    ports:
+      - "5432:5432"
+    volumes:
+      - goalkeeper_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U goalkeeper"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  goalkeeper_pgdata:
