@@ -21,7 +21,8 @@ export interface ThemeTokens {
   textSecondary: string;         // 次文字
   textTertiary: string;
   tabActive: string;           // 选中页签颜色（亮色主题实心黑，暗色主题回退浅色保证可见）         // 弱文字
-  bubbleAi: string;             // AI 气泡底色
+  bubbleAi: string;             // AI 气泡底色（草稿卡/星图仍用，AI 正文已改平铺不用）
+  userBubbleBg: string;         // 用户消息气泡底色（柔和灰，随主题温感变化）
   pageBg: string;                // 兜底底色
   isDark: boolean;
   inputBg: ResourceColor;       // 输入框底色（保留，后续可复用）
@@ -69,7 +70,7 @@ export interface UiTokens {
   btnBorderLight: string;      // 选项按钮描边（亮 rgba(0,0,0,0.08)）
   btnBorderDark: string;       // 选项按钮描边（暗 rgba(255,255,255,0.18)）
   chatScrollBottomPad: number; // ChatPage 消息 Scroll 底部内边距，避免最后一条消息被输入区盖住（vp）
-  keyboardGap: number;         // 键盘弹起时输入区距键盘顶的间距(vp)
+  keyboardToolbarH: number;   // 输入法工具栏/候选栏高度(vp)；键盘回调 height 含此区，贴字母区需额外扣除
 }
 
 export const uiTokens: UiTokens = {
@@ -101,7 +102,7 @@ export const uiTokens: UiTokens = {
   btnBorderLight: 'rgba(0,0,0,0.08)',
   btnBorderDark: 'rgba(255,255,255,0.18)',
   chatScrollBottomPad: 90,
-  keyboardGap: 8
+  keyboardToolbarH: 20
 };
 
 export function themeTokens(t: string): ThemeTokens {
@@ -118,6 +119,7 @@ export function themeTokens(t: string): ThemeTokens {
         textTertiary: '#86868B',
         tabActive: '#000000',
         bubbleAi: '#F2F2F7',
+        userBubbleBg: '#ECEAE6',
         pageBg: '#FCF8F2',
         isDark: false,
         inputBg: 'rgba(255,253,246,0.55)',
@@ -146,6 +148,7 @@ export function themeTokens(t: string): ThemeTokens {
         textTertiary: '#8E8E93',
         tabActive: '#F2F2F7',
         bubbleAi: '#2A2A38',
+        userBubbleBg: '#3A3A3C',
         pageBg: '#0F0F16',
         isDark: true,
         inputBg: '#201b12',
@@ -174,6 +177,7 @@ export function themeTokens(t: string): ThemeTokens {
         textTertiary: '#9A9088',
         tabActive: '#000000',
         bubbleAi: '#F4EFE6',
+        userBubbleBg: '#ECE7DD',
         pageBg: '#FBF8F1',
         isDark: false,
         inputBg: '#fffdf6',
@@ -202,6 +206,7 @@ export function themeTokens(t: string): ThemeTokens {
         textTertiary: '#86868B',
         tabActive: '#000000',
         bubbleAi: '#F2F2F7',
+        userBubbleBg: '#EDEDF2',
         pageBg: '#FAFAFC',
         isDark: false,
         inputBg: 'rgba(255,255,255,0.5)',

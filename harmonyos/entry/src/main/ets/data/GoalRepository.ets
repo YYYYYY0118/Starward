@@ -143,7 +143,8 @@ class MockGoalRepository implements GoalRepository {
 
   async createGoal(draft: GoalDraftCreate): Promise<void> {
     const goal: Goal = buildGoalFromDraft(draft);
-    this._goals.push(goal);
+    // 不可变更新：生成新数组引用，保证 ArkUI ForEach 可靠感知新增（与 refresh/bootstrap 一致）
+    this._goals = [...this._goals, goal];
     this.notify();
   }
 
@@ -227,7 +228,8 @@ class HttpGoalRepository implements GoalRepository {
   async createGoal(draft: GoalDraftCreate): Promise<void> {
     // 后端返回完整 Goal（含 id / progress=0 / health=green 等默认值），直接入本地缓存
     const created: Goal = await post<Goal>('/api/goals', draft);
-    this._goals.push(created);
+    // 不可变更新：生成新数组引用，保证 ArkUI ForEach 可靠感知新增（与 refresh/bootstrap 一致）
+    this._goals = [...this._goals, created];
     this.notify();
   }
 

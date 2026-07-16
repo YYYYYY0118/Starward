@@ -63,6 +63,7 @@ export struct ChatPage {
   private statusTimer: number = -1;
   private keyboardHandler: (height: number) => void = () => {};
   private mainWindow: window.Window | null = null;
+  private messageScroller: Scroller = new Scroller(); // 消息列表滚动控制器：发送消息 / AI 流式回复后滚到底部
   private inputController: TextInputController = new TextInputController(); // 输入框控制器：发送后 stopEditing 收起键盘
   @State statusBarH: number = 0;     // 顶部状态栏高度(vp)；全屏沉浸下用于把顶部 pill 下移到状态栏正下方
   private navSafeHeight: number = 0; // 底部导航手势条安全区高度(vp)；键盘回调 height 从屏幕最底算，含此区，需扣除使输入区贴键盘顶
@@ -76,7 +77,7 @@ export struct ChatPage {
       // 全屏沉浸 + setKeyboardAvoidMode(NONE) 下实测：系统不压缩窗口、键盘为覆盖式，Stack 底固定在屏幕最底，
       // 必须手动顶起键盘高度。但键盘回调 height 从屏幕最底算，包含了底部导航手势条安全区，直接顶会过高。
       // 故实际 margin = 键盘高度(px2vp) - 底部导航条安全区 + 小间距，收起时回到 12。
-      const raw: number = height > 0 ? px2vp(height) - this.navSafeHeight + uiTokens.keyboardGap : 12;
+      const raw: number = height > 0 ? px2vp(height) - this.navSafeHeight - uiTokens.keyboardToolbarH : 12;
       const target: number = raw > 12 ? raw : 12;
       // 平滑过渡，避免直接赋值造成的跳动
       this.getUIContext().animateTo({ duration: 250, curve: Curve.EaseOut }, () => {
@@ -206,6 +207,11 @@ export struct ChatPage {
     return goalRepository.getGoals().length > 0;
   }
 
+  // 是否存在多个目标（日检视卡片需上下切换时才显示切换控件）
+  hasMultiGoals(): boolean {
+    return goalRepository.getGoals().length > 1;
+  }
+
   // 当前打卡计划的今日任务
   getCheckInTask(): TodayTask | undefined {
     return this.getCheckInGoal()?.todayTask;
@@ -243,23 +249,35 @@ export struct ChatPage {
       .border({ width: 1, color: themeTokens(this.theme).isDark ? uiTokens.cardBorderDark : uiTokens.cardBorderLight })
     } else {
       Column({ space: 16 }) {
-      // 顶部标签行：日检视 · 目标名 · 连续 N 天
+      // 顶部标签行：日检视 · 目标名 · 连续 N 天（多目标时右侧显示上下切换控件）
       Row({ space: 8 }) {
-        Text('日检视')
-          .fontSize(12)
-          .fontColor(uiTokens.accentGold)
-        Text('·')
-          .fontSize(12)
-          .fontColor(uiTokens.accentGoldSoft)
-        Text(this.getCheckInGoal().title)
-          .fontSize(12)
-          .fontColor(uiTokens.accentGold)
-        Text('·')
-          .fontSize(12)
-          .fontColor(uiTokens.accentGoldSoft)
-        Text(`连续 ${this.getCheckInTask()?.streakDays ?? 0} 天`)
-          .fontSize(12)
-          .fontColor(SUCCESS_GREEN)
+        Row({ space: 8 }) {
+          Text('日检视')
+            .fontSize(12)
+            .fontColor(uiTokens.accentGold)
+          Text('·')
+            .fontSize(12)
+            .fontColor(uiTokens.accentGoldSoft)
+          Text(this.getCheckInGoal().title)
+            .fontSize(12)
+            .fontColor(uiTokens.accentGold)
+          Text('·')
+            .fontSize(12)
+            .fontColor(uiTokens.accentGoldSoft)
+          Text(`连续 ${this.getCheckInTask()?.streakDays ?? 0} 天`)
+            .fontSize(12)
+            .fontColor(SUCCESS_GREEN)
+        }
+        .layoutWeight(1)
+        .alignItems(VerticalAlign.Center)
+
+        // 多目标时显示位置指示（1/N）；切换由卡片上下滑手势完成，不再用点击箭头
+        if (this.hasMultiGoals()) {
+          Text(`${this.checkInIndex + 1}/${goalRepository.getGoals().length}`)
+            .fontSize(12)
+            .fontColor(themeTokens(this.theme).textSecondary)
+            .alignSelf(ItemAlign.Center)
+        }
       }
       .width('100%')
 
@@ -325,8 +343,8 @@ export struct ChatPage {
       .borderRadius(20)
     .border({ width: 1, color: themeTokens(this.theme).isDark ? uiTokens.cardBorderDark : uiTokens.cardBorderLight })
     .gesture(
-      SwipeGesture({ direction: SwipeDirection.Vertical })
-        .onAction((event: GestureEvent) => {
+      PanGesture({ direction: PanDirection.Vertical })
+        .onActionEnd((event: GestureEvent) => {
           if (Math.abs(event.offsetY) < 40) {
             return; // 忽略小幅度滑动，避免误触
           }
@@ -376,6 +394,8 @@ export struct ChatPage {
     .height(40)
     .listDirection(Axis.Horizontal)
     .scrollBar(BarState.Off)
+    .contentStartOffset(16) // 首项距左边缘 16 视觉缩进（滚动时可滑到贴边，非外间距）
+    .contentEndOffset(16)   // 末项距右边缘 16 视觉缩进
   }
 
   @Builder
@@ -593,17 +613,16 @@ export struct ChatPage {
       .margin({ top: 12 })
       .padding({ left: 16, right: 16 })
 
-      // 所有计划进度条：横向滑动查看全部计划
+      // 所有计划进度条：横向滑动查看全部计划（滚动区铺满宽度，两侧无外间距，pill 可滑到贴边）
       Row() {
         this.progressBar()
       }
       .width('100%')
       .margin({ top: 12 })
-      .padding({ left: 16, right: 16 })
 
       // 消息区 + 底部输入区：包在同一 Stack，消息可滚到输入区下方，由输入区实色底自然遮挡（不做渐变遮罩）。
       Stack({ alignContent: Alignment.Bottom }) {
-        Scroll() {
+        Scroll(this.messageScroller) {
           Column({ space: 12 }) {
             ForEach(this.messages, (m: ChatMessage) => {
               if (m.role === 'user') {
@@ -611,25 +630,23 @@ export struct ChatPage {
                   Blank()
                   Text(m.text ?? '')
                     .fontSize(15)
-                    .fontColor(uiTokens.userBubbleText)
+                    .fontColor(themeTokens(this.theme).textPrimary)
                     .padding(12)
-                    .backgroundColor($r('app.color.accent_blue'))
+                    .backgroundColor(themeTokens(this.theme).userBubbleBg)
                     .borderRadius(12)
                     .constraintSize({ maxWidth: '78%' })
                 }
                 .width('100%')
               } else if (m.kind === 'text') {
-                Row() {
+                Column() {
                   Text(m.text ?? '')
                     .fontSize(15)
                     .fontColor(themeTokens(this.theme).textPrimary)
-                    .padding(12)
-                    .backgroundColor(themeTokens(this.theme).bubbleAi)
-                    .borderRadius(12)
-                    .constraintSize({ maxWidth: '78%' })
-                  Blank()
+                    .lineHeight(24)
+                    .width('100%')
                 }
                 .width('100%')
+                .padding({ left: 10, right: 4 })
               } else if (m.kind === 'draft') {
                 this.draftCard(m)
               } else if (m.kind === 'goal_draft') {
@@ -695,6 +712,7 @@ export struct ChatPage {
                   this.collapseKeyboard();
                   const aiId: string = 'a' + Date.now().toString();
                   this.messages.push({ id: aiId, role: 'ai', kind: 'text', text: '正在思考…' });
+                  this.scrollToBottom();
                   this.saveMessages();
                   this.sendToAI(userText, aiId);
                 }
@@ -740,6 +758,11 @@ export struct ChatPage {
   // 每次 dataReceive 分片立即用 SseParser 解析、逐 token 追加到气泡（真流式）。
   // 占位「正在思考…」保留到首个 token 到达（即 loading 态），之后逐字拼接。
   // P2.3：新增 token 过期自动刷新 + 流式中断重试（保留半截回复 + 点击重试）。
+  // 消息更新后立即把列表滚到最底部（发送消息、AI 流式回复每帧均调用）
+  private scrollToBottom(): void {
+    this.messageScroller.scrollEdge(Edge.Bottom);
+  }
+
   private sendToAI(userText: string, aiId: string): void {
     ensureAuthToken().then((token: string): void => {
       this.streamOnce(userText, aiId, token, 0);
@@ -793,6 +816,7 @@ export struct ChatPage {
         const baseText: string = (cur.text && cur.text !== '正在思考…') ? cur.text : '';
         this.messages[idx] = { id: aiId, role: 'ai', kind: 'text', text: baseText + text };
         this.messages = [...this.messages];
+        this.scrollToBottom();
       } catch (_e) {
         // JSON 解析异常：跳过当前 chunk
       }
@@ -963,6 +987,11 @@ export struct ChatPage {
     };
     goalRepository.createGoal(draft)
       .then((): void => {
+        // 聚焦刚保存的目标：让日检视卡片即时反映新目标（左滑滚动条由仓库订阅 seam 自动刷新）
+        const len: number = goalRepository.getGoals().length;
+        if (len > 0) {
+          this.checkInIndex = len - 1;
+        }
         this.dismissGoalDraft(m);
         promptAction.showToast({ message: '已存为星图目标' });
       })
