@@ -12,6 +12,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 开发占位默认值：生产环境若未覆盖，启动即失败（fail-fast），避免静默使用弱密钥
 _DEV_JWT_SECRET_DEFAULT = "dev-secret-change-me-please-override-in-prod-32b"
+# CORS 开发态默认来源（仅本机联调）。生产须显式覆盖，否则启动 fail-fast。
+_DEV_CORS_DEFAULT = ["http://localhost:8000", "http://127.0.0.1:8000"]
 
 
 class Settings(BaseSettings):
@@ -38,8 +40,18 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 30  # 30 天
 
-    # CORS：供鸿蒙前端 HttpGoalRepository 联调；逗号分隔
-    CORS_ORIGINS: List[str] = ["http://localhost:8000", "http://127.0.0.1:8000"]
+    # CORS：供浏览器类前端跨域联调使用（鸿蒙原生 App 实际不走 CORS，此项仅对 Web 前端生效）。
+    # 此处为逗号分隔原始串——本版本 pydantic-settings 对 List 类型强制要求 JSON，
+    # 故用 str 字段 + 显式 split 更契合 .env 书写习惯。
+    # 默认开发态 localhost；生产须通过 .env 覆盖为真实前端域名，
+    # 或显式置空（CORS_ORIGINS=）表示无需浏览器跨域。
+    CORS_ORIGINS: str = "http://localhost:8000,http://127.0.0.1:8000"
+
+    @property
+    def cors_origins(self) -> List[str]:
+        """解析后的 CORS 来源列表，供 main.py 的 CORSMiddleware 使用。"""
+        raw = (self.CORS_ORIGINS or "").strip()
+        return [o.strip() for o in raw.split(",") if o.strip()]
 
     # 火山方舟（P0.6 接入 LLM）。API Key 不在此硬编码，请通过 .env 的
     # VOLCENGINE_API_KEY 注入；未配置时 available=False，调用会抛
@@ -51,25 +63,48 @@ class Settings(BaseSettings):
     VOLCENGINE_MODEL: str = ""
 
     @model_validator(mode="after")
-    def _enforce_production_secrets(self) -> "Settings":
-        """生产环境下强制校验密钥安全性（fail-fast）。
+    def _enforce_production_config(self) -> "Settings":
+        """生产环境配置安全门禁（fail-fast）。
 
         开发/测试环境保持宽松（默认占位可用，便于无 .env 直接跑）；
-        一旦 ENVIRONMENT=production，JWT_SECRET 必须被强随机值覆盖，
-        否则启动直接抛错，杜绝静默使用可预测的开发密钥导致 token 伪造。
+        一旦 ENVIRONMENT=production，强制校验：
+        1) JWT_SECRET 必须为强随机覆盖值，杜绝可预测开发密钥导致 token 伪造；
+        2) CORS_ORIGINS 必须显式配置——不得仍是开发默认 localhost、
+           不得含 '*'（与 allow_credentials=True 冲突，存在凭据泄露/CSRF 风险）、
+           不得含 localhost/127.0.0.1/null/空串等开发或非法来源。
+           若确无浏览器跨域需求（如纯鸿蒙原生 App），可显式置空（CORS_ORIGINS=）。
         """
-        if self.ENVIRONMENT.strip().lower() == "production":
-            secret = self.JWT_SECRET or ""
-            if secret == _DEV_JWT_SECRET_DEFAULT or not secret.strip():
+        if self.ENVIRONMENT.strip().lower() != "production":
+            return self
+
+        # --- 1. JWT 密钥 ---
+        secret = self.JWT_SECRET or ""
+        if secret == _DEV_JWT_SECRET_DEFAULT or not secret.strip():
+            raise ValueError(
+                "生产环境未覆盖 JWT_SECRET：仍为开发默认占位值或为空。"
+                "请在 .env / 环境变量中设置强随机 JWT_SECRET 后再启动。"
+            )
+        if len(secret) < 32:
+            raise ValueError(
+                f"生产环境 JWT_SECRET 过短（{len(secret)} < 32 字节）。"
+                "HS256 建议至少 32 字节，请改用更长的强随机密钥。"
+            )
+
+        # --- 2. CORS 来源限定 ---
+        origins = self.cors_origins
+        if origins == _DEV_CORS_DEFAULT:
+            raise ValueError(
+                "生产环境未配置 CORS_ORIGINS：仍使用开发默认 localhost。"
+                "请在 .env 设置真实前端域名（逗号分隔），"
+                "或显式置空（CORS_ORIGINS=）表示无浏览器跨域需求。"
+            )
+        for o in origins:
+            if o == "*":
                 raise ValueError(
-                    "生产环境未覆盖 JWT_SECRET：仍为开发默认占位值或为空。"
-                    "请在 .env / 环境变量中设置强随机 JWT_SECRET 后再启动。"
+                    "生产环境 CORS_ORIGINS 不能含 '*'（与 allow_credentials=True 冲突，存在凭据泄露/CSRF 风险）。"
                 )
-            if len(secret) < 32:
-                raise ValueError(
-                    f"生产环境 JWT_SECRET 过短（{len(secret)} < 32 字节）。"
-                    "HS256 建议至少 32 字节，请改用更长的强随机密钥。"
-                )
+            if o == "null" or o.startswith("http://localhost") or o.startswith("http://127.0.0.1"):
+                raise ValueError(f"生产环境 CORS_ORIGINS 含开发/非法来源：{o}")
         return self
 
 

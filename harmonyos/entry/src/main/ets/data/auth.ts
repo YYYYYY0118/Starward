@@ -55,6 +55,17 @@ export async function ensureAuthToken(reminderOptions?: string[]): Promise<strin
   return resp.accessToken;
 }
 
+// 强制刷新 token：清除旧 token，重新设备号登录。
+// 用于 401 场景（token 过期/无效），无需用户交互——设备号登录零用户成本。
+export async function refreshAuthToken(): Promise<string> {
+  await clearToken();
+  const deviceId: string = await getDeviceId();
+  const body: DeviceLoginRequest = { deviceId: deviceId };
+  const resp: DeviceLoginResponse = await post<DeviceLoginResponse>('/api/auth/device-login', body);
+  await setToken(resp.accessToken);
+  return resp.accessToken;
+}
+
 // 登出：清除 token（设备号保留，下次登录复用同一 user）。
 export async function logout(): Promise<void> {
   await clearToken();

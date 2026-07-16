@@ -34,6 +34,7 @@ export interface ThemeTokens {
   optionBtnBg: string;          // 选项按钮未选中底色（亮 #FFFFFF / 暗 rgba(255,255,255,0.08)）
   statusCardBg: string;         // 顶部状态轮播卡暖黄奶油底（亮 #FAFCE6 / 暗 cardBg）
   statusCardBorder: string;     // 状态卡描边（亮 #E8D49E / 暗透明）
+  cardBorder: string;            // 通用卡片描边（重试提示条等）
 }
 
 // 跨主题通用视觉令牌（不随主题变化，集中收口"反复微调"的视觉常量）
@@ -124,7 +125,8 @@ export function themeTokens(t: string): ThemeTokens {
           textInk: '#2B2620',
           optionBtnBg: '#FFFFFF',
           statusCardBg: '#FAFCE6',
-          statusCardBorder: '#E8D49E'
+          statusCardBorder: '#E8D49E',
+          cardBorder: 'rgba(0,0,0,0.08)'
         };
     case 'dark': // 暗黑：深蓝灰 + 微光
       return {
@@ -151,7 +153,8 @@ export function themeTokens(t: string): ThemeTokens {
           textInk: '#F2F2F7',
           optionBtnBg: 'rgba(255,255,255,0.08)',
           statusCardBg: '#1C1C28',
-          statusCardBorder: 'rgba(0,0,0,0)'
+          statusCardBorder: 'rgba(0,0,0,0)',
+          cardBorder: 'rgba(255,255,255,0.1)'
         };
     case 'paper': // 精致纸本：米白纸感，几乎纯色
       return {
@@ -178,7 +181,8 @@ export function themeTokens(t: string): ThemeTokens {
           textInk: '#2B2620',
           optionBtnBg: '#FFFFFF',
           statusCardBg: '#FAFCE6',
-          statusCardBorder: '#E8D49E'
+          statusCardBorder: '#E8D49E',
+          cardBorder: 'rgba(0,0,0,0.08)'
         };
     default: // liquid 液态玻璃：淡紫蓝绿极光
       return {
@@ -205,7 +209,8 @@ export function themeTokens(t: string): ThemeTokens {
           textInk: '#2B2620',
           optionBtnBg: '#FFFFFF',
           statusCardBg: '#FAFCE6',
-          statusCardBorder: '#E8D49E'
+          statusCardBorder: '#E8D49E',
+          cardBorder: 'rgba(0,0,0,0.08)'
         };
   }
 }

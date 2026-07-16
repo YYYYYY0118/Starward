@@ -4,7 +4,7 @@ import { themeTokens, uiTokens } from '../theme';
 import { healthColor, capsuleHealthColor, goalStatusText, formatDueDays, SUCCESS_GREEN } from '../utils/goalLogic';
 import { goalRepository } from '../data/GoalRepository';
 import { getApiBaseUrl } from '../data/http';
-import { ensureAuthToken } from '../data/auth';
+import { ensureAuthToken, refreshAuthToken } from '../data/auth';
 import { http } from '@kit.NetworkKit';
 import { SseParser, SseEvent } from '../utils/SseParser';
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
@@ -44,6 +44,8 @@ export struct ChatPage {
   @State statusIndex: number = 0;
   @State checkInIndex: number = 0; // 今日打卡卡片当前展示的计划索引
   @State checkInTick: number = 0; // C2：打卡状态迁入仓库后，用 tick 作为响应式刷新信号（源真相在 goalRepository）
+  @State retryUserText: string = ''; // P2.3：流式中断时保存用户输入，供重试复用
+  @State retryId: string = '';       // P2.3：中断消息的 id，非空时渲染重试提示条
   private checkInUnsub: (() => void) | null = null; // C2：仓库订阅注销句柄
   private dateTimer: number = -1;
   private statusTimer: number = -1;
@@ -439,7 +441,7 @@ export struct ChatPage {
         })
       }
       .width('100%')
-      .padding({ left: 16, right: 16, top: this.statusBarH + 18, bottom: 14 })
+      .padding({ left: 16, right: 16, top: this.statusBarH, bottom: 14 })
       .justifyContent(FlexAlign.SpaceBetween)
       .alignItems(VerticalAlign.Center)
 
@@ -537,6 +539,21 @@ export struct ChatPage {
               this.branchesCard(m)
             }
           }, (m: ChatMessage) => m.id)
+
+          // P2.3：流式中断重试提示条（非空时显示在最后一条消息下方）
+          if (this.retryId.length > 0) {
+            Row() {
+              Text('回复中断，点击重试')
+                .fontSize(13)
+                .fontColor(themeTokens(this.theme).textSecondary)
+                .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+                .borderRadius(uiTokens.pillRadius)
+                .border({ width: 1, color: themeTokens(this.theme).cardBorder })
+                .onClick(() => { this.doRetry(); })
+            }
+            .width('100%')
+            .padding({ left: 0 })
+          }
         }
         .padding({ left: 16, right: 16, top: 16, bottom: 8 })
       }
@@ -616,100 +633,11 @@ export struct ChatPage {
 
   // P2.2：手写 SSE 流式 sendToAI —— 直接用 @kit.NetworkKit 的 requestInStream，
   // 每次 dataReceive 分片立即用 SseParser 解析、逐 token 追加到气泡（真流式）。
-  // 比 fetch_event_source 可靠：后者在部分真机上把事件 emit 推迟到流结束，表现为一次性加载。
   // 占位「正在思考…」保留到首个 token 到达（即 loading 态），之后逐字拼接。
+  // P2.3：新增 token 过期自动刷新 + 流式中断重试（保留半截回复 + 点击重试）。
   private sendToAI(userText: string, aiId: string): void {
     ensureAuthToken().then((token: string): void => {
-      // 组装多轮上下文（同 P2.1 非流式逻辑）
-      const history: ChatHistoryItem[] = [];
-      for (let i = 0; i < this.messages.length; i++) {
-        const m: ChatMessage = this.messages[i];
-        if (m.id === aiId) break;
-        if (m.kind !== 'text') continue;
-        if (!m.text) continue;
-        const text: string = m.text;
-        if (text.startsWith('[AI 暂时无法回复]')) continue;
-        if (text === '正在思考…') continue; // 跳过自身占位
-        history.push({ role: m.role, content: text });
-      }
-
-      const url: string = getApiBaseUrl() + '/api/chat/stream';
-      const httpRequest: http.HttpRequest = http.createHttp();
-      const parser: SseParser = new SseParser();
-
-      // 把单个 SSE data 字符串（JSON）解析为 content delta 并追加到气泡
-      const appendToken = (rawData: string): void => {
-        if (rawData === '[DONE]') return;
-        try {
-          const chunk: Record<string, Object> = JSON.parse(rawData) as Record<string, Object>;
-          const choices: Array<Record<string, Object>> = chunk.choices as Array<Record<string, Object>>;
-          if (!choices || choices.length === 0) return;
-          const delta: Record<string, Object> = choices[0].delta as Record<string, Object>;
-          const text: string = (delta.content as string) ?? '';
-          if (text.length === 0) return;
-          const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
-          if (idx < 0) return;
-          const cur: ChatMessage = this.messages[idx];
-          // 首 token 前气泡是「正在思考…」占位 → 用 token 替换；之后逐字拼接
-          const baseText: string = (cur.text && cur.text !== '正在思考…') ? cur.text : '';
-          this.messages[idx] = { id: aiId, role: 'ai', kind: 'text', text: baseText + text };
-          // 整体重赋值新数组引用，强制 @State 刷新（逐字关键）
-          this.messages = [...this.messages];
-        } catch (_e) {
-          // JSON 解析异常：跳过当前 chunk（碎片或心跳包）
-        }
-      };
-
-      httpRequest.on('dataReceive', (data: ArrayBuffer): void => {
-        const events: SseEvent[] = parser.feed(data);
-        for (const evt of events) {
-          appendToken(evt.data);
-        }
-      });
-
-      httpRequest.on('dataEnd', (): void => {
-        const tail: SseEvent[] = parser.flush();
-        for (const evt of tail) {
-          appendToken(evt.data);
-        }
-        const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
-        if (idx >= 0) {
-          // 改 id 触发 ForEach diff 收尾（同非流式替换逻辑）
-          this.messages.splice(idx, 1, {
-            id: aiId + '_r',
-            role: 'ai',
-            kind: 'text',
-            text: this.messages[idx].text ?? '',
-          });
-        }
-        this.saveMessages();
-        httpRequest.destroy();
-      });
-
-      // requestInStream 的错误走 Promise 拒绝（on('error') 不在其重载里），用 .catch 接
-      httpRequest.requestInStream(url, {
-        method: http.RequestMethod.POST,
-        header: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer ' + token,
-          'Accept': 'text/event-stream',
-        },
-        extraData: JSON.stringify({ content: userText, history: history, persona: this.persona }),
-        readTimeout: 120000,
-      } as http.HttpRequestOptions).catch((err: BusinessError): void => {
-        // requestInStream 失败（连接/鉴权/超时等）：占位气泡转错误文案
-        const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
-        if (idx >= 0 && this.messages[idx].text === '正在思考…') {
-          this.messages.splice(idx, 1, {
-            id: aiId + '_r',
-            role: 'ai',
-            kind: 'text',
-            text: '[AI 暂时无法回复] ' + (err.message ?? '网络异常，请稍后再试'),
-          });
-          this.saveMessages();
-        }
-        httpRequest.destroy();
-      });
+      this.streamOnce(userText, aiId, token, 0);
     }).catch((_e: Object): void => {
       // 获取 token 失败：占位直接转错误
       const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
@@ -723,5 +651,140 @@ export struct ChatPage {
       }
       this.saveMessages();
     });
+  }
+
+  // P2.3：核心流式请求，支持 token 刷新重试。
+  // attempt=0 首次，attempt=1 token 刷新后的一次重试。
+  private streamOnce(userText: string, aiId: string, token: string, attempt: number): void {
+    // 组装多轮上下文（同 P2.1 非流式逻辑）
+    const history: ChatHistoryItem[] = [];
+    for (let i = 0; i < this.messages.length; i++) {
+      const m: ChatMessage = this.messages[i];
+      if (m.id === aiId) break;
+      if (m.kind !== 'text') continue;
+      if (!m.text) continue;
+      const text: string = m.text;
+      if (text.startsWith('[AI 暂时无法回复]')) continue;
+      if (text === '正在思考…') continue;
+      history.push({ role: m.role, content: text });
+    }
+
+    const url: string = getApiBaseUrl() + '/api/chat/stream';
+    const httpRequest: http.HttpRequest = http.createHttp();
+    const parser: SseParser = new SseParser();
+
+    const appendToken = (rawData: string): void => {
+      if (rawData === '[DONE]') return;
+      try {
+        const chunk: Record<string, Object> = JSON.parse(rawData) as Record<string, Object>;
+        const choices: Array<Record<string, Object>> = chunk.choices as Array<Record<string, Object>>;
+        if (!choices || choices.length === 0) return;
+        const delta: Record<string, Object> = choices[0].delta as Record<string, Object>;
+        const text: string = (delta.content as string) ?? '';
+        if (text.length === 0) return;
+        const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
+        if (idx < 0) return;
+        const cur: ChatMessage = this.messages[idx];
+        const baseText: string = (cur.text && cur.text !== '正在思考…') ? cur.text : '';
+        this.messages[idx] = { id: aiId, role: 'ai', kind: 'text', text: baseText + text };
+        this.messages = [...this.messages];
+      } catch (_e) {
+        // JSON 解析异常：跳过当前 chunk
+      }
+    };
+
+    httpRequest.on('dataReceive', (data: ArrayBuffer): void => {
+      const events: SseEvent[] = parser.feed(data);
+      for (const evt of events) {
+        appendToken(evt.data);
+      }
+    });
+
+    httpRequest.on('dataEnd', (): void => {
+      const tail: SseEvent[] = parser.flush();
+      for (const evt of tail) {
+        appendToken(evt.data);
+      }
+      const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
+      if (idx >= 0) {
+        this.messages.splice(idx, 1, {
+          id: aiId + '_r',
+          role: 'ai',
+          kind: 'text',
+          text: this.messages[idx].text ?? '',
+        });
+      }
+      this.saveMessages();
+      httpRequest.destroy();
+    });
+
+    httpRequest.requestInStream(url, {
+      method: http.RequestMethod.POST,
+      header: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + token,
+        'Accept': 'text/event-stream',
+      },
+      extraData: JSON.stringify({ content: userText, history: history, persona: this.persona }),
+      readTimeout: 120000,
+    } as http.HttpRequestOptions).catch((err: BusinessError): void => {
+      httpRequest.destroy();
+      const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
+      const hasContent: boolean = idx >= 0 && this.messages[idx].text !== '正在思考…';
+
+      if (hasContent) {
+        // 流式中断（已收到部分内容）：保留半截回复 + 显示重试提示
+        this.retryUserText = userText;
+        this.retryId = aiId;
+      } else if (attempt === 0) {
+        // 未收到任何数据 → 尝试 token 刷新后重试一次
+        refreshAuthToken().then((newToken: string): void => {
+          if (idx >= 0) {
+            this.messages[idx] = { id: aiId, role: 'ai', kind: 'text', text: '正在思考…' };
+            this.messages = [...this.messages];
+          }
+          this.streamOnce(userText, aiId, newToken, 1);
+        }).catch((): void => {
+          if (idx >= 0) {
+            this.messages.splice(idx, 1, {
+              id: aiId + '_r', role: 'ai', kind: 'text',
+              text: '[AI 暂时无法回复] 登录失效，请重启应用',
+            });
+            this.messages = [...this.messages];
+            this.saveMessages();
+          }
+        });
+      } else {
+        // 已重试过仍然失败 → 显示错误
+        if (idx >= 0) {
+          this.messages.splice(idx, 1, {
+            id: aiId + '_r', role: 'ai', kind: 'text',
+            text: '[AI 暂时无法回复] ' + (err.message ?? '网络异常，请稍后再试'),
+          });
+          this.messages = [...this.messages];
+          this.saveMessages();
+        }
+      }
+    });
+  }
+
+  // P2.3：流式中断后点击重试 → 移除半截回复 + 重试提示条，完整重新生成
+  private doRetry(): void {
+    const userText: string = this.retryUserText;
+    const oldId: string = this.retryId;
+    this.retryUserText = '';
+    this.retryId = '';
+
+    // 移除半截回复
+    const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === oldId);
+    if (idx >= 0) {
+      this.messages.splice(idx, 1);
+    }
+
+    // 重新发送
+    const aiId: string = 'a' + Date.now().toString();
+    this.messages.push({ id: aiId, role: 'ai', kind: 'text', text: '正在思考…' });
+    this.saveMessages();
+    this.sendToAI(userText, aiId);
   }
 }

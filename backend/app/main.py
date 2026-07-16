@@ -28,12 +28,17 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# 生产环境收紧 CORS：methods/headers 不再全开，仅放行实际使用的能力。
+_is_prod = settings.ENVIRONMENT.strip().lower() == "production"
+_cors_methods = ["*"] if not _is_prod else ["GET", "POST", "PUT", "DELETE", "OPTIONS"]
+_cors_headers = ["*"] if not _is_prod else ["Authorization", "Content-Type"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.CORS_ORIGINS,
+    allow_origins=settings.cors_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=_cors_methods,
+    allow_headers=_cors_headers,
 )
 
 
