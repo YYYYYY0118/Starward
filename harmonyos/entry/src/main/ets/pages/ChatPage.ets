@@ -1,5 +1,6 @@
 // 对话页（F1 创建 / F2 打开即达 / F4 纠偏 / 周检视 的统一入口，对齐手机版 2a/2c/2d/2e）
-import { ChatMessage, DraftStep, themeTokens, uiTokens, Goal, Health, TodayStatus, TodayTask } from '../models';
+import { ChatMessage, DraftStep, Goal, Health, TodayStatus, TodayTask } from '../models';
+import { themeTokens, uiTokens } from '../theme';
 import { healthColor, capsuleHealthColor, goalStatusText, formatDueDays, SUCCESS_GREEN } from '../utils/goalLogic';
 import { goalRepository } from '../data/GoalRepository';
 import { getApiBaseUrl } from '../data/http';
@@ -20,22 +21,13 @@ interface ChatHistoryItem {
 
 // P2.2：SSE 事件结构见 ets/utils/SseParser.ets（SseEvent，由手写解析器产出）
 
-// 主题材质中文映射 + 颜色圆点
+// 主题材质中文映射（颜色圆点已收口到 themeTokens(theme).themeDot）
 function themeLabel(t: string): string {
   switch (t) {
     case 'warm': return '暖调玻璃';
     case 'dark': return '暗黑';
     case 'paper': return '精致纸本';
     default: return '液态玻璃';
-  }
-}
-
-function themeDot(t: string): string {
-  switch (t) {
-    case 'warm': return '#F7C97E';
-    case 'dark': return '#1D1D1F';
-    case 'paper': return '#F5F0E8';
-    default: return '#AECBFA';
   }
 }
 
@@ -59,6 +51,7 @@ export struct ChatPage {
   private mainWindow: window.Window | null = null;
   private inputController: TextInputController = new TextInputController(); // 输入框控制器：发送后 stopEditing 收起键盘
   private navSafeHeight: number = 0; // 底部导航手势条安全区高度(vp)，键盘高度含此区，需扣除
+  @State statusBarH: number = 0;     // 顶部状态栏高度(vp)；全屏沉浸下用于把顶部 pill 下移到状态栏正下方
   private static readonly TAB_BAR_H: number = 50; // Index TabBar 内容高(vp)，输入区在其上方须一并扣除
   private chatPref: preferences.Preferences | undefined = undefined; // P2.1：消息持久化（preferences 落盘）
 
@@ -80,6 +73,9 @@ export struct ChatPage {
       this.mainWindow = win;
       const area: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
       this.navSafeHeight = px2vp(area.bottomRect.height);
+      // 全屏沉浸下状态栏悬浮在顶部，顶部 pill 需主动避让其高度，否则被时间/电量盖住或贴顶
+      const sysArea: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+      this.statusBarH = px2vp(sysArea.topRect.height);
       win.on('keyboardHeightChange', this.keyboardHandler);
     });
     this.updateTime();
@@ -223,29 +219,29 @@ export struct ChatPage {
       Column() {
         Text('星图还是空的，先去「星图」添加目标吧')
           .fontSize(14)
-          .fontColor(themeTokens(this.theme).isDark ? themeTokens(this.theme).textSecondary : '#8C6D36')
+          .fontColor(themeTokens(this.theme).isDark ? themeTokens(this.theme).textSecondary : uiTokens.accentGold)
       }
       .width('100%')
       .padding({ left: 20, right: 20, top: 18, bottom: 18 })
       .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
       .borderRadius(20)
-      .border({ width: 1, color: themeTokens(this.theme).isDark ? 'rgba(255,255,255,0.12)' : '#E1E5EC' })
+      .border({ width: 1, color: themeTokens(this.theme).isDark ? uiTokens.cardBorderDark : uiTokens.cardBorderLight })
     } else {
       Column({ space: 16 }) {
       // 顶部标签行：日检视 · 目标名 · 连续 N 天
       Row({ space: 8 }) {
         Text('日检视')
           .fontSize(12)
-          .fontColor('#8C6D36')
+          .fontColor(uiTokens.accentGold)
         Text('·')
           .fontSize(12)
-          .fontColor('#B8A47D')
+          .fontColor(uiTokens.accentGoldSoft)
         Text(this.getCheckInGoal().title)
           .fontSize(12)
-          .fontColor('#8C6D36')
+          .fontColor(uiTokens.accentGold)
         Text('·')
           .fontSize(12)
-          .fontColor('#B8A47D')
+          .fontColor(uiTokens.accentGoldSoft)
         Text(`连续 ${this.getCheckInTask()?.streakDays ?? 0} 天`)
           .fontSize(12)
           .fontColor(SUCCESS_GREEN)
@@ -258,12 +254,12 @@ export struct ChatPage {
           Text(`${this.getCheckInTask()?.title ?? '今日任务'}。`)
             .fontSize(24)
             .fontWeight(FontWeight.Bold)
-            .fontColor(themeTokens(this.theme).isDark ? themeTokens(this.theme).textPrimary : '#2B2620')
+            .fontColor(themeTokens(this.theme).textInk)
             .lineHeight(30)
           Text(this.getCheckInTask()?.question ?? '完成了吗？')
             .fontSize(24)
             .fontWeight(FontWeight.Bold)
-            .fontColor(themeTokens(this.theme).isDark ? themeTokens(this.theme).textPrimary : '#2B2620')
+            .fontColor(themeTokens(this.theme).textInk)
             .lineHeight(30)
         }
         .layoutWeight(1)
@@ -286,20 +282,20 @@ export struct ChatPage {
               .fontWeight(FontWeight.Medium)
               .fontColor(
                 this.currentTodayStatus(this.getCheckInGoal().id) === this.optionStatus(idx)
-                  ? '#FFFFFF'
-                  : (themeTokens(this.theme).isDark ? themeTokens(this.theme).textPrimary : '#2B2620')
+                  ? uiTokens.selectedBtnText
+                  : themeTokens(this.theme).textInk
               )
           }
             .backgroundColor(
               this.currentTodayStatus(this.getCheckInGoal().id) === this.optionStatus(idx)
-                ? '#1D1D1F'
-                : (themeTokens(this.theme).isDark ? 'rgba(255,255,255,0.08)' : '#FFFFFF')
+                ? uiTokens.selectedBtnBg
+                : themeTokens(this.theme).optionBtnBg
             )
             .borderRadius(uiTokens.pillRadius)
             .padding({ left: 18, right: 18, top: 10, bottom: 10 })
             .border({
               width: this.currentTodayStatus(this.getCheckInGoal().id) === this.optionStatus(idx) ? 0 : 0.5,
-              color: themeTokens(this.theme).isDark ? 'rgba(255,255,255,0.18)' : 'rgba(0,0,0,0.08)'
+              color: themeTokens(this.theme).isDark ? uiTokens.btnBorderDark : uiTokens.btnBorderLight
             })
             .onClick(() => {
               this.setTodayStatus(this.getCheckInGoal().id, this.optionStatus(idx));
@@ -312,7 +308,7 @@ export struct ChatPage {
     .padding({ left: 20, right: 20, top: 18, bottom: 18 })
       .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
       .borderRadius(20)
-    .border({ width: 1, color: themeTokens(this.theme).isDark ? 'rgba(255,255,255,0.12)' : '#E1E5EC' })
+    .border({ width: 1, color: themeTokens(this.theme).isDark ? uiTokens.cardBorderDark : uiTokens.cardBorderLight })
     .gesture(
       SwipeGesture({ direction: SwipeDirection.Vertical })
         .onAction((event: GestureEvent) => {
@@ -356,7 +352,7 @@ export struct ChatPage {
           .borderRadius(uiTokens.pillRadius)
           .border({
             width: 0.5,
-            color: themeTokens(this.theme).isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.06)'
+            color: themeTokens(this.theme).isDark ? uiTokens.cardBorderDark : uiTokens.cardBorderLightSoft
           })
         }
       }, (g: Goal) => g.id)
@@ -428,7 +424,7 @@ export struct ChatPage {
           Circle()
             .width(8)
             .height(8)
-            .fill(themeDot(this.theme))
+            .fill(themeTokens(this.theme).themeDot)
           Text(themeLabel(this.theme))
             .fontSize(13)
             .fontColor(themeTokens(this.theme).textSecondary)
@@ -443,7 +439,7 @@ export struct ChatPage {
         })
       }
       .width('100%')
-      .padding({ left: 16, right: 16, top: 18, bottom: 14 })
+      .padding({ left: 16, right: 16, top: this.statusBarH + 18, bottom: 14 })
       .justifyContent(FlexAlign.SpaceBetween)
       .alignItems(VerticalAlign.Center)
 
@@ -471,8 +467,8 @@ export struct ChatPage {
           .width('100%')
           .padding({ left: 14, right: 14, top: 12, bottom: 12 })
           // 暖黄奶油色卡片（非暗黑主题下，比原 #F5F2ED 更黄更深一档），细黄边框；暗黑主题仍用 theme cardBg 且不描黄边
-          .backgroundColor(themeTokens(this.theme).isDark ? themeTokens(this.theme).cardBg : '#FAFCE6')
-          .border({ width: themeTokens(this.theme).isDark ? 0 : 0.5, color: '#E8D49E' })
+          .backgroundColor(themeTokens(this.theme).isDark ? themeTokens(this.theme).cardBg : themeTokens(this.theme).statusCardBg)
+          .border({ width: themeTokens(this.theme).isDark ? 0 : 0.5, color: themeTokens(this.theme).statusCardBorder })
           .borderRadius(uiTokens.cardRadius)
           .alignItems(VerticalAlign.Center)
           .onClick(() => {
@@ -481,11 +477,11 @@ export struct ChatPage {
         } else {
           Text('星图还是空的，去「星图」添加第一个目标吧')
             .fontSize(14)
-            .fontColor(themeTokens(this.theme).isDark ? themeTokens(this.theme).textSecondary : '#8C6D36')
+            .fontColor(themeTokens(this.theme).isDark ? themeTokens(this.theme).textSecondary : uiTokens.accentGold)
             .width('100%')
             .padding({ left: 14, right: 14, top: 12, bottom: 12 })
-            .backgroundColor(themeTokens(this.theme).isDark ? themeTokens(this.theme).cardBg : '#FAFCE6')
-            .border({ width: themeTokens(this.theme).isDark ? 0 : 0.5, color: '#E8D49E' })
+            .backgroundColor(themeTokens(this.theme).isDark ? themeTokens(this.theme).cardBg : themeTokens(this.theme).statusCardBg)
+            .border({ width: themeTokens(this.theme).isDark ? 0 : 0.5, color: themeTokens(this.theme).statusCardBorder })
             .borderRadius(uiTokens.cardRadius)
         }
       }
@@ -516,7 +512,7 @@ export struct ChatPage {
                 Blank()
                 Text(m.text ?? '')
                   .fontSize(15)
-                  .fontColor('#FFFFFF')
+                  .fontColor(uiTokens.userBubbleText)
                   .padding(12)
                   .backgroundColor($r('app.color.accent_blue'))
                   .borderRadius(12)
@@ -555,7 +551,7 @@ export struct ChatPage {
           })
           .layoutWeight(1)
           .height(32)
-          .backgroundColor('rgba(255,255,255,0)')
+          .backgroundColor(uiTokens.transparent)
           .borderRadius(uiTokens.pillRadius)
           .padding({ left: 8, right: 8 })
           .fontColor(themeTokens(this.theme).textPrimary)
@@ -603,6 +599,7 @@ export struct ChatPage {
     })
     .backgroundImage(this.theme === 'liquid' ? $r('app.media.glass_bg') : $r('app.media.transparent'))
     .backgroundImageSize(ImageSize.Cover)
+    .expandSafeArea()
   }
 
   // P2.1：把消息数组持久化到 preferences（切 Tab/重进不丢）

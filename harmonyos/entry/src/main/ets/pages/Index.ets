@@ -1,8 +1,9 @@
 import { BoardPage } from './BoardPage';
 import { ChatPage } from './ChatPage';
 import { SettingsPage } from './SettingsPage';
-import { themeTokens } from '../models';
+import { themeTokens, SYS_BAR_TRANSPARENT } from '../theme';
 import { goalRepository } from '../data/GoalRepository';
+import { window } from '@kit.ArkUI';
 
 @Entry
 @Component
@@ -11,10 +12,38 @@ struct Index {
   @State private ready: boolean = false;
   @State private loadError: string = '';
   @StorageLink('theme')
+  @Watch('onThemeChange')
   theme: string = 'liquid';
+
+  private mainWin: window.Window | null = null;
 
   aboutToAppear(): void {
     this.loadData();
+    // 跟随主题同步状态栏/导航条：系统栏默认是系统色，与页面 pageBg 不融合；
+    // 此处把背景设为当前主题兜底底色 pageBg、内容色取 textPrimary（暗色主题自动反白），
+    // 使顶部消息栏与北极星背景一致、且时间/电量始终可读。
+    window.getLastWindow(getContext(this)).then((win: window.Window) => {
+      this.mainWin = win;
+      this.applySystemBar();
+    }).catch(() => {});
+  }
+
+  // 主题切换（@Watch）或窗口就绪时调用：把系统栏（顶部状态栏 + 底部导航条）配色同步为当前主题
+  private onThemeChange(): void {
+    this.applySystemBar();
+  }
+
+  private applySystemBar(): void {
+    if (!this.mainWin) {
+      return;
+    }
+    const t = themeTokens(this.theme);
+    this.mainWin.setWindowSystemBarProperties({
+      statusBarColor: SYS_BAR_TRANSPARENT,
+      statusBarContentColor: t.textPrimary,
+      navigationBarColor: SYS_BAR_TRANSPARENT,
+      navigationBarContentColor: t.textPrimary
+    }).catch(() => {});
   }
 
   // 启动门控：先登录拿 token，再拉真实看板；完成后才放行三 Tab 页面的首次渲染
@@ -73,6 +102,7 @@ struct Index {
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Center)
     .backgroundColor(themeTokens(this.theme).pageBg)
+    .expandSafeArea()
   }
 
   // 门控页：加载中 / 加载失败（带重试）
@@ -134,6 +164,7 @@ struct Index {
         this.currentTab = index;
       })
       .backgroundColor(themeTokens(this.theme).pageBg)
+      .expandSafeArea()
       .width('100%')
       .height('100%')
     }

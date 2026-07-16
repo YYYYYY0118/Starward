@@ -1,6 +1,7 @@
 // 长期目标详情 Sheet（底部上拉弹窗）。由 BoardPage 配合 BottomSheet 使用，
 // 自身负责 70% 高度、顶部圆角与上滑过渡；关闭通过 @Link show 反写。
-import { Goal, Milestone, MilestoneStatus, themeTokens, uiTokens } from '../models';
+import { Goal, Milestone, MilestoneStatus } from '../models';
+import { themeTokens, uiTokens } from '../theme';
 import { milestoneColor, milestoneLabel, ACCENT_WARN, SUCCESS_GREEN, SUCCESS_BG } from '../utils/goalLogic';
 
 @Component

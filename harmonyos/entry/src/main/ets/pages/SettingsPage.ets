@@ -3,7 +3,7 @@
 import {
   themeTokens,
   uiTokens
-} from '../models';
+} from '../theme';
 import { goalRepository } from '../data/GoalRepository';
 import { AppCard } from '../components/AppCard';
 import { EntryRow } from '../components/EntryRow';
@@ -251,5 +251,6 @@ export struct SettingsPage {
     })
     .backgroundImage(this.theme === 'liquid' ? $r('app.media.glass_bg') : $r('app.media.transparent'))
     .backgroundImageSize(ImageSize.Cover)
+    .expandSafeArea()
   }
 }

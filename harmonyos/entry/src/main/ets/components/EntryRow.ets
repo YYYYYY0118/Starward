@@ -1,7 +1,7 @@
 // 通用列表入口行：标题 + 可选副标题(下方) + 可选右侧文本 + 可选箭头，统一三页面"标题 + ›"手写重复。
 // 用法：EntryRow({ title: '关于北极星', onClickRow: () => {...} })
 //       EntryRow({ title: '星徽册', rightText: '3 枚', onClickRow: () => {...} })
-import { themeTokens } from '../models';
+import { themeTokens } from '../theme';
 
 @Component
 export struct EntryRow {

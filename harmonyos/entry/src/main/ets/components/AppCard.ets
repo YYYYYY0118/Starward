@@ -1,6 +1,6 @@
 // 通用圆角卡片容器：统一 padding + 背景 + 圆角，消灭各页面十余处手写重复。
 // 用法（尾随闭包）：AppCard() { Column() { ... } }
-import { themeTokens, uiTokens } from '../models';
+import { themeTokens, uiTokens } from '../theme';
 
 @Component
 export struct AppCard {

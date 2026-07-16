@@ -1,7 +1,7 @@
 // 通用底部详情 Sheet：蒙层 + 显隐 + 淡入淡出过渡。
 // 内容组件自身负责高度（如 70%）、顶部圆角与上滑（translate）过渡，本组件只管遮罩与开关。
 // 用法：BottomSheet({ show: $showDetail }) { SomeSheet({ ..., show: $showDetail }) }
-import { themeTokens } from '../models';
+import { themeTokens } from '../theme';
 
 @Component
 export struct BottomSheet {
