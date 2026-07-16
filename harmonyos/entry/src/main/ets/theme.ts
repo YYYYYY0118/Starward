@@ -7,6 +7,8 @@ export type ThemeName = 'liquid' | 'warm' | 'dark' | 'paper';
 
 // 系统状态栏 / 导航栏透明色（8 位 hex，带 alpha 通道；全透使页面背景晕染透出）。
 // 用于 window.setWindowSystemBarProperties 的 statusBarColor / navigationBarColor。
+// ⚠️ ArkUI 的 8 位 hex 按 #AARRGGBB 解析；若写 #RRGGBBAA 会把 alpha 当成颜色，导致透明色变成实心色。
+// 需要半透明时建议统一用 rgba(r,g,b,a)，避免踩坑。
 export const SYS_BAR_TRANSPARENT: string = '#00000000';
 
 export interface ThemeTokens {
@@ -27,7 +29,7 @@ export interface ThemeTokens {
   inputPh: string;              // 占位符颜色
   sendGrad: [ResourceColor, number][]; // 发送按钮渐变（180deg 用 colors）
   sendText: string;             // 发送按钮文字色
-  inputAreaBg: ResourceColor;   // 输入区外层半透明背景
+  inputAreaBg: ResourceColor;   // 输入区外层实色背景（消息滚到其下方自然遮挡）
   inputAreaGrad: [ResourceColor, number][]; // 输入区玻璃渐变（liquid 折射高光，其余主题纯色等效）
   themeDot: string;             // 主题材质指示圆点颜色（原 ChatPage.themeDot 复制，收回单真相）
   textInk: string;              // 强调型深色文字（亮 #2B2620，暗回退 textPrimary）
@@ -66,6 +68,7 @@ export interface UiTokens {
   cardBorderLightSoft: string; // 卡片淡描边（亮 rgba(0,0,0,0.06)）
   btnBorderLight: string;      // 选项按钮描边（亮 rgba(0,0,0,0.08)）
   btnBorderDark: string;       // 选项按钮描边（暗 rgba(255,255,255,0.18)）
+  chatScrollBottomPad: number; // ChatPage 消息 Scroll 底部内边距，避免最后一条消息被输入区盖住（vp）
 }
 
 export const uiTokens: UiTokens = {
@@ -95,7 +98,8 @@ export const uiTokens: UiTokens = {
   cardBorderDark: 'rgba(255,255,255,0.12)',
   cardBorderLightSoft: 'rgba(0,0,0,0.06)',
   btnBorderLight: 'rgba(0,0,0,0.08)',
-  btnBorderDark: 'rgba(255,255,255,0.18)'
+  btnBorderDark: 'rgba(255,255,255,0.18)',
+  chatScrollBottomPad: 90
 };
 
 export function themeTokens(t: string): ThemeTokens {
@@ -119,8 +123,8 @@ export function themeTokens(t: string): ThemeTokens {
         inputPh: '#8d7a5e',
           sendGrad: [['#8a5c10', 0.0], ['#8a5c10', 1.0]],
           sendText: '#fdf6e8',
-          inputAreaBg: 'rgba(255,253,246,0.55)',
-          inputAreaGrad: [['rgba(255,253,246,0.55)', 0.0], ['rgba(255,253,246,0.55)', 1.0]],
+          inputAreaBg: '#FCF8F2',
+          inputAreaGrad: [['#FCF8F2', 0.0], ['#FCF8F2', 1.0]],
           themeDot: '#F7C97E',
           textInk: '#2B2620',
           optionBtnBg: '#FFFFFF',
@@ -147,8 +151,8 @@ export function themeTokens(t: string): ThemeTokens {
         inputPh: '#8a7c62',
           sendGrad: [['#e9b64d', 0.0], ['#c08a1e', 1.0]],
           sendText: '#241a06',
-          inputAreaBg: 'rgba(28,28,40,0.6)',
-          inputAreaGrad: [['rgba(28,28,40,0.6)', 0.0], ['rgba(28,28,40,0.6)', 1.0]],
+          inputAreaBg: '#0F0F16',
+          inputAreaGrad: [['#0F0F16', 0.0], ['#0F0F16', 1.0]],
           themeDot: '#1D1D1F',
           textInk: '#F2F2F7',
           optionBtnBg: 'rgba(255,255,255,0.08)',
@@ -175,8 +179,8 @@ export function themeTokens(t: string): ThemeTokens {
         inputPh: '#98876d',
           sendGrad: [['#c8922e', 0.0], ['#a9720f', 1.0]],
           sendText: '#fdf6e8',
-          inputAreaBg: 'rgba(255,253,246,0.55)',
-          inputAreaGrad: [['rgba(255,253,246,0.55)', 0.0], ['rgba(255,253,246,0.55)', 1.0]],
+          inputAreaBg: '#FBF8F1',
+          inputAreaGrad: [['#FBF8F1', 0.0], ['#FBF8F1', 1.0]],
           themeDot: '#F5F0E8',
           textInk: '#2B2620',
           optionBtnBg: '#FFFFFF',
@@ -203,8 +207,8 @@ export function themeTokens(t: string): ThemeTokens {
         inputPh: '#8a8a92',
           sendGrad: [['#1d1d1f', 0.0], ['#1d1d1f', 1.0]],
           sendText: '#ffffff',
-          inputAreaBg: 'transparent',
-          inputAreaGrad: [['rgba(255,255,255,0.6)', 0.0], ['rgba(255,255,255,0.34)', 0.5], ['rgba(255,255,255,0.18)', 1.0]],
+          inputAreaBg: '#FAFAFC',
+          inputAreaGrad: [['#FAFAFC', 0.0], ['#FAFAFC', 1.0]],
           themeDot: '#AECBFA',
           textInk: '#2B2620',
           optionBtnBg: '#FFFFFF',

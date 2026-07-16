@@ -7,7 +7,7 @@ import {
 import { goalRepository } from '../data/GoalRepository';
 import { AppCard } from '../components/AppCard';
 import { EntryRow } from '../components/EntryRow';
-import { promptAction } from '@kit.ArkUI';
+import { promptAction, window } from '@kit.ArkUI';
 
 @Component
 export struct SettingsPage {
@@ -17,6 +17,14 @@ export struct SettingsPage {
   theme: string = 'liquid';
   @StorageLink('starReminderTime')
   starReminderTime: string = '21:00';
+  @State statusBarH: number = 0; // 顶部状态栏高度(vp)，全屏沉浸下用于把顶部标题下移到状态栏正下方
+
+  aboutToAppear(): void {
+    window.getLastWindow(getContext(this)).then((win: window.Window) => {
+      const sysArea: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+      this.statusBarH = px2vp(sysArea.topRect.height);
+    }).catch(() => {});
+  }
 
   // 占位入口的统一反馈（交互阶段再接真实逻辑）
   showTodo(feature: string): void {
@@ -124,7 +132,7 @@ export struct SettingsPage {
             .fontColor(themeTokens(this.theme).textPrimary)
         }
         .width('100%')
-        .padding({ left: 16, right: 16, top: 18 })
+        .padding({ left: 16, right: 16, top: this.statusBarH })
         .alignItems(VerticalAlign.Center)
 
         // AI 人设（F7）：左侧表情，右侧标题 + 双胶囊

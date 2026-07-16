@@ -62,8 +62,8 @@ export interface AlertItem {
   level: Health;           // 预警等级复用健康色
 }
 
-// 对话消息：文本 / 拆解草案 / 分支出口 三类
-export type ChatKind = 'text' | 'draft' | 'branches';
+// 对话消息：文本 / 拆解草案 / 分支出口 / 目标确认卡 四类
+export type ChatKind = 'text' | 'draft' | 'branches' | 'goal_draft';
 
 export interface DraftStep {
   text: string;
@@ -78,6 +78,47 @@ export interface ChatMessage {
   draftTitle?: string;
   steps?: DraftStep[];
   branches?: string[];
+  // —— goal_draft 确认卡专用（抽取端点返回的 GoalCreate 投影）——
+  goalType?: GoalType;     // 'long' | 'short'
+  polaris?: string;       // 北极星内核
+  dueDays?: number;       // short 目标预计天数
+}
+
+// 目标抽取草稿（/api/chat/extract-goal 返回，对齐后端 GoalCreate）
+export interface GoalDraftCreate {
+  title: string;
+  type: GoalType;
+  polaris?: string;
+  milestones?: { title: string }[];
+  currentActions?: string[];
+  dueDays?: number;
+  startDate?: string;
+  endDate?: string;
+}
+
+// 由抽取草稿构造一个前端 Goal（默认值：新建、绿色健康、进度 0）
+export function buildGoalFromDraft(d: GoalDraftCreate): Goal {
+  const milestones: Milestone[] | undefined = d.milestones?.map(
+    (m: { title: string }, i: number): Milestone => ({
+      id: 'm' + Date.now().toString() + '_' + i.toString(),
+      title: m.title,
+      status: 'todo',
+    })
+  );
+  return {
+    id: 'g' + Date.now().toString(),
+    title: d.title,
+    type: d.type,
+    progress: 0,
+    health: 'green',
+    nextAction: '',
+    polaris: d.polaris,
+    milestones: milestones,
+    currentActions: d.currentActions,
+    dueDays: d.dueDays,
+    startDate: d.startDate,
+    endDate: d.endDate,
+  };
 }
 
 // ---- 本地 mock 数据（对齐 iOS-v2 星图结构）----

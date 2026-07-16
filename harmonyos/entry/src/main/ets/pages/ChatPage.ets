@@ -1,13 +1,13 @@
 // 对话页（F1 创建 / F2 打开即达 / F4 纠偏 / 周检视 的统一入口，对齐手机版 2a/2c/2d/2e）
-import { ChatMessage, DraftStep, Goal, Health, TodayStatus, TodayTask } from '../models';
+import { ChatMessage, DraftStep, Goal, GoalDraftCreate, Health, TodayStatus, TodayTask } from '../models';
 import { themeTokens, uiTokens } from '../theme';
 import { healthColor, capsuleHealthColor, goalStatusText, formatDueDays, SUCCESS_GREEN } from '../utils/goalLogic';
 import { goalRepository } from '../data/GoalRepository';
-import { getApiBaseUrl } from '../data/http';
+import { getApiBaseUrl, post } from '../data/http';
 import { ensureAuthToken, refreshAuthToken } from '../data/auth';
 import { http } from '@kit.NetworkKit';
 import { SseParser, SseEvent } from '../utils/SseParser';
-import { KeyboardAvoidMode, window } from '@kit.ArkUI';
+import { KeyboardAvoidMode, window, promptAction } from '@kit.ArkUI';
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
@@ -20,6 +20,11 @@ interface ChatHistoryItem {
 }
 
 // P2.2：SSE 事件结构见 ets/utils/SseParser.ets（SseEvent，由手写解析器产出）
+
+// P2.4：抽取端点响应（goal 为 null 表示本轮未形成明确目标）
+interface ExtractGoalResp {
+  goal: GoalDraftCreate | null;
+}
 
 // 主题材质中文映射（颜色圆点已收口到 themeTokens(theme).themeDot）
 function themeLabel(t: string): string {
@@ -414,6 +419,88 @@ export struct ChatPage {
     .alignItems(VerticalAlign.Center)
   }
 
+  // P2.4：目标确认卡（AI 主动提议）。展示抽取到的目标草稿，用户确认后落库。
+  @Builder
+  goalDraftCard(m: ChatMessage) {
+    Column({ space: 10 }) {
+      Text('我注意到你想做这件事，要存成星图目标吗？')
+        .fontSize(13)
+        .fontColor(themeTokens(this.theme).textSecondary)
+        .alignSelf(ItemAlign.Start)
+
+      // 标题 + 长/短徽章
+      Row({ space: 8 }) {
+        Text(m.draftTitle ?? '')
+          .fontSize(15)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(themeTokens(this.theme).textPrimary)
+          .layoutWeight(1)
+        Text(m.goalType === 'long' ? '长期' : '短期')
+          .fontSize(12)
+          .fontColor($r('app.color.accent_blue'))
+          .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+          .backgroundColor(themeTokens(this.theme).bubbleAi)
+          .borderRadius(12)
+      }
+      .width('100%')
+
+      // 北极星内核
+      if (m.polaris !== undefined && m.polaris.length > 0) {
+        Text('★ ' + m.polaris)
+          .fontSize(13)
+          .fontColor(themeTokens(this.theme).textSecondary)
+          .alignSelf(ItemAlign.Start)
+      }
+
+      // 里程碑
+      ForEach(m.steps ?? [], (s: DraftStep) => {
+        Row({ space: 8 }) {
+          Text('○')
+            .fontColor(themeTokens(this.theme).textTertiary)
+          Text(s.text)
+            .fontSize(13)
+            .fontColor(themeTokens(this.theme).textSecondary)
+            .layoutWeight(1)
+        }
+        .width('100%')
+      }, (s: DraftStep) => s.text)
+
+      // short 目标预计天数
+      if (m.goalType === 'short' && m.dueDays !== undefined) {
+        Text(`预计 ${m.dueDays} 天内完成`)
+          .fontSize(12)
+          .fontColor(themeTokens(this.theme).textTertiary)
+          .alignSelf(ItemAlign.Start)
+      }
+
+      // 操作按钮
+      Row({ space: 10 }) {
+        Button('存为目标', { type: ButtonType.Normal })
+          .height(36)
+          .fontSize(13)
+          .fontColor(uiTokens.userBubbleText)
+          .backgroundColor($r('app.color.accent_blue'))
+          .borderRadius(18)
+          .onClick(() => { this.saveGoalDraft(m); })
+        Button('忽略', { type: ButtonType.Normal })
+          .height(36)
+          .fontSize(13)
+          .fontColor(themeTokens(this.theme).textSecondary)
+          .backgroundColor(themeTokens(this.theme).bubbleAi)
+          .borderRadius(18)
+          .onClick(() => { this.dismissGoalDraft(m); })
+      }
+      .width('100%')
+      .justifyContent(FlexAlign.End)
+    }
+    .width('100%')
+    .padding(14)
+    .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
+    .borderRadius(uiTokens.cardRadius)
+    .margin({ left: 16, right: 16 })
+    .alignItems(HorizontalAlign.Start)
+  }
+
   build() {
     Column() {
       // 日期时间 + 主题材质 pill
@@ -506,106 +593,116 @@ export struct ChatPage {
       .margin({ top: 12 })
       .padding({ left: 16, right: 16 })
 
-      Scroll() {
-        Column({ space: 12 }) {
-          ForEach(this.messages, (m: ChatMessage) => {
-            if (m.role === 'user') {
-              Row() {
-                Blank()
-                Text(m.text ?? '')
-                  .fontSize(15)
-                  .fontColor(uiTokens.userBubbleText)
-                  .padding(12)
-                  .backgroundColor($r('app.color.accent_blue'))
-                  .borderRadius(12)
-                  .constraintSize({ maxWidth: '78%' })
+      // 消息区 + 底部输入区：包在同一 Stack，消息可滚到输入区下方，由输入区实色底自然遮挡（不做渐变遮罩）。
+      Stack({ alignContent: Alignment.Bottom }) {
+        Scroll() {
+          Column({ space: 12 }) {
+            ForEach(this.messages, (m: ChatMessage) => {
+              if (m.role === 'user') {
+                Row() {
+                  Blank()
+                  Text(m.text ?? '')
+                    .fontSize(15)
+                    .fontColor(uiTokens.userBubbleText)
+                    .padding(12)
+                    .backgroundColor($r('app.color.accent_blue'))
+                    .borderRadius(12)
+                    .constraintSize({ maxWidth: '78%' })
+                }
+                .width('100%')
+              } else if (m.kind === 'text') {
+                Row() {
+                  Text(m.text ?? '')
+                    .fontSize(15)
+                    .fontColor(themeTokens(this.theme).textPrimary)
+                    .padding(12)
+                    .backgroundColor(themeTokens(this.theme).bubbleAi)
+                    .borderRadius(12)
+                    .constraintSize({ maxWidth: '78%' })
+                  Blank()
+                }
+                .width('100%')
+              } else if (m.kind === 'draft') {
+                this.draftCard(m)
+              } else if (m.kind === 'goal_draft') {
+                this.goalDraftCard(m)
+              } else {
+                this.branchesCard(m)
               }
-              .width('100%')
-            } else if (m.kind === 'text') {
-              Row() {
-                Text(m.text ?? '')
-                  .fontSize(15)
-                  .fontColor(themeTokens(this.theme).textPrimary)
-                  .padding(12)
-                  .backgroundColor(themeTokens(this.theme).bubbleAi)
-                  .borderRadius(12)
-                  .constraintSize({ maxWidth: '78%' })
-                Blank()
-              }
-              .width('100%')
-            } else if (m.kind === 'draft') {
-              this.draftCard(m)
-            } else {
-              this.branchesCard(m)
-            }
-          }, (m: ChatMessage) => m.id)
+            }, (m: ChatMessage) => m.id)
 
-          // P2.3：流式中断重试提示条（非空时显示在最后一条消息下方）
-          if (this.retryId.length > 0) {
-            Row() {
-              Text('回复中断，点击重试')
-                .fontSize(13)
-                .fontColor(themeTokens(this.theme).textSecondary)
-                .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-                .borderRadius(uiTokens.pillRadius)
-                .border({ width: 1, color: themeTokens(this.theme).cardBorder })
-                .onClick(() => { this.doRetry(); })
+            // P2.3：流式中断重试提示条（非空时显示在最后一条消息下方）
+            if (this.retryId.length > 0) {
+              Row() {
+                Text('回复中断，点击重试')
+                  .fontSize(13)
+                  .fontColor(themeTokens(this.theme).textSecondary)
+                  .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+                  .borderRadius(uiTokens.pillRadius)
+                  .border({ width: 1, color: themeTokens(this.theme).cardBorder })
+                  .onClick(() => { this.doRetry(); })
+              }
+              .width('100%')
+              .padding({ left: 0 })
             }
-            .width('100%')
-            .padding({ left: 0 })
           }
+          .padding({ left: 16, right: 16, top: 16, bottom: uiTokens.chatScrollBottomPad })
         }
-        .padding({ left: 16, right: 16, top: 16, bottom: 8 })
+        .width('100%')
+        .height('100%')
+
+        // 底部输入区：圆角 pill（inputAreaBg 实色底 + 圆角边），消息滚到其下方自然被遮挡，不做渐变遮罩。
+        Column() {
+          Row({ space: 8 }) {
+            TextInput({ placeholder: '说点什么，或丢个新想法进来…', text: this.input, controller: this.inputController })
+              .onChange((v: string) => {
+                this.input = v;
+              })
+              .layoutWeight(1)
+              .height(32)
+              .backgroundColor(uiTokens.transparent)
+              .borderRadius(uiTokens.pillRadius)
+              .padding({ left: 8, right: 8 })
+              .fontColor(themeTokens(this.theme).textPrimary)
+              .fontSize(14)
+              .placeholderColor(themeTokens(this.theme).inputPh)
+            Button() {
+              Text('↑')
+                .fontSize(15)
+                .fontColor(themeTokens(this.theme).sendText)
+            }
+              .width(32)
+              .height(32)
+              .borderRadius(uiTokens.pillRadius)
+              .linearGradient({
+                angle: 180,
+                colors: themeTokens(this.theme).sendGrad
+              })
+              .onClick(() => {
+                const text: string = this.input.trim();
+                if (text) {
+                  const userText: string = text;
+                  this.messages.push({ id: 'u' + Date.now().toString(), role: 'user', kind: 'text', text: userText });
+                  this.input = '';
+                  this.collapseKeyboard();
+                  const aiId: string = 'a' + Date.now().toString();
+                  this.messages.push({ id: aiId, role: 'ai', kind: 'text', text: '正在思考…' });
+                  this.saveMessages();
+                  this.sendToAI(userText, aiId);
+                }
+              })
+          }
+          .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+          .margin({ left: 16, right: 16 })
+          .backgroundColor(themeTokens(this.theme).inputAreaBg)
+          .borderRadius(uiTokens.pillRadius)
+          .border({ width: 1, color: themeTokens(this.theme).inputBorder })
+        }
+        .margin({ bottom: this.inputBottom })
+        .width('100%')
       }
       .layoutWeight(1)
       .width('100%')
-
-      // 底部输入区：参照 v2 截图——低矮半透明胶囊条 + 细边框
-      Row({ space: 8 }) {
-        TextInput({ placeholder: '说点什么，或丢个新想法进来…', text: this.input, controller: this.inputController })
-          .onChange((v: string) => {
-            this.input = v;
-          })
-          .layoutWeight(1)
-          .height(32)
-          .backgroundColor(uiTokens.transparent)
-          .borderRadius(uiTokens.pillRadius)
-          .padding({ left: 8, right: 8 })
-          .fontColor(themeTokens(this.theme).textPrimary)
-          .fontSize(14)
-          .placeholderColor(themeTokens(this.theme).inputPh)
-        Button() {
-          Text('↑')
-            .fontSize(15)
-            .fontColor(themeTokens(this.theme).sendText)
-        }
-          .width(32)
-          .height(32)
-          .borderRadius(uiTokens.pillRadius)
-          .linearGradient({
-            angle: 180,
-            colors: themeTokens(this.theme).sendGrad
-          })
-          .onClick(() => {
-            const text: string = this.input.trim();
-            if (text) {
-              const userText: string = text;
-              this.messages.push({ id: 'u' + Date.now().toString(), role: 'user', kind: 'text', text: userText });
-              this.input = '';
-              this.collapseKeyboard();
-              const aiId: string = 'a' + Date.now().toString();
-              this.messages.push({ id: aiId, role: 'ai', kind: 'text', text: '正在思考…' });
-              this.saveMessages();
-              this.sendToAI(userText, aiId);
-            }
-          })
-      }
-      .padding({ left: 16, right: 16, top: 12, bottom: 12 })
-      .margin({ left: 16, right: 16, bottom: this.inputBottom })
-      // 清透玻璃：去掉 Mate X5 上发白的 backgroundBlurStyle 蒙版，改用半透渐变模拟顶部折射光影
-      .linearGradient({ angle: 180, colors: themeTokens(this.theme).inputAreaGrad })
-      .borderRadius(uiTokens.pillRadius)
-      .border({ width: 1, color: themeTokens(this.theme).inputBorder })
     }
     .width('100%')
     .height('100%')
@@ -716,6 +813,8 @@ export struct ChatPage {
       }
       this.saveMessages();
       httpRequest.destroy();
+      // P2.4：流正常结束后，尝试从对话抽取目标草稿（无目标则静默不展示）
+      this.maybeExtractGoal();
     });
 
     httpRequest.requestInStream(url, {
@@ -786,5 +885,90 @@ export struct ChatPage {
     this.messages.push({ id: aiId, role: 'ai', kind: 'text', text: '正在思考…' });
     this.saveMessages();
     this.sendToAI(userText, aiId);
+  }
+
+  // P2.4：从当前对话构造抽取用的历史（仅文本消息，跳过卡片/错误/占位）
+  private buildChatHistory(): ChatHistoryItem[] {
+    const history: ChatHistoryItem[] = [];
+    for (const m of this.messages) {
+      if (m.kind !== 'text') continue;
+      if (!m.text) continue;
+      if (m.text.startsWith('[AI 暂时无法回复]')) continue;
+      if (m.text === '正在思考…') continue;
+      history.push({ role: m.role, content: m.text });
+    }
+    return history;
+  }
+
+  // P2.4：流结束后调用抽取端点，命中目标则追加确认卡（无目标静默）
+  private maybeExtractGoal(): void {
+    const history: ChatHistoryItem[] = this.buildChatHistory();
+    let lastUserIdx: number = -1;
+    for (let i: number = history.length - 1; i >= 0; i--) {
+      if (history[i].role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    if (lastUserIdx < 0) return;
+    const content: string = history[lastUserIdx].content;
+    const prior: ChatHistoryItem[] = history.slice(0, lastUserIdx);
+    const body: object = { content: content, history: prior, persona: this.persona };
+    post<ExtractGoalResp>('/api/chat/extract-goal', body)
+      .then((resp: ExtractGoalResp): void => {
+        if (resp.goal) {
+          this.appendGoalDraft(resp.goal);
+        }
+      })
+      .catch((): void => {
+        // 抽取失败（provider 不可用 / 无目标）不影响正常对话
+      });
+  }
+
+  // P2.4：把抽取草稿渲染为确认卡消息
+  private appendGoalDraft(draft: GoalDraftCreate): void {
+    const steps: DraftStep[] = (draft.milestones ?? []).map(
+      (mm: { title: string }): DraftStep => ({ text: mm.title, done: false })
+    );
+    const card: ChatMessage = {
+      id: 'gd' + Date.now().toString(),
+      role: 'ai',
+      kind: 'goal_draft',
+      draftTitle: draft.title,
+      goalType: draft.type,
+      polaris: draft.polaris,
+      dueDays: draft.dueDays,
+      steps: steps,
+    };
+    this.messages.push(card);
+    this.messages = [...this.messages];
+  }
+
+  // P2.4：确认卡「存为目标」→ 落库 + 移除卡片
+  private saveGoalDraft(m: ChatMessage): void {
+    const draft: GoalDraftCreate = {
+      title: m.draftTitle ?? '',
+      type: m.goalType ?? 'short',
+      polaris: m.polaris,
+      milestones: (m.steps ?? []).map((s: DraftStep): { title: string } => ({ title: s.text })),
+      dueDays: m.dueDays,
+    };
+    goalRepository.createGoal(draft)
+      .then((): void => {
+        this.dismissGoalDraft(m);
+        promptAction.showToast({ message: '已存为星图目标' });
+      })
+      .catch((): void => {
+        promptAction.showToast({ message: '保存失败，请重试' });
+      });
+  }
+
+  // P2.4：确认卡「忽略」→ 仅移除卡片
+  private dismissGoalDraft(m: ChatMessage): void {
+    const idx: number = this.messages.findIndex((x: ChatMessage): boolean => x.id === m.id);
+    if (idx >= 0) {
+      this.messages.splice(idx, 1);
+      this.messages = [...this.messages];
+    }
   }
 }

@@ -8,13 +8,15 @@ import {
   ParkItem,
   AlertItem,
   TodayStatus,
+  GoalDraftCreate,
+  buildGoalFromDraft,
   goals,
   parkItems,
   alerts,
   allBadges,
   reminderOptions
 } from '../models';
-import { get } from './http';
+import { get, post } from './http';
 import { ensureAuthToken } from './auth';
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
@@ -32,6 +34,8 @@ export interface GoalRepository {
   // —— 只读查询（返回不可变视图，禁止调用方修改底层数据）——
   getGoals(): ReadonlyArray<Goal>;
   getGoalById(id: string): Goal | undefined;
+  // —— 变更：由对话抽取草稿创建目标（P2.4 链路打通）——
+  createGoal(draft: GoalDraftCreate): Promise<void>;
   getParkItems(): ReadonlyArray<ParkItem>;
   getAlerts(): ReadonlyArray<AlertItem>;
   getReminderOptions(): ReadonlyArray<string>;
@@ -137,6 +141,12 @@ class MockGoalRepository implements GoalRepository {
     return this._goals.find((g: Goal) => g.id === id);
   }
 
+  async createGoal(draft: GoalDraftCreate): Promise<void> {
+    const goal: Goal = buildGoalFromDraft(draft);
+    this._goals.push(goal);
+    this.notify();
+  }
+
   getParkItems(): ReadonlyArray<ParkItem> {
     return this._parkItems;
   }
@@ -214,6 +224,13 @@ class HttpGoalRepository implements GoalRepository {
     return this._goals.find((g: Goal) => g.id === id);
   }
 
+  async createGoal(draft: GoalDraftCreate): Promise<void> {
+    // 后端返回完整 Goal（含 id / progress=0 / health=green 等默认值），直接入本地缓存
+    const created: Goal = await post<Goal>('/api/goals', draft);
+    this._goals.push(created);
+    this.notify();
+  }
+
   getParkItems(): ReadonlyArray<ParkItem> {
     return this._parkItems;
   }
@@ -256,8 +273,7 @@ class HttpGoalRepository implements GoalRepository {
   }
 }
 
-// 组合根：当前接 Mock 种子数据（UI 迭代 / 无后端时可见内容，避免首屏取 getGoals()[0].health 崩溃）。
-// 要接真实后端把下一行改回 `new HttpGoalRepository()` 即可（DI 注入点不变，页面零改）。
-// 说明：此前切到 Http 后，若 /api/board 返回空 goals（后端未就绪或无目标），ChatPage 首屏读
-// getGoals()[0].health 会直接崩；无后端时回退 Mock 是最稳的可见化方案，Http 实现保留待后端就绪切换。
-export const goalRepository: GoalRepository = new MockGoalRepository();
+// 组合根（P2.4 起切真实后端）：HttpGoalRepository 拉 /api/board + createGoal 落 /api/goals。
+// 需后端在跑（设备号登录 + board 接口可达），否则 Index.ets 的 bootstrap 会失败。
+// 无后端纯 UI 调试时改回 `new MockGoalRepository()`（DI 注入点不变，页面零改）。
+export const goalRepository: GoalRepository = new HttpGoalRepository();

@@ -85,11 +85,14 @@ class VolcengineProvider(LLMProvider):
     ) -> Dict:
         if not self.available:
             raise ProviderUnavailableError("VOLCENGINE_API_KEY 未配置")
+        # tool_choice 默认 auto；抽取类场景可传
+        # {"type": "function", "function": {"name": "create_goal"}} 强制模型调用指定工具。
+        tool_choice = kwargs.get("tool_choice", "auto")
         payload = {
             "model": self.model,
             "messages": messages,
             "tools": tools,
-            "tool_choice": "auto",
+            "tool_choice": tool_choice,
             "stream": False,
         }
         async with httpx.AsyncClient(timeout=_TIMEOUT) as client:

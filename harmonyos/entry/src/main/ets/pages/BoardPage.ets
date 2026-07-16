@@ -16,6 +16,7 @@ import { StarMap } from '../components/StarMap';
 import { LongGoalDetailSheet } from '../sheets/LongGoalDetailSheet';
 import { ShortGoalDetailSheet } from '../sheets/ShortGoalDetailSheet';
 import { healthColor, formatDueDays, ACCENT_WARN } from '../utils/goalLogic';
+import { window } from '@kit.ArkUI';
 
 // 长期目标精简卡片副标题：当前里程碑 / 停滞提示 / 北极星指标兜底
 function longCardSubtitle(g: Goal): string {
@@ -47,6 +48,8 @@ export struct BoardPage {
   @State hangarExpanded: boolean = false;
   @StorageLink('theme')
   theme: string = 'liquid';
+  @State statusBarH: number = 0; // 顶部状态栏高度(vp)，全屏沉浸下用于把顶部标题下移到状态栏正下方
+  private goalUnsub: (() => void) | null = null; // 仓库订阅注销句柄（P2.4：新建目标即时刷新星图）
 
   @Builder
   sectionTitle(title: string, count?: number) {
@@ -75,6 +78,32 @@ export struct BoardPage {
   openShortDetail(g: Goal): void {
     this.selectedShortGoal = g;
     this.showShortDetail = true;
+  }
+
+  // 重算顶部计数（P2.4：订阅仓库变更后调用，强制 @State 刷新让 ForEach 重渲染）
+  refreshCounts(): void {
+    this.longCount = goalRepository.getGoals().filter((g: Goal) => g.type === 'long').length;
+    this.shortCount = goalRepository.getGoals().filter((g: Goal) => g.type === 'short').length;
+    this.totalStardust = goalRepository.getGoals().reduce((sum: number, g: Goal) => sum + (g.stardust ?? 0), 0);
+    this.alertCount = goalRepository.getAlerts().length;
+  }
+
+  aboutToAppear(): void {
+    this.refreshCounts();
+    this.goalUnsub = goalRepository.subscribe((): void => {
+      this.refreshCounts();
+    });
+    window.getLastWindow(getContext(this)).then((win: window.Window) => {
+      const sysArea: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+      this.statusBarH = px2vp(sysArea.topRect.height);
+    }).catch(() => {});
+  }
+
+  aboutToDisappear(): void {
+    if (this.goalUnsub !== null) {
+      this.goalUnsub();
+      this.goalUnsub = null;
+    }
   }
 
   build() {
@@ -116,7 +145,7 @@ export struct BoardPage {
             .borderRadius(uiTokens.pillRadius)
           }
           .width('100%')
-          .padding({ left: 16, right: 16, top: 18 })
+          .padding({ left: 16, right: 16, top: this.statusBarH })
           .alignItems(VerticalAlign.Center)
 
           // 我的星空：星系总览卡片（外层 Row 提供左右外间距，规避横向 margin 钳制）
