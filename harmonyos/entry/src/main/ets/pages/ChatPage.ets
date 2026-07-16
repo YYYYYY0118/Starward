@@ -2,20 +2,23 @@
 import { ChatMessage, DraftStep, themeTokens, uiTokens, Goal, Health, TodayStatus, TodayTask } from '../models';
 import { healthColor, capsuleHealthColor, goalStatusText, formatDueDays, SUCCESS_GREEN } from '../utils/goalLogic';
 import { goalRepository } from '../data/GoalRepository';
-import { post, ApiError } from '../data/http';
+import { getApiBaseUrl } from '../data/http';
 import { ensureAuthToken } from '../data/auth';
+import { http } from '@kit.NetworkKit';
+import { SseParser, SseEvent } from '../utils/SseParser';
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
+import { preferences } from '@kit.ArkData';
+import { common } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 
 
-// 对话请求/响应（P2：接 /api/chat）
-interface ChatRequest {
+// 对话请求/响应（P2：接 /api/chat；P2.1：多轮上下文 + 人设）
+interface ChatHistoryItem {
+  role: string; // 'user' | 'ai'
   content: string;
 }
 
-interface ChatResponse {
-  role: string;
-  content: string;
-}
+// P2.2：SSE 事件结构见 ets/utils/SseParser.ets（SseEvent，由手写解析器产出）
 
 // 主题材质中文映射 + 颜色圆点
 function themeLabel(t: string): string {
@@ -43,6 +46,8 @@ export struct ChatPage {
   @State inputBottom: number = 12; // 输入区底部 margin(vp)：键盘弹起时动态顶到键盘上方，收起为 12
   @StorageLink('theme')
   theme: string = 'liquid';
+  @StorageLink('persona')
+  persona: string = 'gentle'; // 'gentle' 温和陪伴 / 'strict' 严格教练
   @State dateTimeStr: string = '';
   @State statusIndex: number = 0;
   @State checkInIndex: number = 0; // 今日打卡卡片当前展示的计划索引
@@ -55,6 +60,7 @@ export struct ChatPage {
   private inputController: TextInputController = new TextInputController(); // 输入框控制器：发送后 stopEditing 收起键盘
   private navSafeHeight: number = 0; // 底部导航手势条安全区高度(vp)，键盘高度含此区，需扣除
   private static readonly TAB_BAR_H: number = 50; // Index TabBar 内容高(vp)，输入区在其上方须一并扣除
+  private chatPref: preferences.Preferences | undefined = undefined; // P2.1：消息持久化（preferences 落盘）
 
   aboutToAppear(): void {
     // 接管键盘避让：关闭系统自动避让（NONE），由页面监听键盘高度动态把底部输入区顶到键盘上方，
@@ -83,6 +89,22 @@ export struct ChatPage {
     this.checkInUnsub = goalRepository.subscribe(() => {
       this.checkInTick++; // 作为响应式信号；currentTodayStatus 读取时依赖此值
     });
+    // P2.1：加载持久化的聊天记录（切 Tab/重进不丢）
+    const ctx: common.Context = getContext(this) as common.Context;
+    preferences.getPreferences(ctx, 'goalkeeper')
+      .then((pref: preferences.Preferences) => {
+        this.chatPref = pref;
+        const raw: string = pref.getSync('chat_messages', '[]') as string;
+        if (raw.length > 2) {
+          const parsed: ChatMessage[] = JSON.parse(raw) as ChatMessage[];
+          if (parsed.length > 0) {
+            this.messages = parsed;
+          }
+        }
+      })
+      .catch(() => {
+        // 首次无数据或读取失败：忽略
+      });
   }
 
   aboutToDisappear(): void {
@@ -560,6 +582,7 @@ export struct ChatPage {
               this.collapseKeyboard();
               const aiId: string = 'a' + Date.now().toString();
               this.messages.push({ id: aiId, role: 'ai', kind: 'text', text: '正在思考…' });
+              this.saveMessages();
               this.sendToAI(userText, aiId);
             }
           })
@@ -582,27 +605,126 @@ export struct ChatPage {
     .backgroundImageSize(ImageSize.Cover)
   }
 
-  // P2：把用户消息发到后端 /api/chat，拿到回复后替换占位气泡；异常走 ApiError 兜底
-  private async sendToAI(userText: string, aiId: string): Promise<void> {
-    try {
-      // 确保 token 就绪再发请求：冷启动/内存回收后 memoryToken 可能为空，
-      // 若不先 ensure 会直接 401（board 由 bootstrap 保证，chat 需自行保证）。
-      await ensureAuthToken();
-      const req: ChatRequest = { content: userText };
-      const resp: ChatResponse = await post<ChatResponse>('/api/chat', req, 60000);
-      const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
-      if (idx >= 0) {
-        // 替换时改 id：ForEach keyGenerator 用 m.id 做 diff，若新消息 id 与占位消息相同，
-        // ForEach 判定 key 未变、跳过该项重渲染 → "正在思考…"永远不被替换。
-        // 改 id 让 ForEach 检测到 key 变化，销毁旧项、创建新项，UI 才会刷新。
-        this.messages.splice(idx, 1, { id: aiId + '_r', role: 'ai', kind: 'text', text: resp.content });
-      }
-    } catch (e) {
-      const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
-      const errMsg: string = (e instanceof ApiError) ? e.message : '网络异常，请稍后再试';
-      if (idx >= 0) {
-        this.messages.splice(idx, 1, { id: aiId + '_r', role: 'ai', kind: 'text', text: '[AI 暂时无法回复] ' + errMsg });
-      }
+  // P2.1：把消息数组持久化到 preferences（切 Tab/重进不丢）
+  private saveMessages(): void {
+    if (this.chatPref !== undefined) {
+      const payload: string = JSON.stringify(this.messages);
+      this.chatPref.put('chat_messages', payload)
+        .then(() => {
+          this.chatPref?.flush();
+        })
+        .catch(() => {});
     }
+  }
+
+  // P2.2：手写 SSE 流式 sendToAI —— 直接用 @kit.NetworkKit 的 requestInStream，
+  // 每次 dataReceive 分片立即用 SseParser 解析、逐 token 追加到气泡（真流式）。
+  // 比 fetch_event_source 可靠：后者在部分真机上把事件 emit 推迟到流结束，表现为一次性加载。
+  // 占位「正在思考…」保留到首个 token 到达（即 loading 态），之后逐字拼接。
+  private sendToAI(userText: string, aiId: string): void {
+    ensureAuthToken().then((token: string): void => {
+      // 组装多轮上下文（同 P2.1 非流式逻辑）
+      const history: ChatHistoryItem[] = [];
+      for (let i = 0; i < this.messages.length; i++) {
+        const m: ChatMessage = this.messages[i];
+        if (m.id === aiId) break;
+        if (m.kind !== 'text') continue;
+        if (!m.text) continue;
+        const text: string = m.text;
+        if (text.startsWith('[AI 暂时无法回复]')) continue;
+        if (text === '正在思考…') continue; // 跳过自身占位
+        history.push({ role: m.role, content: text });
+      }
+
+      const url: string = getApiBaseUrl() + '/api/chat/stream';
+      const httpRequest: http.HttpRequest = http.createHttp();
+      const parser: SseParser = new SseParser();
+
+      // 把单个 SSE data 字符串（JSON）解析为 content delta 并追加到气泡
+      const appendToken = (rawData: string): void => {
+        if (rawData === '[DONE]') return;
+        try {
+          const chunk: Record<string, Object> = JSON.parse(rawData) as Record<string, Object>;
+          const choices: Array<Record<string, Object>> = chunk.choices as Array<Record<string, Object>>;
+          if (!choices || choices.length === 0) return;
+          const delta: Record<string, Object> = choices[0].delta as Record<string, Object>;
+          const text: string = (delta.content as string) ?? '';
+          if (text.length === 0) return;
+          const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
+          if (idx < 0) return;
+          const cur: ChatMessage = this.messages[idx];
+          // 首 token 前气泡是「正在思考…」占位 → 用 token 替换；之后逐字拼接
+          const baseText: string = (cur.text && cur.text !== '正在思考…') ? cur.text : '';
+          this.messages[idx] = { id: aiId, role: 'ai', kind: 'text', text: baseText + text };
+          // 整体重赋值新数组引用，强制 @State 刷新（逐字关键）
+          this.messages = [...this.messages];
+        } catch (_e) {
+          // JSON 解析异常：跳过当前 chunk（碎片或心跳包）
+        }
+      };
+
+      httpRequest.on('dataReceive', (data: ArrayBuffer): void => {
+        const events: SseEvent[] = parser.feed(data);
+        for (const evt of events) {
+          appendToken(evt.data);
+        }
+      });
+
+      httpRequest.on('dataEnd', (): void => {
+        const tail: SseEvent[] = parser.flush();
+        for (const evt of tail) {
+          appendToken(evt.data);
+        }
+        const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
+        if (idx >= 0) {
+          // 改 id 触发 ForEach diff 收尾（同非流式替换逻辑）
+          this.messages.splice(idx, 1, {
+            id: aiId + '_r',
+            role: 'ai',
+            kind: 'text',
+            text: this.messages[idx].text ?? '',
+          });
+        }
+        this.saveMessages();
+        httpRequest.destroy();
+      });
+
+      // requestInStream 的错误走 Promise 拒绝（on('error') 不在其重载里），用 .catch 接
+      httpRequest.requestInStream(url, {
+        method: http.RequestMethod.POST,
+        header: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer ' + token,
+          'Accept': 'text/event-stream',
+        },
+        extraData: JSON.stringify({ content: userText, history: history, persona: this.persona }),
+        readTimeout: 120000,
+      } as http.HttpRequestOptions).catch((err: BusinessError): void => {
+        // requestInStream 失败（连接/鉴权/超时等）：占位气泡转错误文案
+        const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
+        if (idx >= 0 && this.messages[idx].text === '正在思考…') {
+          this.messages.splice(idx, 1, {
+            id: aiId + '_r',
+            role: 'ai',
+            kind: 'text',
+            text: '[AI 暂时无法回复] ' + (err.message ?? '网络异常，请稍后再试'),
+          });
+          this.saveMessages();
+        }
+        httpRequest.destroy();
+      });
+    }).catch((_e: Object): void => {
+      // 获取 token 失败：占位直接转错误
+      const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
+      if (idx >= 0) {
+        this.messages.splice(idx, 1, {
+          id: aiId + '_r',
+          role: 'ai',
+          kind: 'text',
+          text: '[AI 暂时无法回复] 登录失效，请重启应用',
+        });
+      }
+      this.saveMessages();
+    });
   }
 }

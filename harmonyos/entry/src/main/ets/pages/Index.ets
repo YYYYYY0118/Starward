@@ -29,11 +29,41 @@ struct Index {
   }
 
   @Builder
-  tabBar(title: string, icon: Resource, iconActive: Resource, index: number) {
+  tabBar(title: string, icon: Resource, iconActive: Resource, index: number, useSunIcon: boolean) {
     Column({ space: 1 }) {
-      SymbolGlyph(this.currentTab === index ? iconActive : icon)
-        .fontSize(20)
-        .fontColor([this.currentTab === index ? themeTokens(this.theme).tabActive : themeTokens(this.theme).textTertiary])
+      if (useSunIcon) {
+        // 太阳图标（中心圆 + 4 射线；选中圆 fill 实色，未选中仅描边）。
+        // 放大思路（用户自改）：不把几何塞进 24×24 viewPort，而是把路径坐标直接写到 24 之外
+        // （中心≈(36,36)、最大到 64），让太阳物理绘制远超 Shape 的 24vp 框 → 真正放大。
+        // 关键认知：ArkUI Shape.viewPort 是子组件逻辑坐标系、非裁剪框，子 Path 坐标超出 viewPort
+        // 仍可绘制（Shape 不 clip 时），按 缩放系数(=Shape尺寸/viewPort尺寸) 映射到显示区。
+        // 圆盘 `A14,14` 配 M36,22…36,50（两点距 28 = 2r，半径声明正确、渲染器不再隐式放大）；
+        // 4 条射线为上下左右 cardinal（M=tip、L=inner，tip 到 8/64、inner 到 14/58）；strokeWidth 1.5。
+        Shape() {
+          Path()
+            .width(24)
+            .height(24)
+            .commands('M36,22 A14,14 0 1,1 36,50 A14,14 0 1,1 36,22 Z')
+            .fill(this.currentTab === index ? themeTokens(this.theme).tabActive : 'rgba(0,0,0,0)')
+            .stroke(this.currentTab === index ? themeTokens(this.theme).tabActive : themeTokens(this.theme).textTertiary)
+            .strokeWidth(1.5)
+          Path()
+            .width(24)
+            .height(24)
+            .commands('M36,8 L36,14 M36,58 L36,64 M8,36 L14,36 M58,36 L64,36')
+            .fill('rgba(0,0,0,0)')
+            .stroke(this.currentTab === index ? themeTokens(this.theme).tabActive : themeTokens(this.theme).textTertiary)
+            .strokeWidth(1.5)
+            .strokeLineCap(LineCapStyle.Round)
+        }
+        .viewPort({ x: 0, y: 0, width: 24, height: 24 })
+        .width(24)
+        .height(24)
+      } else {
+        SymbolGlyph(this.currentTab === index ? iconActive : icon)
+          .fontSize(20)
+          .fontColor([this.currentTab === index ? themeTokens(this.theme).tabActive : themeTokens(this.theme).textTertiary])
+      }
       Text(title)
         .fontSize(10)
         .fontColor(this.currentTab === index ? themeTokens(this.theme).tabActive : themeTokens(this.theme).textTertiary)
@@ -89,15 +119,15 @@ struct Index {
       Tabs({ barPosition: BarPosition.End }) {
         TabContent() {
           ChatPage()
-        }.tabBar(this.tabBar('今日', $r('sys.symbol.sun_min'), $r('sys.symbol.sun_min_fill'), 0))
+        }.tabBar(this.tabBar('今日', $r('sys.symbol.checkmark_circle'), $r('sys.symbol.checkmark_circle_fill'), 0, true))
 
         TabContent() {
           BoardPage()
-        }.tabBar(this.tabBar('星图', $r('sys.symbol.star'), $r('sys.symbol.star_fill'), 1))
+        }.tabBar(this.tabBar('星图', $r('sys.symbol.star'), $r('sys.symbol.star_fill'), 1, false))
 
         TabContent() {
           SettingsPage()
-        }.tabBar(this.tabBar('我的', $r('sys.symbol.person'), $r('sys.symbol.person_fill'), 2))
+        }.tabBar(this.tabBar('我的', $r('sys.symbol.person'), $r('sys.symbol.person_fill'), 2, false))
       }
       .divider({ strokeWidth: 0 })
       .onChange((index: number) => {

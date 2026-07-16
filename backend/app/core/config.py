@@ -38,8 +38,8 @@ class Settings(BaseSettings):
     CORS_ORIGINS: List[str] = ["http://localhost:8000", "http://127.0.0.1:8000"]
 
     # 火山方舟（P0.6 接入 LLM）。API Key 不在此硬编码，请通过 .env 的
-    # VOLCENGINE_API_KEY 注入；未配置时 get_provider() 自动降级 MockProvider，
-    # 便于无密钥环境联调（P2 先用 Mock 打通前端链路）。
+    # VOLCENGINE_API_KEY 注入；未配置时 available=False，调用会抛
+    # ProviderUnavailableError，由路由层兜底返回友好提示。
     VOLCENGINE_API_KEY: str = ""
     VOLCENGINE_BASE_URL: str = "https://ark.cn-beijing.volces.com/api/v3"
     # 火山方舟模型/接入点 ID（doubao 系列，或你在方舟开通的 endpoint 如 ep-xxxx）。

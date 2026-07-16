@@ -24,6 +24,6 @@ async def seed(
 
 @router.get("/llm-status")
 async def llm_status(current_user: User = Depends(get_current_user)):
-    """诊断当前生效的 LLM provider 装配（mock / volcengine）。"""
+    """诊断当前生效的 LLM provider 装配（volcengine）。"""
     p = get_provider()
     return {"provider": p.name, "model": p.model, "available": p.available}
