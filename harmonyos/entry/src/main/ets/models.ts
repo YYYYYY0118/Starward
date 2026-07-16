@@ -84,12 +84,17 @@ export interface ChatMessage {
   dueDays?: number;       // short 目标预计天数
 }
 
+// 里程碑输入（抽取端点/草稿共用；禁用内联 { title: string } 对象字面量类型，ArkTS 10605040）
+export interface MilestoneInput {
+  title: string;
+}
+
 // 目标抽取草稿（/api/chat/extract-goal 返回，对齐后端 GoalCreate）
 export interface GoalDraftCreate {
   title: string;
   type: GoalType;
   polaris?: string;
-  milestones?: { title: string }[];
+  milestones?: MilestoneInput[];
   currentActions?: string[];
   dueDays?: number;
   startDate?: string;
@@ -99,7 +104,7 @@ export interface GoalDraftCreate {
 // 由抽取草稿构造一个前端 Goal（默认值：新建、绿色健康、进度 0）
 export function buildGoalFromDraft(d: GoalDraftCreate): Goal {
   const milestones: Milestone[] | undefined = d.milestones?.map(
-    (m: { title: string }, i: number): Milestone => ({
+    (m: MilestoneInput, i: number): Milestone => ({
       id: 'm' + Date.now().toString() + '_' + i.toString(),
       title: m.title,
       status: 'todo',

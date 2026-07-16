@@ -1,5 +1,5 @@
 // 对话页（F1 创建 / F2 打开即达 / F4 纠偏 / 周检视 的统一入口，对齐手机版 2a/2c/2d/2e）
-import { ChatMessage, DraftStep, Goal, GoalDraftCreate, Health, TodayStatus, TodayTask } from '../models';
+import { ChatMessage, DraftStep, Goal, GoalDraftCreate, Health, MilestoneInput, TodayStatus, TodayTask } from '../models';
 import { themeTokens, uiTokens } from '../theme';
 import { healthColor, capsuleHealthColor, goalStatusText, formatDueDays, SUCCESS_GREEN } from '../utils/goalLogic';
 import { goalRepository } from '../data/GoalRepository';
@@ -24,6 +24,13 @@ interface ChatHistoryItem {
 // P2.4：抽取端点响应（goal 为 null 表示本轮未形成明确目标）
 interface ExtractGoalResp {
   goal: GoalDraftCreate | null;
+}
+
+// P2.4：抽取端点请求体（禁用 object 无类型字面量，否则触发 10605038）
+interface ExtractGoalReq {
+  content: string;
+  history: ChatHistoryItem[];
+  persona: string;
 }
 
 // 主题材质中文映射（颜色圆点已收口到 themeTokens(theme).themeDot）
@@ -57,9 +64,8 @@ export struct ChatPage {
   private keyboardHandler: (height: number) => void = () => {};
   private mainWindow: window.Window | null = null;
   private inputController: TextInputController = new TextInputController(); // 输入框控制器：发送后 stopEditing 收起键盘
-  private navSafeHeight: number = 0; // 底部导航手势条安全区高度(vp)，键盘高度含此区，需扣除
   @State statusBarH: number = 0;     // 顶部状态栏高度(vp)；全屏沉浸下用于把顶部 pill 下移到状态栏正下方
-  private static readonly TAB_BAR_H: number = 50; // Index TabBar 内容高(vp)，输入区在其上方须一并扣除
+  private navSafeHeight: number = 0; // 底部导航手势条安全区高度(vp)；键盘回调 height 从屏幕最底算，含此区，需扣除使输入区贴键盘顶
   private chatPref: preferences.Preferences | undefined = undefined; // P2.1：消息持久化（preferences 落盘）
 
   aboutToAppear(): void {
@@ -67,9 +73,10 @@ export struct ChatPage {
     // 避免系统 OFFSET/RESIZE 把底部 TabBar 固定底栏一起上移后压住输入区
     this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.NONE);
     this.keyboardHandler = (height: number): void => {
-      // keyboardHeightChange 回调 height 单位是 px，须 px2vp 换算成 vp（否则高密度屏放大数倍，输入框飞到页顶）；
-      // 输入区在 TabContent 内容区底部（已在 TabBar 之上），键盘高度从屏幕最底算，故再扣 TabBar(50vp)+底部安全区
-      const raw: number = height > 0 ? px2vp(height) - ChatPage.TAB_BAR_H - this.navSafeHeight : 12;
+      // 全屏沉浸 + setKeyboardAvoidMode(NONE) 下实测：系统不压缩窗口、键盘为覆盖式，Stack 底固定在屏幕最底，
+      // 必须手动顶起键盘高度。但键盘回调 height 从屏幕最底算，包含了底部导航手势条安全区，直接顶会过高。
+      // 故实际 margin = 键盘高度(px2vp) - 底部导航条安全区 + 小间距，收起时回到 12。
+      const raw: number = height > 0 ? px2vp(height) - this.navSafeHeight + uiTokens.keyboardGap : 12;
       const target: number = raw > 12 ? raw : 12;
       // 平滑过渡，避免直接赋值造成的跳动
       this.getUIContext().animateTo({ duration: 250, curve: Curve.EaseOut }, () => {
@@ -78,11 +85,12 @@ export struct ChatPage {
     };
     window.getLastWindow(getContext(this)).then((win: window.Window) => {
       this.mainWindow = win;
-      const area: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
-      this.navSafeHeight = px2vp(area.bottomRect.height);
       // 全屏沉浸下状态栏悬浮在顶部，顶部 pill 需主动避让其高度，否则被时间/电量盖住或贴顶
       const sysArea: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
       this.statusBarH = px2vp(sysArea.topRect.height);
+      // 键盘回调高度从屏幕最底算起，含底部导航手势条安全区，须单独读取以扣除
+      const navArea: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
+      this.navSafeHeight = px2vp(navArea.bottomRect.height);
       win.on('keyboardHeightChange', this.keyboardHandler);
     });
     this.updateTime();
@@ -913,7 +921,7 @@ export struct ChatPage {
     if (lastUserIdx < 0) return;
     const content: string = history[lastUserIdx].content;
     const prior: ChatHistoryItem[] = history.slice(0, lastUserIdx);
-    const body: object = { content: content, history: prior, persona: this.persona };
+    const body: ExtractGoalReq = { content: content, history: prior, persona: this.persona };
     post<ExtractGoalResp>('/api/chat/extract-goal', body)
       .then((resp: ExtractGoalResp): void => {
         if (resp.goal) {
@@ -928,7 +936,7 @@ export struct ChatPage {
   // P2.4：把抽取草稿渲染为确认卡消息
   private appendGoalDraft(draft: GoalDraftCreate): void {
     const steps: DraftStep[] = (draft.milestones ?? []).map(
-      (mm: { title: string }): DraftStep => ({ text: mm.title, done: false })
+      (mm: MilestoneInput): DraftStep => ({ text: mm.title, done: false })
     );
     const card: ChatMessage = {
       id: 'gd' + Date.now().toString(),
@@ -950,7 +958,7 @@ export struct ChatPage {
       title: m.draftTitle ?? '',
       type: m.goalType ?? 'short',
       polaris: m.polaris,
-      milestones: (m.steps ?? []).map((s: DraftStep): { title: string } => ({ title: s.text })),
+      milestones: (m.steps ?? []).map((s: DraftStep): MilestoneInput => ({ title: s.text })),
       dueDays: m.dueDays,
     };
     goalRepository.createGoal(draft)

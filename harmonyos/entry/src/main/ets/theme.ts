@@ -69,6 +69,7 @@ export interface UiTokens {
   btnBorderLight: string;      // 选项按钮描边（亮 rgba(0,0,0,0.08)）
   btnBorderDark: string;       // 选项按钮描边（暗 rgba(255,255,255,0.18)）
   chatScrollBottomPad: number; // ChatPage 消息 Scroll 底部内边距，避免最后一条消息被输入区盖住（vp）
+  keyboardGap: number;         // 键盘弹起时输入区距键盘顶的间距(vp)
 }
 
 export const uiTokens: UiTokens = {
@@ -99,7 +100,8 @@ export const uiTokens: UiTokens = {
   cardBorderLightSoft: 'rgba(0,0,0,0.06)',
   btnBorderLight: 'rgba(0,0,0,0.08)',
   btnBorderDark: 'rgba(255,255,255,0.18)',
-  chatScrollBottomPad: 90
+  chatScrollBottomPad: 90,
+  keyboardGap: 8
 };
 
 export function themeTokens(t: string): ThemeTokens {
