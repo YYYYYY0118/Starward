@@ -7,7 +7,8 @@ import { getApiBaseUrl, post } from '../data/http';
 import { ensureAuthToken, refreshAuthToken } from '../data/auth';
 import { http } from '@kit.NetworkKit';
 import { SseParser, SseEvent } from '../utils/SseParser';
-import { KeyboardAvoidMode, window, promptAction } from '@kit.ArkUI';
+import { promptAction } from '@kit.ArkUI';
+import { KeyboardAware } from '../components/KeyboardAware';
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
@@ -52,7 +53,6 @@ function themeLabel(t: string): string {
 export struct ChatPage {
   @State messages: ChatMessage[] = [];
   @State input: string = '';
-  @State inputBottom: number = 12; // 输入区底部 margin(vp)：键盘弹起时动态顶到键盘上方，收起为 12
   @StorageLink('theme')
   theme: string = 'liquid';
   @StorageLink('persona')
@@ -67,39 +67,21 @@ export struct ChatPage {
   private checkInUnsub: (() => void) | null = null; // C2：仓库订阅注销句柄
   private dateTimer: number = -1;
   private statusTimer: number = -1;
-  private keyboardHandler: (height: number) => void = () => {};
-  private mainWindow: window.Window | null = null;
   private messageScroller: Scroller = new Scroller(); // 消息列表滚动控制器：发送消息 / AI 流式回复后滚到底部
+  private aiReplyBuffer: string = '';     // P2.2 修复：流式增量累积到普通字段（dataReceive 子线程写），由主线程定时器刷到 @State，解决子线程改 @State 不刷 UI 导致"一次全出"
+  private aiFlushTimer: number = -1;      // 主线程刷新定时器句柄（每 ~80ms 把 aiReplyBuffer 刷到消息气泡）
+  // 诊断用（临时）：记录 dataReceive 触发次数/累计字节/首片延迟，用于在气泡里实时显示，定位"整块出"根因
+  private recvCount: number = 0;
+  private recvBytes: number = 0;
+  private reqStartMs: number = 0;   // 发起 requestInStream 的时刻
+  private firstRecvMs: number = 0;  // 首个 dataReceive 相对发起的延迟(ms)
   private inputController: TextInputController = new TextInputController(); // 输入框控制器：发送后 stopEditing 收起键盘
-  @State statusBarH: number = 0;     // 顶部状态栏高度(vp)；全屏沉浸下用于把顶部 pill 下移到状态栏正下方
-  private navSafeHeight: number = 0; // 底部导航手势条安全区高度(vp)；键盘回调 height 从屏幕最底算，含此区，需扣除使输入区贴键盘顶
+  @State statusBarH: number = 0;     // 顶部状态栏高度(vp)；全屏沉浸下用于把顶部 pill 下移到状态栏正下方（由 KeyboardAware @Link 回传）
   private chatPref: preferences.Preferences | undefined = undefined; // P2.1：消息持久化（preferences 落盘）
 
   aboutToAppear(): void {
-    // 接管键盘避让：关闭系统自动避让（NONE），由页面监听键盘高度动态把底部输入区顶到键盘上方，
-    // 避免系统 OFFSET/RESIZE 把底部 TabBar 固定底栏一起上移后压住输入区
-    this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.NONE);
-    this.keyboardHandler = (height: number): void => {
-      // 全屏沉浸 + setKeyboardAvoidMode(NONE) 下实测：系统不压缩窗口、键盘为覆盖式，Stack 底固定在屏幕最底，
-      // 必须手动顶起键盘高度。但键盘回调 height 从屏幕最底算，包含了底部导航手势条安全区，直接顶会过高。
-      // 故实际 margin = 键盘高度(px2vp) - 底部导航条安全区 + 小间距，收起时回到 12。
-      const raw: number = height > 0 ? px2vp(height) - this.navSafeHeight - uiTokens.keyboardToolbarH : 12;
-      const target: number = raw > 12 ? raw : 12;
-      // 平滑过渡，避免直接赋值造成的跳动
-      this.getUIContext().animateTo({ duration: 250, curve: Curve.EaseOut }, () => {
-        this.inputBottom = target;
-      });
-    };
-    window.getLastWindow(getContext(this)).then((win: window.Window) => {
-      this.mainWindow = win;
-      // 全屏沉浸下状态栏悬浮在顶部，顶部 pill 需主动避让其高度，否则被时间/电量盖住或贴顶
-      const sysArea: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
-      this.statusBarH = px2vp(sysArea.topRect.height);
-      // 键盘回调高度从屏幕最底算起，含底部导航手势条安全区，须单独读取以扣除
-      const navArea: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
-      this.navSafeHeight = px2vp(navArea.bottomRect.height);
-      win.on('keyboardHeightChange', this.keyboardHandler);
-    });
+    // 键盘避让已收口到 KeyboardAware 组件（包住底部输入区）；顶部状态栏高度由其 @Link 回传，
+    // 本页不再直接监听窗口 / 键盘事件。
     this.updateTime();
     this.dateTimer = setInterval(() => this.updateTime(), 60000);
     this.statusTimer = setInterval(() => this.rotateStatus(), 3000);
@@ -135,17 +117,17 @@ export struct ChatPage {
       clearInterval(this.statusTimer);
       this.statusTimer = -1;
     }
-    if (this.mainWindow) {
-      this.mainWindow.off('keyboardHeightChange', this.keyboardHandler);
-      this.mainWindow = null;
-    }
     if (this.checkInUnsub) {
       this.checkInUnsub();
       this.checkInUnsub = null;
     }
+    if (this.aiFlushTimer !== -1) {
+      clearInterval(this.aiFlushTimer);
+      this.aiFlushTimer = -1;
+    }
   }
 
-  // 发送后收起键盘：页面接管了键盘避让（KeyboardAvoidMode.NONE），无系统自动收起；
+  // 发送后收起键盘：KeyboardAware 已接管键盘避让（KeyboardAvoidMode.NONE），无系统自动收起；
   // 用输入框控制器 stopEditing 关闭编辑态并收起键盘；keyboardHeightChange 回调会把输入区平滑落回 12vp。
   private collapseKeyboard(): void {
     this.inputController.stopEditing();
@@ -732,8 +714,10 @@ export struct ChatPage {
         .height('100%')
 
         // 底部输入区：圆角 pill（inputAreaBg 实色底 + 圆角边），消息滚到其下方自然被遮挡，不做渐变遮罩。
-        Column() {
-          Row({ space: 8 }) {
+        // 键盘避让由 KeyboardAware 封装；@Link statusBarH 回传顶部状态栏高度供上方 pill 避让。
+        KeyboardAware({ statusBarH: $statusBarH }) {
+          Column() {
+            Row({ space: 8 }) {
             TextInput({ placeholder: '说点什么，或丢个新想法进来…', text: this.input, controller: this.inputController })
               .onChange((v: string) => {
                 this.input = v;
@@ -779,8 +763,8 @@ export struct ChatPage {
           .borderRadius(uiTokens.pillRadius)
           .border({ width: 1, color: themeTokens(this.theme).inputBorder })
         }
-        .margin({ bottom: this.inputBottom })
         .width('100%')
+        }
       }
       .layoutWeight(1)
       .width('100%')
@@ -839,6 +823,16 @@ export struct ChatPage {
   // P2.3：核心流式请求，支持 token 刷新重试。
   // attempt=0 首次，attempt=1 token 刷新后的一次重试。
   private streamOnce(userText: string, aiId: string, token: string, attempt: number): void {
+    // P2.2 修复：重置流式累积缓冲 + 清理可能残留的刷新定时器（重试场景）
+    this.aiReplyBuffer = '';
+    this.recvCount = 0;
+    this.recvBytes = 0;
+    this.reqStartMs = 0;
+    this.firstRecvMs = 0;
+    if (this.aiFlushTimer !== -1) {
+      clearInterval(this.aiFlushTimer);
+      this.aiFlushTimer = -1;
+    }
     // 组装多轮上下文（同 P2.1 非流式逻辑）
     const history: ChatHistoryItem[] = [];
     for (let i = 0; i < this.messages.length; i++) {
@@ -865,23 +859,27 @@ export struct ChatPage {
         const delta: Record<string, Object> = choices[0].delta as Record<string, Object>;
         const text: string = (delta.content as string) ?? '';
         if (text.length === 0) return;
-        const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
-        if (idx < 0) return;
-        const cur: ChatMessage = this.messages[idx];
-        const baseText: string = (cur.text && cur.text !== '正在思考…') ? cur.text : '';
-        this.messages[idx] = { id: aiId, role: 'ai', kind: 'text', text: baseText + text };
-        this.messages = [...this.messages];
-        this.scrollToBottom();
+        // 仅累积到普通字段（子线程 dataReceive 写，安全）；UI 刷新交给主线程定时器 flushAiReply
+        this.aiReplyBuffer += text;
       } catch (_e) {
         // JSON 解析异常：跳过当前 chunk
       }
     };
 
     httpRequest.on('dataReceive', (data: ArrayBuffer): void => {
+      this.recvCount += 1;
+      this.recvBytes += data.byteLength;
+      if (this.firstRecvMs === 0) {
+        this.firstRecvMs = Date.now() - this.reqStartMs;
+      }
       const events: SseEvent[] = parser.feed(data);
       for (const evt of events) {
         appendToken(evt.data);
       }
+      // 关键：每个分块都立刻抛到主线程刷新 UI，避免等定时器才出字
+      this.getUIContext().runScopedTask((): void => {
+        this.flushAiReply(aiId);
+      });
     });
 
     httpRequest.on('dataEnd', (): void => {
@@ -889,22 +887,19 @@ export struct ChatPage {
       for (const evt of tail) {
         appendToken(evt.data);
       }
-      const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
-      if (idx >= 0) {
-        this.messages.splice(idx, 1, {
-          id: aiId + '_r',
-          role: 'ai',
-          kind: 'text',
-          text: this.messages[idx].text ?? '',
-        });
-      }
-      this.saveMessages();
+      // 收尾（最终刷文本 + 清理定时器 + 规整 id + 抽取）必须在主线程执行，确保 @State 更新与数据一致
+      this.getUIContext().runScopedTask((): void => {
+        this.finishStream(aiId);
+      });
       httpRequest.destroy();
-      // P2.4：流正常结束后，尝试从对话抽取目标草稿 / 删除意图（无则静默不展示）
-      this.maybeExtractGoal();
-      this.maybeExtractDelete();
     });
 
+    // P2.2 修复：兜底定时器每 ~30ms 再刷一次，防止极端情况下 runScopedTask 未触发
+    this.aiFlushTimer = setInterval((): void => {
+      this.flushAiReply(aiId);
+    }, 30);
+
+    this.reqStartMs = Date.now();
     httpRequest.requestInStream(url, {
       method: http.RequestMethod.POST,
       header: {
@@ -916,6 +911,11 @@ export struct ChatPage {
       readTimeout: 120000,
     } as http.HttpRequestOptions).catch((err: BusinessError): void => {
       httpRequest.destroy();
+      // P2.2 修复：流中断时清理主线程刷新定时器
+      if (this.aiFlushTimer !== -1) {
+        clearInterval(this.aiFlushTimer);
+        this.aiFlushTimer = -1;
+      }
       const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
       const hasContent: boolean = idx >= 0 && this.messages[idx].text !== '正在思考…';
 
@@ -953,6 +953,53 @@ export struct ChatPage {
         }
       }
     });
+  }
+
+  // P2.2 修复：主线程把累积的流式文本刷到 AI 气泡（setInterval 回调在主线程，确保 @State 更新触发 UI 重渲染）
+  private flushAiReply(aiId: string): void {
+    // 临时诊断：始终把 recv 次数/字节/首片延迟 + 已收文本刷到气泡；
+    // 真机肉眼判断：recv 递增=真分块；recv 停在 1 后突然全出=整块。
+    const diagLine: string = `⟳ recv:${this.recvCount} bytes:${this.recvBytes} first:${this.firstRecvMs}ms`;
+    const diagText: string = this.aiReplyBuffer.length > 0
+      ? diagLine + '\n' + this.aiReplyBuffer
+      : diagLine;
+    const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
+    if (idx < 0) return;
+    const cur: ChatMessage = this.messages[idx];
+    if (cur.text === diagText) return; // 无变化，避免无谓重建
+    this.messages[idx] = { id: aiId, role: 'ai', kind: 'text', text: diagText };
+    this.messages = [...this.messages];
+    this.scrollToBottom();
+  }
+
+  // P2.2 修复：流式结束收尾（由 dataEnd 的 UI 上下文闭包调用，确保主线程）。
+  // 把最终累积文本刷进气泡、清理主线程刷新定时器、把流式占位 id 规整为最终 id、持久化并尝试抽取目标。
+  private finishStream(aiId: string): void {
+    // 临时诊断：收尾时把最终统计拼到回复末尾，方便肉眼读总数（确认根因后删除此后缀）
+    const diagTail: string = `\n\n—— 诊断 recv:${this.recvCount} bytes:${this.recvBytes} first:${this.firstRecvMs}ms`;
+    const finalText: string = (this.aiReplyBuffer.length > 0 ? this.aiReplyBuffer : '(无内容)') + diagTail;
+    {
+      const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
+      if (idx >= 0) {
+        this.messages[idx] = { id: aiId, role: 'ai', kind: 'text', text: finalText };
+        this.messages = [...this.messages];
+      }
+    }
+    if (this.aiFlushTimer !== -1) {
+      clearInterval(this.aiFlushTimer);
+      this.aiFlushTimer = -1;
+    }
+    const idx2: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
+    if (idx2 >= 0) {
+      this.messages.splice(idx2, 1, {
+        id: aiId + '_r',
+        role: 'ai', kind: 'text',
+        text: this.messages[idx2].text ?? '',
+      });
+    }
+    this.saveMessages();
+    this.maybeExtractGoal();
+    this.maybeExtractDelete();
   }
 
   // P2.3：流式中断后点击重试 → 移除半截回复 + 重试提示条，完整重新生成

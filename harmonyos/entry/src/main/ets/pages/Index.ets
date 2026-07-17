@@ -1,7 +1,8 @@
 import { BoardPage } from './BoardPage';
 import { ChatPage } from './ChatPage';
 import { SettingsPage } from './SettingsPage';
-import { themeTokens, uiTokens, SYS_BAR_TRANSPARENT } from '../theme';
+import { themeTokens, uiTokens } from '../theme';
+import { applySystemBarProperties } from '../utils/systemBar';
 import { goalRepository } from '../data/GoalRepository';
 import { window } from '@kit.ArkUI';
 
@@ -24,26 +25,13 @@ struct Index {
     // 使顶部消息栏与北极星背景一致、且时间/电量始终可读。
     window.getLastWindow(getContext(this)).then((win: window.Window) => {
       this.mainWin = win;
-      this.applySystemBar();
+      applySystemBarProperties(win, this.theme);
     }).catch(() => {});
   }
 
   // 主题切换（@Watch）或窗口就绪时调用：把系统栏（顶部状态栏 + 底部导航条）配色同步为当前主题
   private onThemeChange(): void {
-    this.applySystemBar();
-  }
-
-  private applySystemBar(): void {
-    if (!this.mainWin) {
-      return;
-    }
-    const t = themeTokens(this.theme);
-    this.mainWin.setWindowSystemBarProperties({
-      statusBarColor: SYS_BAR_TRANSPARENT,
-      statusBarContentColor: t.textPrimary,
-      navigationBarColor: SYS_BAR_TRANSPARENT,
-      navigationBarContentColor: t.textPrimary
-    }).catch(() => {});
+    applySystemBarProperties(this.mainWin, this.theme);
   }
 
   // 启动门控：先登录拿 token，再拉真实看板；完成后才放行三 Tab 页面的首次渲染

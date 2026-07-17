@@ -1,4 +1,6 @@
-// 通用圆角卡片容器：统一 padding + 背景 + 圆角，消灭各页面十余处手写重复。
+// 玻璃材质卡片封装（即 ADR ⑪ 的 GlassCard）：统一圆角 + 渐变玻璃底 + 主题适配边框，
+// 消灭各页面十余处手写重复。
+// ⚠️ DevEco Previewer 不渲染玻璃材质（渐变/模糊），必须在模拟器或真机 Run 验证视觉效果。
 // 用法（尾随闭包）：AppCard() { Column() { ... } }
 import { themeTokens, uiTokens } from '../theme';
 

@@ -12,6 +12,7 @@ import {
 import { themeTokens, uiTokens } from '../theme';
 import { goalRepository } from '../data/GoalRepository';
 import { BottomSheet } from '../components/BottomSheet';
+import { getStatusBarHeight } from '../utils/systemBar';
 import { StarMap } from '../components/StarMap';
 import { LongGoalDetailSheet } from '../sheets/LongGoalDetailSheet';
 import { ShortGoalDetailSheet } from '../sheets/ShortGoalDetailSheet';
@@ -97,8 +98,7 @@ export struct BoardPage {
       this.refreshCounts();
     });
     window.getLastWindow(getContext(this)).then((win: window.Window) => {
-      const sysArea: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
-      this.statusBarH = px2vp(sysArea.topRect.height);
+      this.statusBarH = getStatusBarHeight(win);
     }).catch(() => {});
   }
 

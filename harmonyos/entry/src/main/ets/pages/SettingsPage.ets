@@ -8,6 +8,7 @@ import { goalRepository } from '../data/GoalRepository';
 import { AppCard } from '../components/AppCard';
 import { EntryRow } from '../components/EntryRow';
 import { promptAction, window } from '@kit.ArkUI';
+import { getStatusBarHeight } from '../utils/systemBar';
 
 @Component
 export struct SettingsPage {
@@ -21,8 +22,7 @@ export struct SettingsPage {
 
   aboutToAppear(): void {
     window.getLastWindow(getContext(this)).then((win: window.Window) => {
-      const sysArea: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
-      this.statusBarH = px2vp(sysArea.topRect.height);
+      this.statusBarH = getStatusBarHeight(win);
     }).catch(() => {});
   }
 
