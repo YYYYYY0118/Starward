@@ -1,0 +1,52 @@
+[
+  {
+    "id": "g1-long-habit",
+    "utterance": "我想养成每天读书半小时的习惯，感觉对自己成长很重要",
+    "expected": {
+      "title": "每天读书半小时",
+      "type": "long",
+      "polaris": "提升自我成长",
+      "due_days": null,
+      "milestones": [
+        {"title": "选一本想读的书"},
+        {"title": "固定每天阅读时段"},
+        {"title": "周末做阅读笔记"}
+      ]
+    },
+    "recorded_tool_calls": [
+      {"function": {"name": "create_goal", "arguments": "{\"title\": \"每天读书半小时\", \"type\": \"long\", \"polaris\": \"提升自我成长\", \"milestones\": [{\"title\": \"选一本想读的书\"}, {\"title\": \"固定每天阅读时段\"}, {\"title\": \"周末做阅读笔记\"}]}"}}
+    ]
+  },
+  {
+    "id": "g2-short-task",
+    "utterance": "我要在两周内写完毕业论文初稿",
+    "expected": {
+      "title": "写完毕业论文初稿",
+      "type": "short",
+      "polaris": "按期毕业",
+      "due_days": 14,
+      "milestones": [
+        {"title": "列出论文提纲"},
+        {"title": "每天写一节"}
+      ]
+    },
+    "recorded_tool_calls": [
+      {"function": {"name": "create_goal", "arguments": "{\"title\": \"写完毕业论文初稿\", \"type\": \"short\", \"polaris\": \"按期毕业\", \"due_days\": 14, \"milestones\": [{\"title\": \"列出论文提纲\"}, {\"title\": \"每天写一节\"}]}"}}
+    ]
+  },
+  {
+    "id": "g3-no-goal",
+    "utterance": "今天好累啊，什么都不想干",
+    "expected": null,
+    "recorded_tool_calls": []
+  },
+  {
+    "id": "g4-live-only",
+    "utterance": "我想在三个月内减掉5斤",
+    "expected": {
+      "title": "三个月内减掉5斤",
+      "type": "short",
+      "due_days": 90
+    }
+  }
+]
