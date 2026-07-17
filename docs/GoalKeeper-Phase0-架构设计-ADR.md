@@ -89,12 +89,13 @@
 
 ### 2.4 前端架构清理（3 点，均 A）
 
-**⑨ 应用级快照 Store —— A**
+**⑨ 应用级快照 Store —— A**（已落地 2026-07-17）
 - 仓库内设 `RepoSnapshot(@Observed)` 持源 `goals` + 派生（long/short/today），派生只算一次（收口 BoardPage/StarMap 重复）。
 - `GoalRepository` 初始化写 `AppStorage.setOrCreate('repoSnapshot', ...)`，`notify()` 时重赋值触发观测。
 - 消费者（ChatPage/BoardPage/StarMap）删 `@State` 镜像 / `subscribe` / `checkInTick` hack，改 `@StorageLink('repoSnapshot')`。
 - 关键坑：RepoSnapshot 用 @Observed 承载嵌套字段（类内嵌套对象深度观测才需 @ObjectLink）；**消费者**用 @StorageLink('repoSnapshot') 绑 AppStorage（AppStorage 须重赋值触发）；StarMap 等 Canvas 类仍留单点 `onVisibleAreaChange` 兜底；初始化顺序保首帧非 undefined。
 - 衔接：⑩ CanvasChart 数据源 from RepoSnapshot。
+- **状态：已落地（2026-07-17）**：`GoalRepository.ets` 加 `@Observed RepoSnapshot`（goals + longCount/shortCount/totalStardust/alertCount + parkItems/alerts/allBadges/reminderOptions + todayStatusVersion）+ `EMPTY_REPO_SNAPSHOT` + `buildSnapshot/publishSnapshot`；Mock/Http 的 `init`（首帧快照）与 `notify`（重赋值触发）调 `publishSnapshot`，`setTodayStatus` 递增 `_todayVersion`；interface 加 `getTodayVersion()`。BoardPage/StarMap/ChatPage 删 `@State` 镜像 / `subscribe` / `checkInTick` / `refreshCounts`，改 `@StorageLink('repoSnapshot')`；StarMap 用 `@Watch('onSnapshotChange')` 触发 Canvas 重绘 + 保留 `onVisibleAreaChange` 兜底；ChatPage `.then` 回调（createGoal/deleteGoal）改读 `goalRepository.getGoals()` 规避 `@StorageLink` 异步 flush 时序。沙箱无 SDK，仅静态校验。
 
 **⑩ CanvasChart 基类 —— A**
 - 抽 `CanvasChart` 基类统一 `onReady`/`onAreaChange`/`subscribe`/`onVisibleAreaChange` 四重触发 → `draw(data)`；子类（StarMapChart）只写 `draw(ctx, data)` 纯绘制。
@@ -245,7 +246,7 @@
 - [ ] **① 适配层 ↔ Phase2 LangGraph 终态的精确映射表**（确保零改）。
 - [ ] **⑥ `user_memories` schema 细化**（字段、索引、写入触发点）。
 - [ ] **⑧ 契约测试用例清单**（TC1–TC3 扩展 + 安全不变量用例）。
-- [ ] **前端架构清理（⑨⑩ 待落地，⑪ 已落地 2026-07-17）**：⑨ RepoSnapshot+AppStorage / ⑩ CanvasChart 基类待落地；⑪ GlassCard+KeyboardAware+SystemBar 已落地（`AppCard` 即 GlassCard、`utils/systemBar.ets`、`components/KeyboardAware.ets`，沙箱无 SDK 仅静态校验）。
+- [ ] **前端架构清理（⑩ 待落地，⑨⑪ 已落地 2026-07-17）**：⑩ CanvasChart 基类待落地；⑨ RepoSnapshot+AppStorage 已落地（`@Observed RepoSnapshot` + `publishSnapshot` + 三消费者 `@StorageLink`，StarMap `@Watch` 重绘 + `onVisibleAreaChange` 兜底，ChatPage `.then` 读源规避异步 flush）；⑪ GlassCard+KeyboardAware+SystemBar 已落地（`AppCard` 即 GlassCard、`utils/systemBar.ets`、`components/KeyboardAware.ets`，沙箱无 SDK 仅静态校验）。
 - [ ] **P0 契约落地**：后端 DELETE 改 200+{id}、统一 envelope、前端 request() 集中解析；双真源 LWW 字段（updated_at）加进 goals schema。
 - [ ] **P1 后端地基落地**：⑮ container.py 集中 wiring（消除 chat.py 惰性补丁、根因消循环导入）；⑯ LLMClient 横切层（retry+降级+预算+统一 trace）；⑰ AccountService 双令牌+用户聚合根+多端会话表（OAuth 适配位预留）。
 - [ ] **质量底座 P0 落地**：P0-a 加 `ci.yml`（job1 backend 今天即跑 33 测试必过门禁；job2 frontend 自托管非阻断）；P0-c 加 Node 等价快车道（3 纯逻辑用例 port 成 TS，ubuntu 分钟级进 CI）+ 自托管 runner 接 A 道；P0-d 加 `RequestIdMiddleware`（入口种 trace_id + 前端 X-Trace-Id 透传）+ `/api/chat/stream` 补 `span("chat")`。（P0-b 已结案：33 passed 无需动作）

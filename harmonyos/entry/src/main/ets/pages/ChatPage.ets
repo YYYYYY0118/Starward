@@ -2,7 +2,7 @@
 import { ChatMessage, DraftStep, Goal, GoalDraftCreate, Health, MilestoneInput, TodayStatus, TodayTask } from '../models';
 import { themeTokens, uiTokens } from '../theme';
 import { healthColor, capsuleHealthColor, goalStatusText, formatDueDays, SUCCESS_GREEN } from '../utils/goalLogic';
-import { goalRepository } from '../data/GoalRepository';
+import { goalRepository, RepoSnapshot, EMPTY_REPO_SNAPSHOT } from '../data/GoalRepository';
 import { getApiBaseUrl, post } from '../data/http';
 import { ensureAuthToken, refreshAuthToken } from '../data/auth';
 import { http } from '@kit.NetworkKit';
@@ -60,11 +60,11 @@ export struct ChatPage {
   @State dateTimeStr: string = '';
   @State statusIndex: number = 0;
   @State checkInIndex: number = 0; // 今日打卡卡片当前展示的计划索引
-  @State checkInTick: number = 0; // C2：打卡状态迁入仓库后，用 tick 作为响应式刷新信号（源真相在 goalRepository）
-  @State goals: ReadonlyArray<Goal> = goalRepository.getGoals(); // 仓库目标列表的响应式镜像：progressBar/statusCard/checkInCard 经此随仓库变更刷新（ArkUI 依赖追踪要求读取 @State，否则 @Builder 被 IU 跳过不重跑）
+  // ⑨ 应用级快照：仓库独占写，本页经 @StorageLink 单向读（I6）；todayStatusVersion 替代 checkInTick hack
+  @StorageLink('repoSnapshot')
+  snapshot: RepoSnapshot = EMPTY_REPO_SNAPSHOT;
   @State retryUserText: string = ''; // P2.3：流式中断时保存用户输入，供重试复用
   @State retryId: string = '';       // P2.3：中断消息的 id，非空时渲染重试提示条
-  private checkInUnsub: (() => void) | null = null; // C2：仓库订阅注销句柄
   private dateTimer: number = -1;
   private statusTimer: number = -1;
   private messageScroller: Scroller = new Scroller(); // 消息列表滚动控制器：发送消息 / AI 流式回复后滚到底部
@@ -81,11 +81,7 @@ export struct ChatPage {
     this.updateTime();
     this.dateTimer = setInterval(() => this.updateTime(), 60000);
     this.statusTimer = setInterval(() => this.rotateStatus(), 3000);
-    // C2：订阅仓库打卡变更，触发本页重渲染（仓库为单例源真相，切 Tab 不再丢失状态）
-    this.checkInUnsub = goalRepository.subscribe(() => {
-      this.checkInTick++; // 作为响应式信号；currentTodayStatus 读取时依赖此值
-      this.goals = goalRepository.getGoals(); // 同步仓库目标镜像，驱动 progressBar/statusCard/checkInCard 刷新
-    });
+    // ⑨ 数据经 @StorageLink('repoSnapshot') 响应式驱动（goals + todayStatusVersion），无需手动 subscribe
     // P2.1：加载持久化的聊天记录（切 Tab/重进不丢）
     const ctx: common.Context = getContext(this) as common.Context;
     preferences.getPreferences(ctx, 'goalkeeper')
@@ -115,10 +111,6 @@ export struct ChatPage {
       clearInterval(this.statusTimer);
       this.statusTimer = -1;
     }
-    if (this.checkInUnsub) {
-      this.checkInUnsub();
-      this.checkInUnsub = null;
-    }
   }
 
   // 发送后收起键盘：KeyboardAware 已接管键盘避让（KeyboardAvoidMode.NONE），无系统自动收起；
@@ -128,7 +120,7 @@ export struct ChatPage {
   }
 
   rotateStatus(): void {
-    const len: number = this.goals.length;
+    const len: number = this.snapshot.goals.length;
     if (len === 0) {
       return; // 空数据时不轮播，避免 NaN 索引
     }
@@ -137,7 +129,7 @@ export struct ChatPage {
 
   // 当前轮播计划（安全访问：goals 为空或索引越界时返回 undefined，避免首屏读 .health 崩溃）
   statusGoal(): Goal | undefined {
-    const goals: ReadonlyArray<Goal> = this.goals;
+    const goals: ReadonlyArray<Goal> = this.snapshot.goals;
     if (goals.length === 0) {
       return undefined;
     }
@@ -158,15 +150,15 @@ export struct ChatPage {
   // 上下滑动切换今日打卡卡片
   swipeCheckIn(dir: number): void {
     const next: number = this.checkInIndex + dir;
-    if (next >= 0 && next < this.goals.length) {
+    if (next >= 0 && next < this.snapshot.goals.length) {
       this.checkInIndex = next;
     }
   }
 
-  // 读取某计划的今日打卡状态（源真相在仓库；checkInTick 仅用于建立响应式依赖）
+  // 读取某计划的今日打卡状态（源真相在仓库；todayStatusVersion 仅用于建立响应式依赖）
   currentTodayStatus(gid: string): TodayStatus {
-    // 依赖 checkInTick：仓库经 subscribe 刷新 tick 后，本页重渲染并从此重读仓库
-    if (this.checkInTick < 0) {
+    // ⑨ 依赖 snapshot.todayStatusVersion：仓库经 publishSnapshot 刷新后，本页重渲染并从此重读仓库
+    if (this.snapshot.todayStatusVersion < 0) {
       return 'none';
     }
     return goalRepository.getTodayStatus(gid);
@@ -180,19 +172,19 @@ export struct ChatPage {
   // 当前打卡计划（注意用方法而非 getter——ArkUI @Builder 内访问自定义 getter 首帧会返回 undefined 导致闪退）
   // 调用方应先经 hasGoals() 判空；goals 为空时返回 undefined（类型上以 Goal 兼容，运行时由 hasGoals 拦截）
   getCheckInGoal(): Goal {
-    const goals: ReadonlyArray<Goal> = this.goals;
+    const goals: ReadonlyArray<Goal> = this.snapshot.goals;
     const idx: number = goals.length === 0 ? 0 : this.checkInIndex % goals.length;
     return goals[idx] ?? goals[0];
   }
 
   // 是否存在目标（空数据兜底用：避免 getCheckInGoal() 在 Http 空数据时返回 undefined 触发崩溃）
   hasGoals(): boolean {
-    return this.goals.length > 0;
+    return this.snapshot.goals.length > 0;
   }
 
   // 是否存在多个目标（日检视卡片需上下切换时才显示切换控件）
   hasMultiGoals(): boolean {
-    return this.goals.length > 1;
+    return this.snapshot.goals.length > 1;
   }
 
   // 当前打卡计划的今日任务
@@ -256,7 +248,7 @@ export struct ChatPage {
 
         // 多目标时显示位置指示（1/N）；切换由卡片上下滑手势完成，不再用点击箭头
         if (this.hasMultiGoals()) {
-          Text(`${this.checkInIndex + 1}/${this.goals.length}`)
+          Text(`${this.checkInIndex + 1}/${this.snapshot.goals.length}`)
             .fontSize(12)
             .fontColor(themeTokens(this.theme).textSecondary)
             .alignSelf(ItemAlign.Center)
@@ -345,7 +337,7 @@ export struct ChatPage {
   @Builder
   progressBar() {
     List({ space: 8 }) {
-      ForEach([...this.goals], (g: Goal) => {
+      ForEach([...this.snapshot.goals], (g: Goal) => {
         ListItem() {
           Row({ space: 6 }) {
             Circle()
@@ -1040,6 +1032,7 @@ export struct ChatPage {
     };
     this.messages.push(card);
     this.messages = [...this.messages];
+    setTimeout(() => { this.scrollToBottom(); }, 50);
   }
 
   // P2.4：确认卡「存为目标」→ 落库 + 移除卡片
@@ -1053,8 +1046,9 @@ export struct ChatPage {
     };
     goalRepository.createGoal(draft)
       .then((): void => {
-        // 聚焦刚保存的目标：让日检视卡片即时反映新目标（左滑滚动条由仓库订阅 seam 自动刷新）
-        const len: number = this.goals.length;
+        // 聚焦刚保存的目标：让日检视卡片即时反映新目标（左滑滚动条由快照 seam 自动刷新）
+        // ⑨ .then 回调里 @StorageLink 可能尚未 flush，直接读仓库源取最新长度
+        const len: number = goalRepository.getGoals().length;
         if (len > 0) {
           this.checkInIndex = len - 1;
         }
@@ -1094,7 +1088,7 @@ export struct ChatPage {
       .then((resp: ExtractDeleteResp): void => {
         const title: string = resp.goal_title ?? '';
         if (title.length === 0) return;
-        const matched: Goal | undefined = this.goals.find(
+        const matched: Goal | undefined = this.snapshot.goals.find(
           (g: Goal): boolean => g.title.toLowerCase().includes(title.toLowerCase())
         );
         if (matched !== undefined) {
@@ -1117,6 +1111,7 @@ export struct ChatPage {
     };
     this.messages.push(card);
     this.messages = [...this.messages];
+    setTimeout(() => { this.scrollToBottom(); }, 50);
   }
 
   // 删除确认卡「删除」→ 调仓库硬删 + 移除卡片
@@ -1128,9 +1123,10 @@ export struct ChatPage {
     }
     goalRepository.deleteGoal(id)
       .then((): void => {
-        // 删除后日检视聚焦索引可能越界（notify 已同步更新 this.goals），回退到末尾避免崩溃
-        if (this.checkInIndex >= this.goals.length) {
-          this.checkInIndex = Math.max(0, this.goals.length - 1);
+        // ⑨ 删除后日检视聚焦索引可能越界（@StorageLink 可能尚未 flush，直接读仓库源取最新长度），回退到末尾避免崩溃
+        const goalsLen: number = goalRepository.getGoals().length;
+        if (this.checkInIndex >= goalsLen) {
+          this.checkInIndex = Math.max(0, goalsLen - 1);
         }
         this.dismissDeleteCard(m);
         promptAction.showToast({ message: '已删除目标' });

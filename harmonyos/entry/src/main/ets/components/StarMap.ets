@@ -1,10 +1,10 @@
 // 星图页"我的星空"星系总览卡片 + Canvas 绘制逻辑。
 // 从 BoardPage.ets 抽出，消除其 God file（原 drawStarMap 内联 135 行绘制 + Canvas 上下文字段）。
-// 组件自包含：直接从 goalRepository 读目标并自算长期/冲刺计数，不依赖外部传参，与页面解耦。
+// 组件自包含：经 @StorageLink('repoSnapshot') 读目标快照，不依赖外部传参，与页面解耦。
 // 星空卡背景恒为深色（跨主题固定），故内部配色硬编码视为该组件专属视觉，不在主题令牌体系内。
 
 import { Goal } from '../models';
-import { goalRepository } from '../data/GoalRepository';
+import { RepoSnapshot, EMPTY_REPO_SNAPSHOT } from '../data/GoalRepository';
 import { healthColor } from '../utils/goalLogic';
 import { uiTokens } from '../theme';
 
@@ -29,10 +29,9 @@ export struct StarMap {
   @State starW: number = 360; // 星系画布宽度，onAreaChange 更新为真实值
   private starH: number = 140;
 
-  // 长期 / 短期计数（自算，与页面解耦）；@State 驱动标题与画布随仓库变化刷新
-  @State longCount: number = goalRepository.getGoals().filter((g: Goal) => g.type === 'long').length;
-  @State shortCount: number = goalRepository.getGoals().filter((g: Goal) => g.type === 'short').length;
-  private starUnsub: (() => void) | null = null; // 仓库订阅注销句柄（数据变化即时重绘星系）
+  // ⑨ 应用级快照：仓库独占写，本组件经 @StorageLink 单向读（I6）；@Watch 在快照变更时触发 Canvas 重绘
+  @StorageLink('repoSnapshot') @Watch('onSnapshotChange')
+  snapshot: RepoSnapshot = EMPTY_REPO_SNAPSHOT;
 
   // 绘制星系：北极星 + 连线 + 所有计划节点
   drawStarMap(): void {
@@ -62,7 +61,7 @@ export struct StarMap {
 
     // 节点布局：仅展示两个计划，分布在北极星下方的半圆（左右+下边），带确定性随机抖动避免重绘乱跳
     // canvas 的 y 轴向下，极角 φ∈[0,π] 时 sin(φ)>0 即落在北极星正下方，cos(φ) 决定左右
-    const allGoals = goalRepository.getGoals();
+    const allGoals: ReadonlyArray<Goal> = this.snapshot.goals;
     const n = allGoals.length;
     // 节点尺寸/字号随目标数量自适应：目标越多，星星越小、标题越短，避免半圆重叠压字
     const titleFont: number = n <= 2 ? 24 : (n <= 4 ? 13 : 10);
@@ -177,24 +176,9 @@ export struct StarMap {
     });
   }
 
-  // 仓库数据变更或本组件变为可见时调用：重算计数并立即重绘星系画布
-  private refresh(): void {
-    this.longCount = goalRepository.getGoals().filter((g: Goal) => g.type === 'long').length;
-    this.shortCount = goalRepository.getGoals().filter((g: Goal) => g.type === 'short').length;
+  // ⑨ 快照变更时触发 Canvas 重绘（@StorageLink 自动驱动 build 重渲染标题计数，但 Canvas 需手动调 drawStarMap）
+  onSnapshotChange(): void {
     this.drawStarMap();
-  }
-
-  aboutToAppear(): void {
-    this.starUnsub = goalRepository.subscribe((): void => {
-      this.refresh();
-    });
-  }
-
-  aboutToDisappear(): void {
-    if (this.starUnsub !== null) {
-      this.starUnsub();
-      this.starUnsub = null;
-    }
   }
 
   build() {
@@ -203,7 +187,7 @@ export struct StarMap {
         Text('我的星空')
           .fontSize(10)
           .fontColor('#E8D49E')
-        Text(`${this.longCount} 长期 · ${this.shortCount} 冲刺`)
+        Text(`${this.snapshot.longCount} 长期 · ${this.snapshot.shortCount} 冲刺`)
           .fontSize(8)
           .fontColor('#E8D49E')
       }
@@ -234,8 +218,9 @@ export struct StarMap {
     .backgroundColor('#1B1F2B')
     .borderRadius(24)
     .onVisibleAreaChange([0, 1], (isVisible: boolean, _ratio: number): void => {
+      // ⑨ Canvas 兜底：切回可见时重绘（@StorageLink 已驱动数据，但 Canvas 不随 build 自动重绘）
       if (isVisible) {
-        this.refresh();
+        this.drawStarMap();
       }
     })
   }

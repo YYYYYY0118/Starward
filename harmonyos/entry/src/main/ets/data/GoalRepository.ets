@@ -45,8 +45,74 @@ export interface GoalRepository {
   // —— 今日打卡状态（源真相在仓库，本地 preferences 持久化）——
   getTodayStatus(goalId: string): TodayStatus;
   setTodayStatus(goalId: string, status: TodayStatus): void;
+  // —— 今日打卡版本号（⑨：驱动快照 todayStatusVersion，替代消费者 tick hack）——
+  getTodayVersion(): number;
   // —— 变更订阅（异步后端 / C2 打卡持久化刷新 UI 用）——
   subscribe(listener: RepositoryListener): () => void;
+}
+
+// ⑨ 应用级快照 Store：仓库独占写、消费者经 @StorageLink('repoSnapshot') 单向读（I6）。
+// 不可变快照：每次 notify 新建实例 + AppStorage.setOrCreate 换引用触发消费者重渲染；
+// 派生（long/short/totalStardust/alertCount）只算一次，收口 BoardPage/StarMap 重复计算。
+@Observed
+export class RepoSnapshot {
+  goals: ReadonlyArray<Goal>;
+  longCount: number;
+  shortCount: number;
+  totalStardust: number;
+  alertCount: number;
+  parkItems: ReadonlyArray<ParkItem>;
+  alerts: ReadonlyArray<AlertItem>;
+  allBadges: ReadonlyArray<string>;
+  reminderOptions: ReadonlyArray<string>;
+  todayStatusVersion: number;
+
+  constructor(
+    goals: ReadonlyArray<Goal>,
+    longCount: number,
+    shortCount: number,
+    totalStardust: number,
+    alertCount: number,
+    parkItems: ReadonlyArray<ParkItem>,
+    alerts: ReadonlyArray<AlertItem>,
+    allBadges: ReadonlyArray<string>,
+    reminderOptions: ReadonlyArray<string>,
+    todayStatusVersion: number
+  ) {
+    this.goals = goals;
+    this.longCount = longCount;
+    this.shortCount = shortCount;
+    this.totalStardust = totalStardust;
+    this.alertCount = alertCount;
+    this.parkItems = parkItems;
+    this.alerts = alerts;
+    this.allBadges = allBadges;
+    this.reminderOptions = reminderOptions;
+    this.todayStatusVersion = todayStatusVersion;
+  }
+}
+
+// 空快照：消费者 @StorageLink 初始默认值（init 已 publishSnapshot，首帧非 undefined，此值仅语法兜底）
+export const EMPTY_REPO_SNAPSHOT: RepoSnapshot = new RepoSnapshot([], 0, 0, 0, 0, [], [], [], [], 0);
+
+const REPO_SNAPSHOT_KEY: string = 'repoSnapshot';
+
+// 从仓库读源数据 + 算派生，构造不可变快照（派生只算一次）
+function buildSnapshot(repo: GoalRepository): RepoSnapshot {
+  const goals: ReadonlyArray<Goal> = repo.getGoals();
+  const longCount: number = goals.filter((g: Goal): boolean => g.type === 'long').length;
+  const shortCount: number = goals.filter((g: Goal): boolean => g.type === 'short').length;
+  const totalStardust: number = goals.reduce((sum: number, g: Goal): number => sum + (g.stardust ?? 0), 0);
+  return new RepoSnapshot(
+    goals, longCount, shortCount, totalStardust, repo.getAlerts().length,
+    repo.getParkItems(), repo.getAlerts(), repo.getAllBadges(), repo.getReminderOptions(),
+    repo.getTodayVersion()
+  );
+}
+
+// 仓库独占写：重赋值 AppStorage 触发 @StorageLink 消费者重渲染（引用替换，非字段变更）
+function publishSnapshot(repo: GoalRepository): void {
+  AppStorage.setOrCreate(REPO_SNAPSHOT_KEY, buildSnapshot(repo));
 }
 
 // 后端 /api/board 响应契约（camelCase，字段与 Goal/ParkItem/AlertItem 完全一致，故可直接断言）
@@ -126,9 +192,11 @@ class MockGoalRepository implements GoalRepository {
   private _reminderOptions: string[] = reminderOptions;
   private _today: TodayStatusStore = new TodayStatusStore();
   private _listeners: RepositoryListener[] = [];
+  private _todayVersion: number = 0; // ⑨：打卡版本号，驱动快照 todayStatusVersion
 
   init(context: common.Context): void {
     this._today.init(context);
+    publishSnapshot(this); // ⑨：首帧快照（种子数据），保三 Tab build 前 AppStorage 已有值
   }
 
   async bootstrap(): Promise<void> {
@@ -175,8 +243,13 @@ class MockGoalRepository implements GoalRepository {
     return this._today.get(goalId);
   }
 
+  getTodayVersion(): number {
+    return this._todayVersion;
+  }
+
   setTodayStatus(goalId: string, status: TodayStatus): void {
     this._today.set(goalId, status);
+    this._todayVersion++;
     this.notify();
   }
 
@@ -191,6 +264,7 @@ class MockGoalRepository implements GoalRepository {
   }
 
   private notify(): void {
+    publishSnapshot(this); // ⑨：先发快照（AppStorage 重赋值触发 @StorageLink 消费者）
     for (const l of this._listeners) {
       l();
     }
@@ -205,9 +279,11 @@ class HttpGoalRepository implements GoalRepository {
   private _reminderOptions: string[] = [];
   private _today: TodayStatusStore = new TodayStatusStore();
   private _listeners: RepositoryListener[] = [];
+  private _todayVersion: number = 0; // ⑨：打卡版本号，驱动快照 todayStatusVersion
 
   init(context: common.Context): void {
     this._today.init(context);
+    publishSnapshot(this); // ⑨：首帧空快照，保三 Tab build 前 AppStorage 已有值
   }
 
   async bootstrap(): Promise<void> {
@@ -267,8 +343,13 @@ class HttpGoalRepository implements GoalRepository {
     return this._today.get(goalId);
   }
 
+  getTodayVersion(): number {
+    return this._todayVersion;
+  }
+
   setTodayStatus(goalId: string, status: TodayStatus): void {
     this._today.set(goalId, status);
+    this._todayVersion++;
     this.notify();
   }
 
@@ -283,6 +364,7 @@ class HttpGoalRepository implements GoalRepository {
   }
 
   private notify(): void {
+    publishSnapshot(this); // ⑨：先发快照（AppStorage 重赋值触发 @StorageLink 消费者）
     for (const l of this._listeners) {
       l();
     }
