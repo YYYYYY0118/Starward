@@ -102,6 +102,3 @@ export function milestoneLabel(s: MilestoneStatus): string {
 export const ACCENT_WARN = '#E6A53C';              // 类型标签（长期/短期）、警示橙
 export const SUCCESS_GREEN = '#57A64B';            // AI 可行性评估绿
 export const SUCCESS_BG = 'rgba(87,166,75,0.08)'; // AI 评估块背景
-
-// 星图首页预览目标数量（替代 BoardPage 星空 slice 魔数）
-export const PREVIEW_GOAL_COUNT = 2;

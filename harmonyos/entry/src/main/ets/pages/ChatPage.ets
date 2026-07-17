@@ -68,16 +68,12 @@ export struct ChatPage {
   private dateTimer: number = -1;
   private statusTimer: number = -1;
   private messageScroller: Scroller = new Scroller(); // 消息列表滚动控制器：发送消息 / AI 流式回复后滚到底部
-  private aiReplyBuffer: string = '';     // P2.2 修复：流式增量累积到普通字段（dataReceive 子线程写），由主线程定时器刷到 @State，解决子线程改 @State 不刷 UI 导致"一次全出"
-  private aiFlushTimer: number = -1;      // 主线程刷新定时器句柄（每 ~80ms 把 aiReplyBuffer 刷到消息气泡）
-  // 诊断用（临时）：记录 dataReceive 触发次数/累计字节/首片延迟，用于在气泡里实时显示，定位"整块出"根因
-  private recvCount: number = 0;
-  private recvBytes: number = 0;
-  private reqStartMs: number = 0;   // 发起 requestInStream 的时刻
-  private firstRecvMs: number = 0;  // 首个 dataReceive 相对发起的延迟(ms)
+  @State streamingId: string = '';        // 当前正在流式渲染的 AI 消息 id；气泡据此绑定 streamingText（简单 @State 在 dataReceive 回调里已验证可实时刷 UI，绕开“数组元素替换在异步回调不刷”的坑）
+  @State streamingText: string = '';      // 流式增量实时累积文本（@State string，dataReceive 里直接 += 即可逐字刷 UI）
   private inputController: TextInputController = new TextInputController(); // 输入框控制器：发送后 stopEditing 收起键盘
   @State statusBarH: number = 0;     // 顶部状态栏高度(vp)；全屏沉浸下用于把顶部 pill 下移到状态栏正下方（由 KeyboardAware @Link 回传）
   private chatPref: preferences.Preferences | undefined = undefined; // P2.1：消息持久化（preferences 落盘）
+  private suppressCollapse: boolean = false; // 点击用户消息气泡时设 true，阻止冒泡到 Scroll 的 collapseKeyboard（ArkUI ClickEvent 无 stopPropagation）
 
   aboutToAppear(): void {
     // 键盘避让已收口到 KeyboardAware 组件（包住底部输入区）；顶部状态栏高度由其 @Link 回传，
@@ -100,6 +96,8 @@ export struct ChatPage {
           const parsed: ChatMessage[] = JSON.parse(raw) as ChatMessage[];
           if (parsed.length > 0) {
             this.messages = parsed;
+            // 首次加载历史消息后滚到底部（延迟一帧等 Scroll layout 完成）
+            setTimeout(() => { this.scrollToBottom(); }, 50);
           }
         }
       })
@@ -120,10 +118,6 @@ export struct ChatPage {
     if (this.checkInUnsub) {
       this.checkInUnsub();
       this.checkInUnsub = null;
-    }
-    if (this.aiFlushTimer !== -1) {
-      clearInterval(this.aiFlushTimer);
-      this.aiFlushTimer = -1;
     }
   }
 
@@ -670,11 +664,12 @@ export struct ChatPage {
                     .backgroundColor(themeTokens(this.theme).userBubbleBg)
                     .borderRadius(12)
                     .constraintSize({ maxWidth: '78%' })
+                    .onClick(() => { this.suppressCollapse = true; })
                 }
                 .width('100%')
               } else if (m.kind === 'text') {
                 Column() {
-                  Text(m.text ?? '')
+                  Text((m.id === this.streamingId && this.streamingText.length > 0) ? this.streamingText : (m.text ?? ''))
                     .fontSize(15)
                     .fontColor(themeTokens(this.theme).textPrimary)
                     .lineHeight(24)
@@ -712,8 +707,13 @@ export struct ChatPage {
         }
         .width('100%')
         .height('100%')
-
-        // 底部输入区：圆角 pill（inputAreaBg 实色底 + 圆角边），消息滚到其下方自然被遮挡，不做渐变遮罩。
+        .onClick(() => {
+          if (this.suppressCollapse) {
+            this.suppressCollapse = false;
+            return;
+          }
+          this.collapseKeyboard();
+        })
         // 键盘避让由 KeyboardAware 封装；@Link statusBarH 回传顶部状态栏高度供上方 pill 避让。
         KeyboardAware({ statusBarH: $statusBarH }) {
           Column() {
@@ -751,6 +751,8 @@ export struct ChatPage {
                   this.collapseKeyboard();
                   const aiId: string = 'a' + Date.now().toString();
                   this.messages.push({ id: aiId, role: 'ai', kind: 'text', text: '正在思考…' });
+                  this.streamingId = aiId;
+                  this.streamingText = '';
                   this.scrollToBottom();
                   this.saveMessages();
                   this.sendToAI(userText, aiId);
@@ -816,6 +818,8 @@ export struct ChatPage {
           text: '[AI 暂时无法回复] 登录失效，请重启应用',
         });
       }
+      this.streamingId = '';
+      this.streamingText = '';
       this.saveMessages();
     });
   }
@@ -823,16 +827,9 @@ export struct ChatPage {
   // P2.3：核心流式请求，支持 token 刷新重试。
   // attempt=0 首次，attempt=1 token 刷新后的一次重试。
   private streamOnce(userText: string, aiId: string, token: string, attempt: number): void {
-    // P2.2 修复：重置流式累积缓冲 + 清理可能残留的刷新定时器（重试场景）
-    this.aiReplyBuffer = '';
-    this.recvCount = 0;
-    this.recvBytes = 0;
-    this.reqStartMs = 0;
-    this.firstRecvMs = 0;
-    if (this.aiFlushTimer !== -1) {
-      clearInterval(this.aiFlushTimer);
-      this.aiFlushTimer = -1;
-    }
+    // 重置流式累积缓冲（重试场景下清残留）
+    this.streamingText = '';
+    this.streamingId = aiId;
     // 组装多轮上下文（同 P2.1 非流式逻辑）
     const history: ChatHistoryItem[] = [];
     for (let i = 0; i < this.messages.length; i++) {
@@ -859,27 +856,20 @@ export struct ChatPage {
         const delta: Record<string, Object> = choices[0].delta as Record<string, Object>;
         const text: string = (delta.content as string) ?? '';
         if (text.length === 0) return;
-        // 仅累积到普通字段（子线程 dataReceive 写，安全）；UI 刷新交给主线程定时器 flushAiReply
-        this.aiReplyBuffer += text;
+        // 直接累积到 @State 简单字段 streamingText，dataReceive 回调里改简单类型 @State 能实时驱动 UI 逐字刷新。
+        // 不能改写 messages 数组元素——数组元素替换式更新在 dataReceive 异步回调里不触发 ForEach 重渲染。
+        this.streamingText += text;
+        this.scrollToBottom();
       } catch (_e) {
         // JSON 解析异常：跳过当前 chunk
       }
     };
 
     httpRequest.on('dataReceive', (data: ArrayBuffer): void => {
-      this.recvCount += 1;
-      this.recvBytes += data.byteLength;
-      if (this.firstRecvMs === 0) {
-        this.firstRecvMs = Date.now() - this.reqStartMs;
-      }
       const events: SseEvent[] = parser.feed(data);
       for (const evt of events) {
         appendToken(evt.data);
       }
-      // 关键：每个分块都立刻抛到主线程刷新 UI，避免等定时器才出字
-      this.getUIContext().runScopedTask((): void => {
-        this.flushAiReply(aiId);
-      });
     });
 
     httpRequest.on('dataEnd', (): void => {
@@ -887,19 +877,11 @@ export struct ChatPage {
       for (const evt of tail) {
         appendToken(evt.data);
       }
-      // 收尾（最终刷文本 + 清理定时器 + 规整 id + 抽取）必须在主线程执行，确保 @State 更新与数据一致
-      this.getUIContext().runScopedTask((): void => {
-        this.finishStream(aiId);
-      });
+      // 收尾：最终刷文本 + 规整 id + 抽取
+      this.finishStream(aiId);
       httpRequest.destroy();
     });
 
-    // P2.2 修复：兜底定时器每 ~30ms 再刷一次，防止极端情况下 runScopedTask 未触发
-    this.aiFlushTimer = setInterval((): void => {
-      this.flushAiReply(aiId);
-    }, 30);
-
-    this.reqStartMs = Date.now();
     httpRequest.requestInStream(url, {
       method: http.RequestMethod.POST,
       header: {
@@ -911,16 +893,16 @@ export struct ChatPage {
       readTimeout: 120000,
     } as http.HttpRequestOptions).catch((err: BusinessError): void => {
       httpRequest.destroy();
-      // P2.2 修复：流中断时清理主线程刷新定时器
-      if (this.aiFlushTimer !== -1) {
-        clearInterval(this.aiFlushTimer);
-        this.aiFlushTimer = -1;
-      }
       const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
-      const hasContent: boolean = idx >= 0 && this.messages[idx].text !== '正在思考…';
+      // 流式期间 messages[idx].text 始终是占位「正在思考…」，实际内容在 streamingText 里
+      const hasContent: boolean = idx >= 0 && this.streamingText.length > 0;
 
       if (hasContent) {
-        // 流式中断（已收到部分内容）：保留半截回复 + 显示重试提示
+        // 流式中断（已收到部分内容）：把半截内容固化进 messages，再显示重试提示
+        this.messages[idx] = { id: aiId, role: 'ai', kind: 'text', text: this.streamingText };
+        this.messages = [...this.messages];
+        this.streamingId = '';
+        this.streamingText = '';
         this.retryUserText = userText;
         this.retryId = aiId;
       } else if (attempt === 0) {
@@ -951,43 +933,19 @@ export struct ChatPage {
           this.messages = [...this.messages];
           this.saveMessages();
         }
+        this.streamingId = '';
+        this.streamingText = '';
       }
     });
   }
 
-  // P2.2 修复：主线程把累积的流式文本刷到 AI 气泡（setInterval 回调在主线程，确保 @State 更新触发 UI 重渲染）
-  private flushAiReply(aiId: string): void {
-    // 临时诊断：始终把 recv 次数/字节/首片延迟 + 已收文本刷到气泡；
-    // 真机肉眼判断：recv 递增=真分块；recv 停在 1 后突然全出=整块。
-    const diagLine: string = `⟳ recv:${this.recvCount} bytes:${this.recvBytes} first:${this.firstRecvMs}ms`;
-    const diagText: string = this.aiReplyBuffer.length > 0
-      ? diagLine + '\n' + this.aiReplyBuffer
-      : diagLine;
-    const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
-    if (idx < 0) return;
-    const cur: ChatMessage = this.messages[idx];
-    if (cur.text === diagText) return; // 无变化，避免无谓重建
-    this.messages[idx] = { id: aiId, role: 'ai', kind: 'text', text: diagText };
-    this.messages = [...this.messages];
-    this.scrollToBottom();
-  }
-
-  // P2.2 修复：流式结束收尾（由 dataEnd 的 UI 上下文闭包调用，确保主线程）。
-  // 把最终累积文本刷进气泡、清理主线程刷新定时器、把流式占位 id 规整为最终 id、持久化并尝试抽取目标。
+  // 流式结束收尾：把最终累积文本刷进气泡、清理定时器（已弃用，仅防御性清理）、规整占位 id、持久化并尝试抽取目标。
   private finishStream(aiId: string): void {
-    // 临时诊断：收尾时把最终统计拼到回复末尾，方便肉眼读总数（确认根因后删除此后缀）
-    const diagTail: string = `\n\n—— 诊断 recv:${this.recvCount} bytes:${this.recvBytes} first:${this.firstRecvMs}ms`;
-    const finalText: string = (this.aiReplyBuffer.length > 0 ? this.aiReplyBuffer : '(无内容)') + diagTail;
-    {
-      const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
-      if (idx >= 0) {
-        this.messages[idx] = { id: aiId, role: 'ai', kind: 'text', text: finalText };
-        this.messages = [...this.messages];
-      }
-    }
-    if (this.aiFlushTimer !== -1) {
-      clearInterval(this.aiFlushTimer);
-      this.aiFlushTimer = -1;
+    const finalText: string = this.streamingText.length > 0 ? this.streamingText : '(无内容)';
+    const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
+    if (idx >= 0) {
+      this.messages[idx] = { id: aiId, role: 'ai', kind: 'text', text: finalText };
+      this.messages = [...this.messages];
     }
     const idx2: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
     if (idx2 >= 0) {
@@ -998,6 +956,9 @@ export struct ChatPage {
       });
     }
     this.saveMessages();
+    // 流式结束：解绑流式字段，气泡改回读取 m.text（已由上方固化为完整内容）
+    this.streamingId = '';
+    this.streamingText = '';
     this.maybeExtractGoal();
     this.maybeExtractDelete();
   }
@@ -1008,6 +969,8 @@ export struct ChatPage {
     const oldId: string = this.retryId;
     this.retryUserText = '';
     this.retryId = '';
+    this.streamingId = '';
+    this.streamingText = '';
 
     // 移除半截回复
     const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === oldId);
