@@ -1,11 +1,13 @@
-"""对话路由（P2/P2.2）：接 LLMProvider，提供非流式 ``/api/chat`` 与流式 ``/api/chat/stream``（SSE）。
+"""对话路由（P2/P2.2/P2.4）：接 LLMProvider，提供非流式 ``/api/chat`` 与流式 ``/api/chat/stream``（SSE）。
 
 前端 ChatPage 发送用户消息，后端用 ``get_provider()`` 推理，返回 AI 文本回复。
 P2.1 增强：多轮上下文（history）+ 人设注入（persona → system prompt）。
-P2.2 流式：VolcengineProvider.stream_chat() → SSE chunks，前端 fetch_event_source 逐字渲染。
+P2.2 流式：VolcengineProvider.stream_chat() → SSE chunks，前端自写 SSE 解析器逐字渲染。
+P2.4 目标抽取：对话流结束后调用 ``/api/chat/extract-goal``，由 Capability registry 提供抽取能力（prompt+tool+parser）。
 """
 import json
 import logging
+import contextlib
 from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends
@@ -16,6 +18,8 @@ from app.api.deps import get_current_user
 from app.models import User
 from app.schemas.goal import GoalCreate
 from app.services.llm import get_provider
+from app.services.llm.tracing import span
+from app.capabilities import get_capability
 
 logger = logging.getLogger(__name__)
 
@@ -48,64 +52,6 @@ def _build_messages(body: "ChatRequest", system_prompt: str) -> List[Dict[str, s
             messages.append({"role": role, "content": item.content})
     messages.append({"role": "user", "content": body.content})
     return messages
-
-
-# 目标抽取专家 system prompt：仅在对话明显形成具体目标时调用 create_goal 工具。
-_EXTRACT_SYSTEM_PROMPT = (
-    "你是 GoalKeeper（目标守护）App 的目标抽取引擎。"
-    "你会收到一段用户与 AI 的对话。请判断对话中是否浮现了一个"
-    "用户明确想要达成的具体目标。\n"
-    "判定规则：\n"
-    "1. 只有当用户清晰表达了『想要做成/达成某事』时，才调用 create_goal 工具；"
-    "日常闲聊、吐槽、纯提问、未成形的想法不要抽取。\n"
-    "2. type 归类：若目标是长期习惯 / 持续追求 / 无明确终点的志向 → 'long'；"
-    "若是能在近期内（约 30 天内）完成的具体任务 → 'short'。\n"
-    "3. polaris：用一句话提炼这个目标的『北极星』内核（它为什么重要）。\n"
-    "4. milestones：拆 2-4 个可执行的子步骤。\n"
-    "5. 若是 short 目标且有大致期限，给出 due_days 估算；long 目标不要填。\n"
-    "6. 没有清晰目标时，不要调用工具，正常简短回应即可。"
-)
-
-# 抽取工具 schema：字段对齐前端 GoalCreate / 后端 schemas.goal.GoalCreate。
-_CREATE_GOAL_TOOL: Dict = {
-    "type": "function",
-    "function": {
-        "name": "create_goal",
-        "description": "当用户对话中浮现一个明确想要达成的目标时调用，提取结构化目标信息。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "title": {
-                    "type": "string",
-                    "description": "目标标题，简洁具体，如『每天晨跑 3 公里』",
-                },
-                "type": {
-                    "type": "string",
-                    "enum": ["long", "short"],
-                    "description": "long=长期习惯/持续追求；short=近期内可完成的具体任务",
-                },
-                "polaris": {
-                    "type": "string",
-                    "description": "一句话北极星内核：这个目标为什么重要",
-                },
-                "milestones": {
-                    "type": "array",
-                    "description": "2-4 个可执行的子步骤",
-                    "items": {
-                        "type": "object",
-                        "properties": {"title": {"type": "string"}},
-                        "required": ["title"],
-                    },
-                },
-                "due_days": {
-                    "type": "integer",
-                    "description": "short 目标的预计完成天数（约 30 天内）；long 目标不填",
-                },
-            },
-            "required": ["title", "type"],
-        },
-    },
-}
 
 
 class ChatHistoryItem(BaseModel):
@@ -152,8 +98,7 @@ async def chat_stream(
     调用 ``VolcengineProvider.stream_chat()`` 获取逐 token 增量，
     包装为 OpenAI 兼容的 SSE 格式：``data: {"choices":[{"delta":{"content":"..."}}]}``。
 
-    前端 ``fetch_event_source`` 在 ``onmessage`` 中逐字追加到 UI，
-    首字感知延迟远低于非流式（无需等待完整回复）。
+    前端在 ``onmessage`` 中逐字追加到 UI，首字感知延迟远低于非流式（无需等待完整回复）。
     """
     persona_key = body.persona or "gentle"
     system_prompt = _PERSONA_PROMPTS.get(persona_key, _PERSONA_PROMPTS["gentle"])
@@ -198,31 +143,145 @@ async def extract_goal(
     body: ChatRequest,
     current_user: User = Depends(get_current_user),
 ) -> ExtractGoalResponse:
-    """目标抽取端点（Skill 型能力）。
+    """目标抽取端点（Capability 型能力）。
 
     对话保持纯粹流式（/stream），本端点独立于对话，在流结束后由前端调用，
-    用 Function Calling 强制结构化输出，返回 GoalCreate 草稿。
+    从 Capability registry 取出 ``extract_goal`` 能力（prompt + tool + parser），
+    用 Function Calling 结构化输出，返回 GoalCreate 草稿。
     无明确目标时返回 goal=None，前端不展示确认卡。
     """
-    messages = _build_messages(body, _EXTRACT_SYSTEM_PROMPT)
-    provider = get_provider()
-    try:
-        result = await provider.function_call(messages, [_CREATE_GOAL_TOOL])
-    except Exception as exc:  # provider 不可用 / 调用异常：静默返回无目标，不打断前端
-        logger.exception("goal extraction failed")
+    cap = get_capability("extract_goal")
+    if cap is None:
+        logger.error("extract_goal capability 未注册")
         return ExtractGoalResponse(goal=None)
 
-    tool_calls = result.get("tool_calls") or []
-    for tc in tool_calls:
-        fn = tc.get("function") or {}
-        if fn.get("name") != "create_goal":
-            continue
-        raw_args = fn.get("arguments") or "{}"
+    messages = _build_messages(body, cap.system_prompt)
+    provider = get_provider()
+    tool_name = (cap.tool_schema.get("function") or {}).get("name")
+    async with span("extract_goal", kind="capability",
+                   user_id=current_user.id, model=provider.model) as s:
+        s.set_input(
+            tools=[tool_name] if tool_name else [],
+            tool_choice=cap.tool_choice,
+            messages=messages,
+        )
         try:
-            args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            result = await provider.function_call(
+                messages,
+                [cap.tool_schema],
+                **({"tool_choice": cap.tool_choice} if cap.tool_choice else {}),
+            )
+        except Exception as exc:  # provider 不可用 / 调用异常：静默返回无目标，不打断前端
+            logger.exception("goal extraction failed")
+            s.status = "error"
+            s.error = str(exc)
+            return ExtractGoalResponse(goal=None)
+
+        s.set_output(raw=result)
+        if isinstance(result, dict) and result.get("usage"):
+            s.set_metrics(usage=result["usage"])
+        args = cap.parse(result)
+        if args is None:
+            s.status = "no_tool_call"
+            return ExtractGoalResponse(goal=None)
+        s.set_parsed(args)
+        try:
             goal = GoalCreate(**args)
-        except (json.JSONDecodeError, ValidationError) as exc:
+        except ValidationError as exc:
+            s.status = "validation_error"
             logger.warning("goal extraction args invalid: %s", exc)
-            continue
+            return ExtractGoalResponse(goal=None)
         return ExtractGoalResponse(goal=goal)
-    return ExtractGoalResponse(goal=None)
+
+
+class ExtractDeleteResponse(BaseModel):
+    """删除意图抽取结果：goal_title 为 None 表示本轮对话无删除意图。"""
+
+    goal_title: Optional[str] = None
+
+
+@router.post("/extract-delete", response_model=ExtractDeleteResponse)
+async def extract_delete(
+    body: ChatRequest,
+    current_user: User = Depends(get_current_user),
+) -> ExtractDeleteResponse:
+    """删除意图识别端点（Capability 型能力）。
+
+    对话保持纯粹流式（/stream），本端点独立于对话，在流结束后由前端调用，
+    从 Capability registry 取出 ``delete_goal`` 能力（prompt + tool + parser），
+    用 Function Calling 结构化输出用户想删除的目标标题。
+    无删除意图时返回 goal_title=None，前端不展示确认卡。
+    """
+    cap = get_capability("delete_goal")
+    if cap is None:
+        logger.error("delete_goal capability 未注册")
+        return ExtractDeleteResponse(goal_title=None)
+
+    # 把当前用户的目标标题作为 hint 注入 system prompt，提升 LLM 抽取精度的标题匹配。
+    # 惰性导入 db / 模型并手动管理 session 生命周期，避免模块级循环依赖（get_db 处于导入回环中）。
+    goal_titles: List[str] = []
+    try:
+        from app.core.db import get_db
+        from app.models import Goal as GoalModel
+        from sqlalchemy import select
+        db_gen = get_db()
+        db = await db_gen.__anext__()
+        try:
+            rows = (
+                await db.execute(
+                    select(GoalModel.title).where(
+                        GoalModel.user_id == current_user.id,
+                        GoalModel.archived.is_(False),
+                    )
+                )
+            ).scalars().all()
+            goal_titles = list(rows)
+        finally:
+            with contextlib.suppress(Exception):
+                await db_gen.aclose()
+    except Exception:  # 拉取标题失败不影响删除意图识别，仅失去 hint
+        goal_titles = []
+
+    system_prompt = cap.system_prompt
+    if goal_titles:
+        system_titles = "\n".join(f"- {t}" for t in goal_titles)
+        system_prompt = (
+            cap.system_prompt
+            + f"\n\n当前已存在目标的标题列表（goal_titles）：\n{system_titles}"
+        )
+
+    messages = _build_messages(body, system_prompt)
+    provider = get_provider()
+    tool_name = (cap.tool_schema.get("function") or {}).get("name")
+    async with span("delete_goal", kind="capability",
+                   user_id=current_user.id, model=provider.model) as s:
+        s.set_input(
+            tools=[tool_name] if tool_name else [],
+            tool_choice=cap.tool_choice,
+            messages=messages,
+        )
+        try:
+            result = await provider.function_call(
+                messages,
+                [cap.tool_schema],
+                **({"tool_choice": cap.tool_choice} if cap.tool_choice else {}),
+            )
+        except Exception as exc:  # provider 不可用 / 调用异常：静默返回无意图，不打断前端
+            logger.exception("delete intent extraction failed")
+            s.status = "error"
+            s.error = str(exc)
+            return ExtractDeleteResponse(goal_title=None)
+
+        s.set_output(raw=result)
+        if isinstance(result, dict) and result.get("usage"):
+            s.set_metrics(usage=result["usage"])
+        args = cap.parse(result)
+        if args is None:
+            s.status = "no_tool_call"
+            return ExtractDeleteResponse(goal_title=None)
+        s.set_parsed(args)
+        title = args.get("goal_title")
+        if not isinstance(title, str) or title.strip() == "":
+            s.status = "validation_error"
+            return ExtractDeleteResponse(goal_title=None)
+        return ExtractDeleteResponse(goal_title=title.strip())

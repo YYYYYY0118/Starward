@@ -100,8 +100,11 @@ class VolcengineProvider(LLMProvider):
                 self._endpoint(), headers=self._headers(), json=payload
             )
             resp.raise_for_status()
-            msg = resp.json()["choices"][0]["message"]
+            data = resp.json()
+            msg = data["choices"][0]["message"]
             return {
                 "content": msg.get("content"),
                 "tool_calls": msg.get("tool_calls", []),
+                # 供 tracer 采集 token 用量（缺失时 tracer 视为 null，不影响主流程）
+                "usage": data.get("usage"),
             }
