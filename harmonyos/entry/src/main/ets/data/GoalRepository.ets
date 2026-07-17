@@ -16,7 +16,7 @@ import {
   allBadges,
   reminderOptions
 } from '../models';
-import { get, post } from './http';
+import { get, post, del } from './http';
 import { ensureAuthToken } from './auth';
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
@@ -36,6 +36,8 @@ export interface GoalRepository {
   getGoalById(id: string): Goal | undefined;
   // —— 变更：由对话抽取草稿创建目标（P2.4 链路打通）——
   createGoal(draft: GoalDraftCreate): Promise<void>;
+  // —— 变更：删除目标（对话删除意图二次确认后调用）——
+  deleteGoal(id: string): Promise<void>;
   getParkItems(): ReadonlyArray<ParkItem>;
   getAlerts(): ReadonlyArray<AlertItem>;
   getReminderOptions(): ReadonlyArray<string>;
@@ -148,6 +150,11 @@ class MockGoalRepository implements GoalRepository {
     this.notify();
   }
 
+  async deleteGoal(id: string): Promise<void> {
+    this._goals = this._goals.filter((g: Goal): boolean => g.id !== id);
+    this.notify();
+  }
+
   getParkItems(): ReadonlyArray<ParkItem> {
     return this._parkItems;
   }
@@ -230,6 +237,13 @@ class HttpGoalRepository implements GoalRepository {
     const created: Goal = await post<Goal>('/api/goals', draft);
     // 不可变更新：生成新数组引用，保证 ArkUI ForEach 可靠感知新增（与 refresh/bootstrap 一致）
     this._goals = [...this._goals, created];
+    this.notify();
+  }
+
+  async deleteGoal(id: string): Promise<void> {
+    // 后端硬删（DELETE /api/goals/{id}，204 无响应体）；本地同样过滤掉并 notify 驱动各页刷新
+    await del('/api/goals/' + String(id));
+    this._goals = this._goals.filter((g: Goal): boolean => g.id !== id);
     this.notify();
   }
 

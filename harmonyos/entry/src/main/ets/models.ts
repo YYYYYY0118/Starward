@@ -62,8 +62,8 @@ export interface AlertItem {
   level: Health;           // 预警等级复用健康色
 }
 
-// 对话消息：文本 / 拆解草案 / 分支出口 / 目标确认卡 四类
-export type ChatKind = 'text' | 'draft' | 'branches' | 'goal_draft';
+// 对话消息：文本 / 拆解草案 / 分支出口 / 目标确认卡 / 删除确认卡
+export type ChatKind = 'text' | 'draft' | 'branches' | 'goal_draft' | 'goal_delete';
 
 export interface DraftStep {
   text: string;
@@ -82,6 +82,9 @@ export interface ChatMessage {
   goalType?: GoalType;     // 'long' | 'short'
   polaris?: string;       // 北极星内核
   dueDays?: number;       // short 目标预计天数
+  // —— goal_delete 删除确认卡专用（extract-delete 端点返回的标题经本地匹配后投影）——
+  deleteGoalId?: string;  // 待删目标 id（前端在 this.goals 中按标题匹配得到）
+  deleteTitle?: string;   // 待删目标展示标题
 }
 
 // 里程碑输入（抽取端点/草稿共用；禁用内联 { title: string } 对象字面量类型，ArkTS 10605040）

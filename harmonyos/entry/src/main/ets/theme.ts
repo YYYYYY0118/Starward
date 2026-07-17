@@ -64,6 +64,7 @@ export interface UiTokens {
   selectedBtnText: string;     // 选项选中态文字色（白）
   userBubbleText: string;      // 用户气泡文字色（白）
   transparent: string;         // 全透明（输入框底色等）
+  dangerColor: string;         // 警示/破坏性操作色（删除按钮，跨主题固定红）
   cardBorderLight: string;     // 卡片描边（亮 #E1E5EC）
   cardBorderDark: string;      // 卡片描边（暗 rgba(255,255,255,0.12)）
   cardBorderLightSoft: string; // 卡片淡描边（亮 rgba(0,0,0,0.06)）
@@ -71,6 +72,7 @@ export interface UiTokens {
   btnBorderDark: string;       // 选项按钮描边（暗 rgba(255,255,255,0.18)）
   chatScrollBottomPad: number; // ChatPage 消息 Scroll 底部内边距，避免最后一条消息被输入区盖住（vp）
   keyboardToolbarH: number;   // 输入法工具栏/候选栏高度(vp)；键盘回调 height 含此区，贴字母区需额外扣除
+  tabBarLift: number;         // TabBar 整体抬高量(vp)：把 TabBar 内容上抬、避开底部手势热区防误触回桌面（固定值，不依赖系统安全区读数）
 }
 
 export const uiTokens: UiTokens = {
@@ -102,7 +104,9 @@ export const uiTokens: UiTokens = {
   btnBorderLight: 'rgba(0,0,0,0.08)',
   btnBorderDark: 'rgba(255,255,255,0.18)',
   chatScrollBottomPad: 90,
-  keyboardToolbarH: 20
+  keyboardToolbarH: 20,
+  tabBarLift: 10,              // TabBar 抬高(vp)：固定 10vp，视觉贴底且留防误触余量（不再读系统安全区）
+  dangerColor: '#E5524E'        // 警示红（跨主题固定）
 };
 
 export function themeTokens(t: string): ThemeTokens {

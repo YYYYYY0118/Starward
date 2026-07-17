@@ -226,6 +226,7 @@ export struct SettingsPage {
         }
         }
 
+
         // 星徽册 / 关于 / 隐私（合并卡片）
         AppCard({ pad: 0 }) {
         Column({ space: 0 }) {

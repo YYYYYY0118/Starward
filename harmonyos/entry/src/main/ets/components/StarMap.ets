@@ -29,9 +29,10 @@ export struct StarMap {
   @State starW: number = 360; // 星系画布宽度，onAreaChange 更新为真实值
   private starH: number = 140;
 
-  // 长期 / 短期计数（自算，与页面解耦）
-  private longCount: number = goalRepository.getGoals().filter((g: Goal) => g.type === 'long').length;
-  private shortCount: number = goalRepository.getGoals().filter((g: Goal) => g.type === 'short').length;
+  // 长期 / 短期计数（自算，与页面解耦）；@State 驱动标题与画布随仓库变化刷新
+  @State longCount: number = goalRepository.getGoals().filter((g: Goal) => g.type === 'long').length;
+  @State shortCount: number = goalRepository.getGoals().filter((g: Goal) => g.type === 'short').length;
+  private starUnsub: (() => void) | null = null; // 仓库订阅注销句柄（数据变化即时重绘星系）
 
   // 绘制星系：北极星 + 连线 + 所有计划节点
   drawStarMap(): void {
@@ -171,6 +172,26 @@ export struct StarMap {
     });
   }
 
+  // 仓库数据变更或本组件变为可见时调用：重算计数并立即重绘星系画布
+  private refresh(): void {
+    this.longCount = goalRepository.getGoals().filter((g: Goal) => g.type === 'long').length;
+    this.shortCount = goalRepository.getGoals().filter((g: Goal) => g.type === 'short').length;
+    this.drawStarMap();
+  }
+
+  aboutToAppear(): void {
+    this.starUnsub = goalRepository.subscribe((): void => {
+      this.refresh();
+    });
+  }
+
+  aboutToDisappear(): void {
+    if (this.starUnsub !== null) {
+      this.starUnsub();
+      this.starUnsub = null;
+    }
+  }
+
   build() {
     Column({ space: uiTokens.listSpace }) {
       Row() {
@@ -207,5 +228,10 @@ export struct StarMap {
     .padding(16)
     .backgroundColor('#1B1F2B')
     .borderRadius(24)
+    .onVisibleAreaChange([0, 1], (isVisible: boolean, _ratio: number): void => {
+      if (isVisible) {
+        this.refresh();
+      }
+    })
   }
 }

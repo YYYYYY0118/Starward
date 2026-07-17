@@ -13,7 +13,7 @@ import { getToken } from './tokenStore';
 // 后端基础地址。
 //  模拟器访问宿主机通常用 10.0.2.2；真机调试请改为电脑局域网 IP（如 http://192.168.x.x:8000）。
 // 也可在运行时调用 setApiBaseUrl() 覆盖（例如来自设置页/调试入口）。
-let API_BASE_URL: string = 'http://192.168.1.77:8000';
+let API_BASE_URL: string = 'http://192.168.1.80:8000';
 
 export function setApiBaseUrl(url: string): void {
   API_BASE_URL = url;
@@ -98,6 +98,11 @@ export function request<T extends object>(method: http.RequestMethod, path: stri
       .then((resp: http.HttpResponse) => {
         req.destroy();
         const status: number = resp.responseCode;
+        if (status === 204) {
+          // No Content：响应体为空，跳过解析直接成功（DELETE 等场景）
+          resolve({} as T);
+          return;
+        }
         let parsed: object;
         try {
           parsed = normalizeBody(resp.result);
@@ -129,4 +134,8 @@ export function post<T extends object>(path: string, body?: object, timeout?: nu
 
 export function put<T extends object>(path: string, body?: object, timeout?: number): Promise<T> {
   return request<T>(http.RequestMethod.PUT, path, body, timeout);
+}
+
+export function del<T extends object>(path: string, timeout?: number): Promise<T> {
+  return request<T>(http.RequestMethod.DELETE, path, undefined, timeout);
 }

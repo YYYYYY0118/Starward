@@ -33,6 +33,11 @@ interface ExtractGoalReq {
   persona: string;
 }
 
+// 删除意图抽取端点响应（goal_title 为 null 表示本轮无删除意图）
+interface ExtractDeleteResp {
+  goal_title: string | null;
+}
+
 // 主题材质中文映射（颜色圆点已收口到 themeTokens(theme).themeDot）
 function themeLabel(t: string): string {
   switch (t) {
@@ -56,6 +61,7 @@ export struct ChatPage {
   @State statusIndex: number = 0;
   @State checkInIndex: number = 0; // 今日打卡卡片当前展示的计划索引
   @State checkInTick: number = 0; // C2：打卡状态迁入仓库后，用 tick 作为响应式刷新信号（源真相在 goalRepository）
+  @State goals: ReadonlyArray<Goal> = goalRepository.getGoals(); // 仓库目标列表的响应式镜像：progressBar/statusCard/checkInCard 经此随仓库变更刷新（ArkUI 依赖追踪要求读取 @State，否则 @Builder 被 IU 跳过不重跑）
   @State retryUserText: string = ''; // P2.3：流式中断时保存用户输入，供重试复用
   @State retryId: string = '';       // P2.3：中断消息的 id，非空时渲染重试提示条
   private checkInUnsub: (() => void) | null = null; // C2：仓库订阅注销句柄
@@ -100,6 +106,7 @@ export struct ChatPage {
     // C2：订阅仓库打卡变更，触发本页重渲染（仓库为单例源真相，切 Tab 不再丢失状态）
     this.checkInUnsub = goalRepository.subscribe(() => {
       this.checkInTick++; // 作为响应式信号；currentTodayStatus 读取时依赖此值
+      this.goals = goalRepository.getGoals(); // 同步仓库目标镜像，驱动 progressBar/statusCard/checkInCard 刷新
     });
     // P2.1：加载持久化的聊天记录（切 Tab/重进不丢）
     const ctx: common.Context = getContext(this) as common.Context;
@@ -145,7 +152,7 @@ export struct ChatPage {
   }
 
   rotateStatus(): void {
-    const len: number = goalRepository.getGoals().length;
+    const len: number = this.goals.length;
     if (len === 0) {
       return; // 空数据时不轮播，避免 NaN 索引
     }
@@ -154,7 +161,7 @@ export struct ChatPage {
 
   // 当前轮播计划（安全访问：goals 为空或索引越界时返回 undefined，避免首屏读 .health 崩溃）
   statusGoal(): Goal | undefined {
-    const goals: ReadonlyArray<Goal> = goalRepository.getGoals();
+    const goals: ReadonlyArray<Goal> = this.goals;
     if (goals.length === 0) {
       return undefined;
     }
@@ -175,7 +182,7 @@ export struct ChatPage {
   // 上下滑动切换今日打卡卡片
   swipeCheckIn(dir: number): void {
     const next: number = this.checkInIndex + dir;
-    if (next >= 0 && next < goalRepository.getGoals().length) {
+    if (next >= 0 && next < this.goals.length) {
       this.checkInIndex = next;
     }
   }
@@ -197,19 +204,19 @@ export struct ChatPage {
   // 当前打卡计划（注意用方法而非 getter——ArkUI @Builder 内访问自定义 getter 首帧会返回 undefined 导致闪退）
   // 调用方应先经 hasGoals() 判空；goals 为空时返回 undefined（类型上以 Goal 兼容，运行时由 hasGoals 拦截）
   getCheckInGoal(): Goal {
-    const goals: ReadonlyArray<Goal> = goalRepository.getGoals();
+    const goals: ReadonlyArray<Goal> = this.goals;
     const idx: number = goals.length === 0 ? 0 : this.checkInIndex % goals.length;
     return goals[idx] ?? goals[0];
   }
 
   // 是否存在目标（空数据兜底用：避免 getCheckInGoal() 在 Http 空数据时返回 undefined 触发崩溃）
   hasGoals(): boolean {
-    return goalRepository.getGoals().length > 0;
+    return this.goals.length > 0;
   }
 
   // 是否存在多个目标（日检视卡片需上下切换时才显示切换控件）
   hasMultiGoals(): boolean {
-    return goalRepository.getGoals().length > 1;
+    return this.goals.length > 1;
   }
 
   // 当前打卡计划的今日任务
@@ -273,7 +280,7 @@ export struct ChatPage {
 
         // 多目标时显示位置指示（1/N）；切换由卡片上下滑手势完成，不再用点击箭头
         if (this.hasMultiGoals()) {
-          Text(`${this.checkInIndex + 1}/${goalRepository.getGoals().length}`)
+          Text(`${this.checkInIndex + 1}/${this.goals.length}`)
             .fontSize(12)
             .fontColor(themeTokens(this.theme).textSecondary)
             .alignSelf(ItemAlign.Center)
@@ -362,7 +369,7 @@ export struct ChatPage {
   @Builder
   progressBar() {
     List({ space: 8 }) {
-      ForEach(goalRepository.getGoals().slice(), (g: Goal) => {
+      ForEach([...this.goals], (g: Goal) => {
         ListItem() {
           Row({ space: 6 }) {
             Circle()
@@ -529,6 +536,52 @@ export struct ChatPage {
     .alignItems(HorizontalAlign.Start)
   }
 
+  // 删除意图二次确认卡（AI 识别删除意图后展示，破坏性操作需用户确认）
+  @Builder
+  goalDeleteCard(m: ChatMessage) {
+    Column({ space: 10 }) {
+      Text('确定删除这个目标吗？')
+        .fontSize(15)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(uiTokens.dangerColor)
+        .alignSelf(ItemAlign.Start)
+      Text('「' + (m.deleteTitle ?? '') + '」')
+        .fontSize(14)
+        .fontColor(themeTokens(this.theme).textPrimary)
+        .alignSelf(ItemAlign.Start)
+      Text('删除后不可恢复，星图与今日守护都会移除它。')
+        .fontSize(12)
+        .fontColor(themeTokens(this.theme).textTertiary)
+        .alignSelf(ItemAlign.Start)
+
+      // 操作按钮：删除（警示红）/ 再想想（灰）
+      Row({ space: 10 }) {
+        Button('删除', { type: ButtonType.Normal })
+          .height(36)
+          .fontSize(13)
+          .fontColor(uiTokens.userBubbleText)
+          .backgroundColor(uiTokens.dangerColor)
+          .borderRadius(18)
+          .onClick(() => { this.confirmDeleteGoal(m); })
+        Button('再想想', { type: ButtonType.Normal })
+          .height(36)
+          .fontSize(13)
+          .fontColor(themeTokens(this.theme).textSecondary)
+          .backgroundColor(themeTokens(this.theme).bubbleAi)
+          .borderRadius(18)
+          .onClick(() => { this.dismissDeleteCard(m); })
+      }
+      .width('100%')
+      .justifyContent(FlexAlign.End)
+    }
+    .width('100%')
+    .padding(14)
+    .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
+    .borderRadius(uiTokens.cardRadius)
+    .margin({ left: 16, right: 16 })
+    .alignItems(HorizontalAlign.Start)
+  }
+
   build() {
     Column() {
       // 日期时间 + 主题材质 pill
@@ -651,6 +704,8 @@ export struct ChatPage {
                 this.draftCard(m)
               } else if (m.kind === 'goal_draft') {
                 this.goalDraftCard(m)
+              } else if (m.kind === 'goal_delete') {
+                this.goalDeleteCard(m)
               } else {
                 this.branchesCard(m)
               }
@@ -845,8 +900,9 @@ export struct ChatPage {
       }
       this.saveMessages();
       httpRequest.destroy();
-      // P2.4：流正常结束后，尝试从对话抽取目标草稿（无目标则静默不展示）
+      // P2.4：流正常结束后，尝试从对话抽取目标草稿 / 删除意图（无则静默不展示）
       this.maybeExtractGoal();
+      this.maybeExtractDelete();
     });
 
     httpRequest.requestInStream(url, {
@@ -988,7 +1044,7 @@ export struct ChatPage {
     goalRepository.createGoal(draft)
       .then((): void => {
         // 聚焦刚保存的目标：让日检视卡片即时反映新目标（左滑滚动条由仓库订阅 seam 自动刷新）
-        const len: number = goalRepository.getGoals().length;
+        const len: number = this.goals.length;
         if (len > 0) {
           this.checkInIndex = len - 1;
         }
@@ -1002,6 +1058,80 @@ export struct ChatPage {
 
   // P2.4：确认卡「忽略」→ 仅移除卡片
   private dismissGoalDraft(m: ChatMessage): void {
+    const idx: number = this.messages.findIndex((x: ChatMessage): boolean => x.id === m.id);
+    if (idx >= 0) {
+      this.messages.splice(idx, 1);
+      this.messages = [...this.messages];
+    }
+  }
+
+  // 删除意图识别：流结束后调用抽取端点，命中则返回目标标题；前端在本地目标中模糊匹配，
+  // 命中唯一目标才弹二次确认卡（避免误删；未命中则静默，由 AI 文本回复兜底）。
+  private maybeExtractDelete(): void {
+    const history: ChatHistoryItem[] = this.buildChatHistory();
+    let lastUserIdx: number = -1;
+    for (let i: number = history.length - 1; i >= 0; i--) {
+      if (history[i].role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    if (lastUserIdx < 0) return;
+    const content: string = history[lastUserIdx].content;
+    const prior: ChatHistoryItem[] = history.slice(0, lastUserIdx);
+    const body: ExtractGoalReq = { content: content, history: prior, persona: this.persona };
+    post<ExtractDeleteResp>('/api/chat/extract-delete', body)
+      .then((resp: ExtractDeleteResp): void => {
+        const title: string = resp.goal_title ?? '';
+        if (title.length === 0) return;
+        const matched: Goal | undefined = this.goals.find(
+          (g: Goal): boolean => g.title.toLowerCase().includes(title.toLowerCase())
+        );
+        if (matched !== undefined) {
+          this.appendDeleteIntent(matched.id, matched.title);
+        }
+      })
+      .catch((): void => {
+        // 删除意图识别失败不影响正常对话
+      });
+  }
+
+  // 把匹配到的目标渲染为删除确认卡消息
+  private appendDeleteIntent(id: string, title: string): void {
+    const card: ChatMessage = {
+      id: 'del' + Date.now().toString(),
+      role: 'ai',
+      kind: 'goal_delete',
+      deleteGoalId: id,
+      deleteTitle: title,
+    };
+    this.messages.push(card);
+    this.messages = [...this.messages];
+  }
+
+  // 删除确认卡「删除」→ 调仓库硬删 + 移除卡片
+  private confirmDeleteGoal(m: ChatMessage): void {
+    const id: string = String(m.deleteGoalId ?? '');
+    if (id.length === 0) {
+      this.dismissDeleteCard(m);
+      return;
+    }
+    goalRepository.deleteGoal(id)
+      .then((): void => {
+        // 删除后日检视聚焦索引可能越界（notify 已同步更新 this.goals），回退到末尾避免崩溃
+        if (this.checkInIndex >= this.goals.length) {
+          this.checkInIndex = Math.max(0, this.goals.length - 1);
+        }
+        this.dismissDeleteCard(m);
+        promptAction.showToast({ message: '已删除目标' });
+      })
+      .catch((): void => {
+        promptAction.showToast({ message: '删除失败，请重试' });
+      });
+  }
+
+  // 删除确认卡「再想想」→ 仅移除卡片
+  private dismissDeleteCard(m: ChatMessage): void {
     const idx: number = this.messages.findIndex((x: ChatMessage): boolean => x.id === m.id);
     if (idx >= 0) {
       this.messages.splice(idx, 1);

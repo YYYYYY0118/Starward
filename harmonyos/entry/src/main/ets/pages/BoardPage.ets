@@ -37,6 +37,8 @@ function longCardSubtitle(g: Goal): string {
 
 @Component
 export struct BoardPage {
+  // 全部目标（@State 持有；createGoal 后引用更新 → ForEach 即时刷新；规避隐藏 Tab 间接触发不到重 build 的陷阱）
+  @State goals: ReadonlyArray<Goal> = goalRepository.getGoals();
   @State longCount: number = goalRepository.getGoals().filter((g: Goal) => g.type === 'long').length;
   @State shortCount: number = goalRepository.getGoals().filter((g: Goal) => g.type === 'short').length;
   @State totalStardust: number = goalRepository.getGoals().reduce((sum: number, g: Goal) => sum + (g.stardust ?? 0), 0);
@@ -80,11 +82,12 @@ export struct BoardPage {
     this.showShortDetail = true;
   }
 
-  // 重算顶部计数（P2.4：订阅仓库变更后调用，强制 @State 刷新让 ForEach 重渲染）
+  // 重算数据（订阅仓库变更 / 本页变为可见时调用；@State goals 引用更新驱动 ForEach 重渲染）
   refreshCounts(): void {
-    this.longCount = goalRepository.getGoals().filter((g: Goal) => g.type === 'long').length;
-    this.shortCount = goalRepository.getGoals().filter((g: Goal) => g.type === 'short').length;
-    this.totalStardust = goalRepository.getGoals().reduce((sum: number, g: Goal) => sum + (g.stardust ?? 0), 0);
+    this.goals = goalRepository.getGoals();
+    this.longCount = this.goals.filter((g: Goal) => g.type === 'long').length;
+    this.shortCount = this.goals.filter((g: Goal) => g.type === 'short').length;
+    this.totalStardust = this.goals.reduce((sum: number, g: Goal) => sum + (g.stardust ?? 0), 0);
     this.alertCount = goalRepository.getAlerts().length;
   }
 
@@ -158,7 +161,7 @@ export struct BoardPage {
           // 长期目标区
           this.sectionTitle('长期目标', this.longCount)
           Column({ space: uiTokens.listSpace }) {
-            ForEach(goalRepository.getGoals().filter((g: Goal) => g.type === 'long'), (g: Goal) => {
+            ForEach(this.goals.filter((g: Goal) => g.type === 'long'), (g: Goal) => {
               LongGoalCard({
                 goal: g,
                 onTap: () => this.openDetail(g)
@@ -171,7 +174,7 @@ export struct BoardPage {
           // 短期冲刺区
           this.sectionTitle('短期冲刺', this.shortCount)
           Column({ space: uiTokens.listSpace }) {
-            ForEach(goalRepository.getGoals().filter((g: Goal) => g.type === 'short'), (g: Goal) => {
+            ForEach(this.goals.filter((g: Goal) => g.type === 'short'), (g: Goal) => {
               ShortGoalCard({
                 goal: g,
                 onTap: () => this.openShortDetail(g)
@@ -233,11 +236,11 @@ export struct BoardPage {
           .padding({ left: 16, right: 16 })
         }
         .width('100%')
-        .height('100%')
         .padding({ bottom: 24 })
       }
       .width('100%')
       .height('100%')
+      .scrollBar(BarState.Auto)
     .radialGradient({
       center: ['38%', '26%'],
       radius: '90%',
@@ -245,6 +248,12 @@ export struct BoardPage {
     })
     .backgroundImage(this.theme === 'liquid' ? $r('app.media.glass_bg') : $r('app.media.transparent'))
     .backgroundImageSize(ImageSize.Cover)
+    .onVisibleAreaChange([0, 1], (isVisible: boolean, _ratio: number): void => {
+      // 切回星图 Tab 时强制重读仓库（隐藏期间发生的 createGoal 变更不会触发重 build，需此处兜底）
+      if (isVisible) {
+        this.refreshCounts();
+      }
+    })
 
       // 长期目标详情 Sheet（底部弹窗，蒙层由 BottomSheet 统一处理）
       BottomSheet({ show: $showDetail }) {

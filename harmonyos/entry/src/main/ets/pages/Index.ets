@@ -1,7 +1,7 @@
 import { BoardPage } from './BoardPage';
 import { ChatPage } from './ChatPage';
 import { SettingsPage } from './SettingsPage';
-import { themeTokens, SYS_BAR_TRANSPARENT } from '../theme';
+import { themeTokens, uiTokens, SYS_BAR_TRANSPARENT } from '../theme';
 import { goalRepository } from '../data/GoalRepository';
 import { window } from '@kit.ArkUI';
 
@@ -165,6 +165,7 @@ struct Index {
       })
       .backgroundColor(themeTokens(this.theme).pageBg)
       .expandSafeArea()
+      .padding({ bottom: uiTokens.tabBarLift })
       .width('100%')
       .height('100%')
     }
