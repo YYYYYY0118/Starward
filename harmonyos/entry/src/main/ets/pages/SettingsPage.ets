@@ -5,9 +5,12 @@ import {
   uiTokens
 } from '../theme';
 import { goalRepository } from '../data/GoalRepository';
+import { Goal } from '../models';
 import { AppCard } from '../components/AppCard';
 import { EntryRow } from '../components/EntryRow';
 import { promptAction, window } from '@kit.ArkUI';
+import { preferences } from '@kit.ArkData';
+import { common } from '@kit.AbilityKit';
 import { getStatusBarHeight } from '../utils/systemBar';
 
 @Component
@@ -32,6 +35,38 @@ export struct SettingsPage {
       title: feature,
       message: '基础框架已搭好，交互逻辑将在后续阶段填充。',
       buttons: [{ text: '知道了', color: '#6B6B6B' }]
+    });
+  }
+
+  // 清空所有会话记录和目标（开发/测试辅助，二次确认后执行）
+  clearAllData(): void {
+    promptAction.showDialog({
+      title: '清空所有数据',
+      message: '将永久删除所有会话记录和目标，此操作不可撤销。',
+      buttons: [
+        { text: '取消', color: '#6B6B6B' },
+        { text: '清空', color: '#FF3B30' }
+      ]
+    }).then((result: promptAction.ShowDialogSuccessResponse) => {
+      if (result.index !== 1) return;
+      // 并行删除所有目标
+      const goals: ReadonlyArray<Goal> = goalRepository.getGoals();
+      const tasks: Promise<void>[] = [];
+      for (let i = 0; i < goals.length; i++) {
+        tasks.push(goalRepository.deleteGoal(goals[i].id));
+      }
+      Promise.all(tasks).then(() => {
+        // 清空聊天记录
+        const ctx: common.Context = getContext(this) as common.Context;
+        return preferences.getPreferences(ctx, 'goalkeeper');
+      }).then((pref: preferences.Preferences) => {
+        pref.put('chat_messages', '[]');
+        return pref.flush();
+      }).then(() => {
+        promptAction.showToast({ message: '已清空所有数据' });
+      }).catch(() => {
+        promptAction.showToast({ message: '清空失败，请重试' });
+      });
     });
   }
 
@@ -247,12 +282,20 @@ export struct SettingsPage {
           EntryRow({ title: '隐私与加密', onClickRow: () => this.showTodo('隐私与加密') })
         }
         }
+
+        // 清空数据（开发/测试辅助）
+        AppCard({ pad: 0 }) {
+        Column({ space: 0 }) {
+          EntryRow({ title: '清空会话与目标', onClickRow: () => this.clearAllData() })
+        }
+        }
       }
       .width('100%')
       .padding({ left: 16, right: 16, bottom: 24 })
     }
     .width('100%')
     .height('100%')
+    .align(Alignment.TopStart)
     .radialGradient({
       center: ['38%', '26%'],
       radius: '90%',

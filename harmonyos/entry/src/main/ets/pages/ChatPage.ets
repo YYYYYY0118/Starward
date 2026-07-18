@@ -635,11 +635,13 @@ export struct ChatPage {
       .padding({ left: 16, right: 16 })
 
       // 所有计划进度条：横向滑动查看全部计划（滚动区铺满宽度，两侧无外间距，pill 可滑到贴边）
-      Row() {
-        this.progressBar()
+      if (this.hasGoals()) {
+        Row() {
+          this.progressBar()
+        }
+        .width('100%')
+        .margin({ top: 12 })
       }
-      .width('100%')
-      .margin({ top: 12 })
 
       // 消息区 + 底部输入区：包在同一 Stack，消息可滚到输入区下方，由输入区实色底自然遮挡（不做渐变遮罩）。
       Stack({ alignContent: Alignment.Bottom }) {
@@ -656,6 +658,7 @@ export struct ChatPage {
                     .backgroundColor(themeTokens(this.theme).userBubbleBg)
                     .borderRadius(12)
                     .constraintSize({ maxWidth: '78%' })
+                    .copyOption(CopyOptions.InApp)
                     .onClick(() => { this.suppressCollapse = true; })
                 }
                 .width('100%')
@@ -666,6 +669,7 @@ export struct ChatPage {
                     .fontColor(themeTokens(this.theme).textPrimary)
                     .lineHeight(24)
                     .width('100%')
+                    .copyOption(CopyOptions.InApp)
                 }
                 .width('100%')
                 .padding({ left: 10, right: 4 })
@@ -699,6 +703,7 @@ export struct ChatPage {
         }
         .width('100%')
         .height('100%')
+        .align(Alignment.TopStart)
         .onClick(() => {
           if (this.suppressCollapse) {
             this.suppressCollapse = false;

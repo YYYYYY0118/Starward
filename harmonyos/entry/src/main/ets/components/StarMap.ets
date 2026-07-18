@@ -7,6 +7,7 @@ import { Goal } from '../models';
 import { RepoSnapshot, EMPTY_REPO_SNAPSHOT } from '../data/GoalRepository';
 import { healthColor } from '../utils/goalLogic';
 import { uiTokens } from '../theme';
+import { CanvasChart } from './CanvasChart';
 
 // 星系装饰小星（显式类型，规避 arkts-no-untyped-obj-literals / arkts-no-noninferrable-arr-literals）
 interface DecorStar {
@@ -26,7 +27,7 @@ export struct StarMap {
   // 我的星空 Canvas 上下文
   private settings: RenderingContextSettings = new RenderingContextSettings(true);
   private context: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
-  @State starW: number = 360; // 星系画布宽度，onAreaChange 更新为真实值
+  @State starW: number = 360; // 星系画布宽度，由 CanvasChart onAreaChange 回写真实值
   private starH: number = 140;
 
   // ⑨ 应用级快照：仓库独占写，本组件经 @StorageLink 单向读（I6）；@Watch 在快照变更时触发 Canvas 重绘
@@ -59,40 +60,10 @@ export struct StarMap {
       ctx.fill();
     });
 
-    // 节点布局：仅展示两个计划，分布在北极星下方的半圆（左右+下边），带确定性随机抖动避免重绘乱跳
+    // 节点布局：分布在北极星下方的半圆，带确定性随机抖动避免重绘乱跳
     // canvas 的 y 轴向下，极角 φ∈[0,π] 时 sin(φ)>0 即落在北极星正下方，cos(φ) 决定左右
     const allGoals: ReadonlyArray<Goal> = this.snapshot.goals;
     const n = allGoals.length;
-    // 节点尺寸/字号随目标数量自适应：目标越多，星星越小、标题越短，避免半圆重叠压字
-    const titleFont: number = n <= 2 ? 24 : (n <= 4 ? 13 : 10);
-    const statusFont: number = n <= 2 ? 12 : (n <= 4 ? 10 : 8);
-    const ringR: number = n <= 2 ? 18 : (n <= 4 ? 13 : 10);
-    const labelMax: number = n <= 2 ? 99 : (n <= 4 ? 8 : 5);
-    const baseOrbitR = Math.min(w, h) * 0.46;
-    const angleArr: number[] = [];
-    const radiusArr: number[] = [];
-    for (let i = 0; i < n; i++) {
-      const basePhi = (i + 0.5) * Math.PI / n; // n=2 时：右下(0.25π)、左下(0.75π)
-      const j = (jitter(i + 3) - 0.5) * 0.6; // ±0.3 rad 随机抖动
-      angleArr.push(basePhi + j);
-      radiusArr.push(baseOrbitR * (0.82 + jitter(i + 9) * 0.2));
-    }
-
-    // 连线（虚线）从北极星到各节点
-    ctx.setLineDash([4, 4]);
-    ctx.strokeStyle = 'rgba(232,212,158,0.35)';
-    ctx.lineWidth = 1;
-    allGoals.forEach((g: Goal, i: number) => {
-      const phi = angleArr[i];
-      const rr = radiusArr[i];
-      const nx = cx + rr * Math.cos(phi);
-      const ny = cy + rr * Math.sin(phi);
-      ctx.beginPath();
-      ctx.moveTo(cx, cy);
-      ctx.lineTo(nx, ny);
-      ctx.stroke();
-    });
-    ctx.setLineDash([]);
 
     // 北极星发光
     const glow = ctx.createRadialGradient(cx, cy, 2, cx, cy, 22);
@@ -132,6 +103,41 @@ export struct StarMap {
     ctx.textAlign = 'center';
     ctx.fillText('北极星', cx, cy + 34);
 
+    if (n === 0) {
+      return;
+    }
+
+    // 节点尺寸/字号随目标数量自适应：目标越多，星星越小、标题越短，避免半圆重叠压字
+    const titleFont: number = n <= 2 ? 24 : (n <= 4 ? 13 : 10);
+    const statusFont: number = n <= 2 ? 12 : (n <= 4 ? 10 : 8);
+    const ringR: number = n <= 2 ? 18 : (n <= 4 ? 13 : 10);
+    const labelMax: number = n <= 2 ? 99 : (n <= 4 ? 8 : 5);
+    const baseOrbitR = Math.min(w, h) * 0.46;
+    const angleArr: number[] = [];
+    const radiusArr: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const basePhi = (i + 0.5) * Math.PI / n;
+      const j = (jitter(i + 3) - 0.5) * 0.6;
+      angleArr.push(basePhi + j);
+      radiusArr.push(baseOrbitR * (0.82 + jitter(i + 9) * 0.2));
+    }
+
+    // 连线（虚线）从北极星到各节点
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = 'rgba(232,212,158,0.35)';
+    ctx.lineWidth = 1;
+    allGoals.forEach((_g: Goal, i: number) => {
+      const phi = angleArr[i];
+      const rr = radiusArr[i];
+      const nx = cx + rr * Math.cos(phi);
+      const ny = cy + rr * Math.sin(phi);
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(nx, ny);
+      ctx.stroke();
+    });
+    ctx.setLineDash([]);
+
     // 各计划节点
     allGoals.forEach((g: Goal, i: number) => {
       const phi = angleArr[i];
@@ -140,14 +146,12 @@ export struct StarMap {
       const ny = cy + rr * Math.sin(phi);
       const color = healthColor(g.health);
 
-      // 节点圆环背景
       ctx.beginPath();
       ctx.arc(nx, ny, ringR, 0, 2 * Math.PI);
       ctx.strokeStyle = 'rgba(255,255,255,0.12)';
       ctx.lineWidth = Math.max(1, ringR * 0.18);
       ctx.stroke();
 
-      // 节点进度弧
       const progressAngle = -Math.PI / 2 + (2 * Math.PI * (g.progress / 100));
       ctx.beginPath();
       ctx.arc(nx, ny, ringR, -Math.PI / 2, progressAngle);
@@ -155,20 +159,17 @@ export struct StarMap {
       ctx.lineWidth = Math.max(2, ringR * 0.3);
       ctx.stroke();
 
-      // 节点中心点
       ctx.beginPath();
       ctx.arc(nx, ny, ringR * 0.25, 0, 2 * Math.PI);
       ctx.fillStyle = color;
       ctx.fill();
 
-      // 目标名（目标多时截断，避免半圆内文字互相压叠）
       const t: string = g.title.length > labelMax ? g.title.slice(0, labelMax) + '…' : g.title;
       ctx.fillStyle = '#FFFFFF';
       ctx.font = `${titleFont}px sans-serif`;
       ctx.textAlign = 'center';
       ctx.fillText(t, nx, ny + ringR + 10);
 
-      // 进度 + 状态
       ctx.fillStyle = '#E8D49E';
       ctx.font = `${statusFont}px sans-serif`;
       const statusText: string = g.health === 'red' ? `${g.progress}% · 停滞` : `${g.progress}%`;
@@ -194,34 +195,16 @@ export struct StarMap {
       .width('100%')
       .justifyContent(FlexAlign.SpaceBetween)
 
-      Stack() {
-        Canvas(this.context)
-          .width('100%')
-          .height(this.starH)
-          .backgroundColor('transparent')
-          .onReady(() => {
-            this.drawStarMap();
-          })
-          .onAreaChange((_: SizeOptions, newArea: SizeOptions) => {
-            const w = newArea.width as number;
-            if (w > 0) {
-              this.starW = w;
-              this.drawStarMap();
-            }
-          })
-      }
-      .width('100%')
-      .height(this.starH)
+      CanvasChart({
+        context: this.context,
+        chartHeight: this.starH,
+        chartWidth: $starW,
+        onDraw: (): void => this.drawStarMap()
+      })
     }
     .width('100%')
     .padding(16)
     .backgroundColor('#1B1F2B')
     .borderRadius(24)
-    .onVisibleAreaChange([0, 1], (isVisible: boolean, _ratio: number): void => {
-      // ⑨ Canvas 兜底：切回可见时重绘（@StorageLink 已驱动数据，但 Canvas 不随 build 自动重绘）
-      if (isVisible) {
-        this.drawStarMap();
-      }
-    })
   }
 }
