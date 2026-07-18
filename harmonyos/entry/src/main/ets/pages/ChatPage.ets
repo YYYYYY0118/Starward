@@ -22,21 +22,23 @@ interface ChatHistoryItem {
 
 // P2.2：SSE 事件结构见 ets/utils/SseParser.ets（SseEvent，由手写解析器产出）
 
-// P2.4：抽取端点响应（goal 为 null 表示本轮未形成明确目标）
-interface ExtractGoalResp {
-  goal: GoalDraftCreate | null;
+// A0：能力聚合端点响应（单次往返返回目标草稿 + 删除意图；null 表示无产出）
+interface CapabilitiesResp {
+  drafts: GoalDraftCreate[] | null;
+  intents: DeleteIntentItem[] | null;
 }
 
-// P2.4：抽取端点请求体（禁用 object 无类型字面量，否则触发 10605038）
-interface ExtractGoalReq {
+// A0：删除意图条目（goalTitle 对齐后端 DeleteIntentOut.goal_title 的 camelCase 序列化）
+interface DeleteIntentItem {
+  goalTitle: string;
+}
+
+// A0：能力聚合端点请求体（禁用 object 无类型字面量，否则触发 10605038）
+interface CapabilitiesReq {
   content: string;
   history: ChatHistoryItem[];
   persona: string;
-}
-
-// 删除意图抽取端点响应（goal_title 为 null 表示本轮无删除意图）
-interface ExtractDeleteResp {
-  goal_title: string | null;
+  trigger: string;
 }
 
 // 主题材质中文映射（颜色圆点已收口到 themeTokens(theme).themeDot）
@@ -956,8 +958,7 @@ export struct ChatPage {
     // 流式结束：解绑流式字段，气泡改回读取 m.text（已由上方固化为完整内容）
     this.streamingId = '';
     this.streamingText = '';
-    this.maybeExtractGoal();
-    this.maybeExtractDelete();
+    this.maybeRunCapabilities();
   }
 
   // P2.3：流式中断后点击重试 → 移除半截回复 + 重试提示条，完整重新生成
@@ -995,8 +996,9 @@ export struct ChatPage {
     return history;
   }
 
-  // P2.4：流结束后调用抽取端点，命中目标则追加确认卡（无目标静默）
-  private maybeExtractGoal(): void {
+  // A0：流结束后调用能力聚合端点，单次往返触发 STREAM_END 能力（目标抽取 + 删除意图识别）。
+  // 命中目标草稿 → 追加确认卡；命中删除意图 → 本地模糊匹配后追加删除确认卡。
+  private maybeRunCapabilities(): void {
     const history: ChatHistoryItem[] = this.buildChatHistory();
     let lastUserIdx: number = -1;
     for (let i: number = history.length - 1; i >= 0; i--) {
@@ -1008,15 +1010,32 @@ export struct ChatPage {
     if (lastUserIdx < 0) return;
     const content: string = history[lastUserIdx].content;
     const prior: ChatHistoryItem[] = history.slice(0, lastUserIdx);
-    const body: ExtractGoalReq = { content: content, history: prior, persona: this.persona };
-    post<ExtractGoalResp>('/api/chat/extract-goal', body)
-      .then((resp: ExtractGoalResp): void => {
-        if (resp.goal) {
-          this.appendGoalDraft(resp.goal);
+    const body: CapabilitiesReq = {
+      content: content,
+      history: prior,
+      persona: this.persona,
+      trigger: 'STREAM_END'
+    };
+    post<CapabilitiesResp>('/api/chat/capabilities', body)
+      .then((resp: CapabilitiesResp): void => {
+        const drafts: GoalDraftCreate[] = resp.drafts ?? [];
+        for (const d of drafts) {
+          this.appendGoalDraft(d);
+        }
+        const intents: DeleteIntentItem[] = resp.intents ?? [];
+        for (const it of intents) {
+          const title: string = it.goalTitle ?? '';
+          if (title.length === 0) continue;
+          const matched: Goal | undefined = this.snapshot.goals.find(
+            (g: Goal): boolean => g.title.toLowerCase().includes(title.toLowerCase())
+          );
+          if (matched !== undefined) {
+            this.appendDeleteIntent(matched.id, matched.title);
+          }
         }
       })
       .catch((): void => {
-        // 抽取失败（provider 不可用 / 无目标）不影响正常对话
+        // 能力聚合失败（provider 不可用 / 无目标）不影响正常对话
       });
   }
 
@@ -1074,36 +1093,6 @@ export struct ChatPage {
     }
   }
 
-  // 删除意图识别：流结束后调用抽取端点，命中则返回目标标题；前端在本地目标中模糊匹配，
-  // 命中唯一目标才弹二次确认卡（避免误删；未命中则静默，由 AI 文本回复兜底）。
-  private maybeExtractDelete(): void {
-    const history: ChatHistoryItem[] = this.buildChatHistory();
-    let lastUserIdx: number = -1;
-    for (let i: number = history.length - 1; i >= 0; i--) {
-      if (history[i].role === 'user') {
-        lastUserIdx = i;
-        break;
-      }
-    }
-    if (lastUserIdx < 0) return;
-    const content: string = history[lastUserIdx].content;
-    const prior: ChatHistoryItem[] = history.slice(0, lastUserIdx);
-    const body: ExtractGoalReq = { content: content, history: prior, persona: this.persona };
-    post<ExtractDeleteResp>('/api/chat/extract-delete', body)
-      .then((resp: ExtractDeleteResp): void => {
-        const title: string = resp.goal_title ?? '';
-        if (title.length === 0) return;
-        const matched: Goal | undefined = this.snapshot.goals.find(
-          (g: Goal): boolean => g.title.toLowerCase().includes(title.toLowerCase())
-        );
-        if (matched !== undefined) {
-          this.appendDeleteIntent(matched.id, matched.title);
-        }
-      })
-      .catch((): void => {
-        // 删除意图识别失败不影响正常对话
-      });
-  }
 
   // 把匹配到的目标渲染为删除确认卡消息
   private appendDeleteIntent(id: string, title: string): void {

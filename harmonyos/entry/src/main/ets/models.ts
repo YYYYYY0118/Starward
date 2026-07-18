@@ -82,7 +82,7 @@ export interface ChatMessage {
   goalType?: GoalType;     // 'long' | 'short'
   polaris?: string;       // 北极星内核
   dueDays?: number;       // short 目标预计天数
-  // —— goal_delete 删除确认卡专用（extract-delete 端点返回的标题经本地匹配后投影）——
+  // —— goal_delete 删除确认卡专用（/api/chat/capabilities 返回的 intents 经本地匹配后投影）——
   deleteGoalId?: string;  // 待删目标 id（前端在 this.goals 中按标题匹配得到）
   deleteTitle?: string;   // 待删目标展示标题
 }
@@ -92,7 +92,7 @@ export interface MilestoneInput {
   title: string;
 }
 
-// 目标抽取草稿（/api/chat/extract-goal 返回，对齐后端 GoalCreate）
+// 目标抽取草稿（/api/chat/capabilities 返回的 drafts[].goal，对齐后端 GoalCreate）
 export interface GoalDraftCreate {
   title: string;
   type: GoalType;
