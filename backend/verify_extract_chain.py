@@ -9,6 +9,11 @@ Section 1.5 删除意图链路（直接驱动 CapabilityOrchestrator，绕过 DB
   D. 含删除意图 + 有目标标题 -> intents[0].goal_title 命中精确标题
   E. 含删除意图但 precondition 不满足（无目标标题）-> intents=[]
 
+Section 1.7 A1 能力链路（daily_review + progress_quant，只产结果不落库）：
+  G. 含当日进展描述 -> reviews[0] 产出（mood/progress_text）；无进度量化时 progress_suggestions=[]
+  H. 含某目标推进描述 + 有目标标题 -> progress_suggestions[0] 产出（goal_title/progress/reason）
+  I. progress_quant 但 precondition 不满足（无目标标题）-> progress_suggestions=[]（跳过，省调用）
+
 Section 2 添加链路（存为目标 -> 落库 -> 星图数据源命中）：
   F. POST /api/goals 落库(201) -> GET /api/goals 与 /api/board 均含该目标
 
@@ -56,6 +61,14 @@ def _delete_call(payload: dict) -> dict:
     return {"function": {"name": "delete_goal", "arguments": json.dumps(payload, ensure_ascii=False)}}
 
 
+def _review_call(payload: dict) -> dict:
+    return {"function": {"name": "daily_review", "arguments": json.dumps(payload, ensure_ascii=False)}}
+
+
+def _quant_call(payload: dict) -> dict:
+    return {"function": {"name": "quantify_progress", "arguments": json.dumps(payload, ensure_ascii=False)}}
+
+
 def run_case(name, tool_calls, expect_has_goal, expect_type=None, expect_due_days=None):
     llm_module.get_provider = lambda: FakeProvider(tool_calls)
     with TestClient(app) as client:
@@ -100,6 +113,31 @@ async def run_orchestrator_case(name, tool_calls, ctx, expect_intents):
         print(f"  [OK] {name}: intents[0].goal_title={result.intents[0].goal_title!r}")
     else:
         print(f"  [OK] {name}: intents=[]（precondition 跳过，省一次 LLM 调用）")
+
+
+async def run_a1_case(name, tool_calls, ctx, expect_reviews, expect_progress):
+    llm_module.get_provider = lambda: FakeProvider(tool_calls)
+    orch = CapabilityOrchestrator()
+    result = await orch.run(
+        trigger="STREAM_END",
+        content="今天我读完了第三章",
+        history=[],
+        ctx=ctx,
+    )
+    assert len(result.reviews) == expect_reviews, \
+        f"{name}: reviews 期望 {expect_reviews} 条，实际 {len(result.reviews)}"
+    assert len(result.progress_suggestions) == expect_progress, \
+        f"{name}: progress_suggestions 期望 {expect_progress} 条，实际 {len(result.progress_suggestions)}"
+    if expect_reviews == 1:
+        r = result.reviews[0]
+        assert isinstance(r.progress_text, str) and r.progress_text, f"{name}: progress_text 空"
+        print(f"  [OK] {name}: reviews[0] mood={r.mood!r} progress_text={r.progress_text!r}")
+    if expect_progress == 1:
+        p = result.progress_suggestions[0]
+        assert 0 <= p.progress <= 100, f"{name}: progress 越界 {p.progress}"
+        print(f"  [OK] {name}: progress[0] goal={p.goal_title!r} progress={p.progress} reason={p.reason!r}")
+    if expect_reviews == 0 and expect_progress == 0:
+        print(f"  [OK] {name}: reviews=[] 且 progress_suggestions=[]（无产出）")
 
 
 def run_add_goal():
@@ -155,6 +193,29 @@ asyncio.run(run_orchestrator_case(
     [_delete_call({"goal_title": "每天晨跑3公里"})],
     CapabilityContext(user_id=1, goal_titles=[]),
     expect_intents=0,
+))
+
+print("== A1 能力链路验证（daily_review + progress_quant，只产结果不落库）==")
+asyncio.run(run_a1_case(
+    "G. 含当日进展描述",
+    [_review_call({"progress_text": "今天把方案文档写完了", "mood": "good", "blockers": ""})],
+    CapabilityContext(user_id=1, goal_titles=["每天晨跑3公里"]),
+    expect_reviews=1,
+    expect_progress=0,
+))
+asyncio.run(run_a1_case(
+    "H. 含目标推进描述 + 有目标标题",
+    [_quant_call({"goal_title": "每天晨跑3公里", "progress": 60, "reason": "已坚持两周"})],
+    CapabilityContext(user_id=1, goal_titles=["每天晨跑3公里", "读完《深度工作》"]),
+    expect_reviews=0,
+    expect_progress=1,
+))
+asyncio.run(run_a1_case(
+    "I. progress_quant 但无目标标题（precondition 跳过）",
+    [_quant_call({"goal_title": "每天晨跑3公里", "progress": 60, "reason": "已坚持两周"})],
+    CapabilityContext(user_id=1, goal_titles=[]),
+    expect_reviews=0,
+    expect_progress=0,
 ))
 
 print("== P2.4 添加目标链路验证（落库 -> 星图数据源）==")

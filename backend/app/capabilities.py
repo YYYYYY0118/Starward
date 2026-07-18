@@ -53,6 +53,20 @@ class DeleteIntentAction(StructuredAction):
     goal_title: str
 
 
+class DailyReviewAction(StructuredAction):
+    kind: str = "daily_review"
+    progress_text: str
+    mood: str = "ok"
+    blockers: str = ""
+
+
+class ProgressSuggestionAction(StructuredAction):
+    kind: str = "progress_suggestion"
+    goal_title: str
+    progress: int
+    reason: str = ""
+
+
 class Capability:
     """一个 LLM 结构化能力的定义、前置、提示拼装与副作用。"""
 
@@ -278,6 +292,204 @@ register(
 )
 
 
+# ——— daily_review 能力（A1）———
+# 日检视收星：对话中用户描述当日进展/心情/卡点时，产出结构化当日结语。
+# A1 契约：只产结果进 CapabilityResult.reviews，不落库、不改世界（后续 P2 前端消费时再接 /checkin）。
+# 工具内联定义（不 import tools.py），规避 app.services.llm 的模块级循环导入雷区。
+
+_DAILY_REVIEW_SYSTEM_PROMPT = (
+    "你是 GoalKeeper（目标守护）App 的日检视引擎。"
+    "你会收到一段用户与 AI 的对话。请判断用户是否在【描述今天的进展、状态或心情】。\n"
+    "判定规则：\n"
+    "1. 只有当用户明确谈及『今天做了什么 / 进展如何 / 现在的状态心情』时，才调用 daily_review 工具；"
+    "纯提问、闲聊、未涉及当日进展的内容不要抽取。\n"
+    "2. progress_text：用一两句凝练用户今日的进展。\n"
+    "3. mood：从对话语气判断 good（积极）/ ok（平稳）/ low（低落）。\n"
+    "4. blockers：如用户提到卡点/困难则填写，否则留空。\n"
+    "5. 未涉及当日进展时，不要调用工具。"
+)
+
+_DAILY_REVIEW_TOOL: Dict = {
+    "type": "function",
+    "function": {
+        "name": "daily_review",
+        "description": "当用户在对话中描述今日进展、状态或心情时调用，产出结构化当日结语。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "progress_text": {
+                    "type": "string",
+                    "description": "用户今日进展的凝练描述",
+                },
+                "mood": {
+                    "type": "string",
+                    "enum": ["good", "ok", "low"],
+                    "description": "从对话语气判断的心情：good 积极 / ok 平稳 / low 低落",
+                },
+                "blockers": {
+                    "type": "string",
+                    "description": "用户提到的卡点/困难；无则留空",
+                },
+            },
+            "required": ["progress_text", "mood"],
+        },
+    },
+}
+
+
+def _parse_daily_review(result: Dict) -> Optional[Dict]:
+    """从 function_call 结果提取 daily_review 的参数 dict；无效返回 None。"""
+    tool_calls = result.get("tool_calls") or []
+    for tc in tool_calls:
+        fn = tc.get("function") or {}
+        if fn.get("name") != "daily_review":
+            continue
+        raw_args = fn.get("arguments") or "{}"
+        try:
+            return json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+def _side_effect_daily_review(args: Dict, ctx: CapabilityContext) -> List[StructuredAction]:
+    """把日检视结果产出为 DailyReviewAction；缺 progress_text 静默丢弃。"""
+    progress_text = args.get("progress_text")
+    if not isinstance(progress_text, str) or not progress_text.strip():
+        return []
+    mood = args.get("mood") if args.get("mood") in ("good", "ok", "low") else "ok"
+    blockers = args.get("blockers")
+    return [
+        DailyReviewAction(
+            progress_text=progress_text.strip(),
+            mood=mood,
+            blockers=blockers.strip() if isinstance(blockers, str) else "",
+        )
+    ]
+
+
+register(
+    Capability(
+        name="daily_review",
+        description="从对话中识别当日进展/心情，产出结构化日检视结语",
+        system_prompt=_DAILY_REVIEW_SYSTEM_PROMPT,
+        tool_schema=_DAILY_REVIEW_TOOL,
+        parse=_parse_daily_review,
+        side_effect=_side_effect_daily_review,
+    )
+)
+
+
+# ——— progress_quant 能力（A1）———
+# 进度量化：对话中用户提及某目标的推进情况时，评估该目标的建议进度值（0-100）。
+# A1 契约：只产「进度建议意图」进 CapabilityResult.progress_suggestions，不自动改 Goal.progress
+# （改世界须前端二次确认，守住 A0 安全契约）。precondition=有目标才量化。
+
+_PROGRESS_QUANT_SYSTEM_PROMPT = (
+    "你是 GoalKeeper（目标守护）App 的进度量化引擎。"
+    "你会收到一段对话，以及用户当前已存在目标的标题列表（goal_titles）。\n"
+    "请判断对话中用户是否谈及某个【已存在目标】的推进情况，可据此评估其完成进度。\n"
+    "判定规则：\n"
+    "1. 只有当用户明确谈及某个已存在目标的推进/完成情况时，才调用 quantify_progress 工具；"
+    "泛泛而谈、未指向具体目标、无进度信息的内容不要抽取。\n"
+    "2. goal_title：从下方 goal_titles 列表选最匹配的一项原文返回。\n"
+    "3. progress：综合对话给出该目标的建议完成度整数（0-100）。\n"
+    "4. reason：一句话说明该进度的判断依据（可解释，禁止凭空编造）。\n"
+    "5. 对话未指向任一已存在目标时，不要调用工具。"
+)
+
+
+def _build_progress_quant_system_prompt(ctx: CapabilityContext) -> str:
+    """运行时把当前目标标题注入 system prompt，让量化指向具体目标。"""
+    prompt = _PROGRESS_QUANT_SYSTEM_PROMPT
+    if ctx.goal_titles:
+        titles = "\n".join(f"- {t}" for t in ctx.goal_titles)
+        prompt = prompt + f"\n\n当前已存在目标的标题列表（goal_titles）：\n{titles}"
+    return prompt
+
+
+def _precondition_progress_quant(ctx: CapabilityContext) -> bool:
+    """无目标时进度量化无意义，直接跳过，省一次 LLM 调用。"""
+    return bool(ctx.goal_titles)
+
+
+_QUANTIFY_PROGRESS_TOOL: Dict = {
+    "type": "function",
+    "function": {
+        "name": "quantify_progress",
+        "description": "当用户谈及某个已存在目标的推进情况时调用，评估该目标的建议完成度。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "goal_title": {
+                    "type": "string",
+                    "description": "被评估目标的精确标题，应与 goal_titles 列表中某一项一致",
+                },
+                "progress": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 100,
+                    "description": "该目标的建议完成度整数（0-100）",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "该进度判断的依据（可解释，禁止凭空编造）",
+                },
+            },
+            "required": ["goal_title", "progress"],
+        },
+    },
+}
+
+
+def _parse_progress_quant(result: Dict) -> Optional[Dict]:
+    """从 function_call 结果提取 quantify_progress 的参数 dict；无效返回 None。"""
+    tool_calls = result.get("tool_calls") or []
+    for tc in tool_calls:
+        fn = tc.get("function") or {}
+        if fn.get("name") != "quantify_progress":
+            continue
+        raw_args = fn.get("arguments") or "{}"
+        try:
+            return json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+def _side_effect_progress_quant(args: Dict, ctx: CapabilityContext) -> List[StructuredAction]:
+    """把量化结果产出为 ProgressSuggestionAction；标题空或进度非法则丢弃，进度裁剪到 0-100。"""
+    title = args.get("goal_title")
+    if not isinstance(title, str) or not title.strip():
+        return []
+    raw = args.get("progress")
+    if not isinstance(raw, (int, float)) or isinstance(raw, bool):
+        return []
+    progress = max(0, min(100, int(raw)))
+    reason = args.get("reason")
+    return [
+        ProgressSuggestionAction(
+            goal_title=title.strip(),
+            progress=progress,
+            reason=reason.strip() if isinstance(reason, str) else "",
+        )
+    ]
+
+
+register(
+    Capability(
+        name="progress_quant",
+        description="从对话中评估某已存在目标的建议进度值",
+        system_prompt=_PROGRESS_QUANT_SYSTEM_PROMPT,
+        tool_schema=_QUANTIFY_PROGRESS_TOOL,
+        parse=_parse_progress_quant,
+        precondition=_precondition_progress_quant,
+        build_system_prompt=_build_progress_quant_system_prompt,
+        side_effect=_side_effect_progress_quant,
+    )
+)
+
+
 # ——— 聚合响应模型（A0）———
 
 class DeleteIntentOut(BaseSchema):
@@ -286,11 +498,33 @@ class DeleteIntentOut(BaseSchema):
     goal_title: str
 
 
+class DailyReviewOut(BaseSchema):
+    """日检视结语（A1；前端暂不消费，进响应 + trace 可观测）。"""
+
+    progress_text: str
+    mood: str = "ok"
+    blockers: str = ""
+
+
+class ProgressSuggestionOut(BaseSchema):
+    """进度量化建议（A1；只产建议不改世界，后续前端确认后再改 Goal.progress）。"""
+
+    goal_title: str
+    progress: int
+    reason: str = ""
+
+
 class CapabilityResult(BaseSchema):
-    """能力聚合端点响应：drafts=目标草稿，intents=删除意图。空数组表示本轮无产出。"""
+    """能力聚合端点响应。空数组表示本轮该类无产出。
+
+    A0：drafts=目标草稿，intents=删除意图（前端确认后落库/删除）。
+    A1：reviews=日检视结语，progress_suggestions=进度量化建议（前端暂不消费，可观测）。
+    """
 
     drafts: List[GoalCreate] = []
     intents: List[DeleteIntentOut] = []
+    reviews: List[DailyReviewOut] = []
+    progress_suggestions: List[ProgressSuggestionOut] = []
 
 
 class CapabilityOrchestrator:
@@ -332,6 +566,8 @@ class CapabilityOrchestrator:
 
         drafts: List[GoalCreate] = []
         intents: List[DeleteIntentOut] = []
+        reviews: List[DailyReviewOut] = []
+        progress_suggestions: List[ProgressSuggestionOut] = []
         for cap in eligible:
             args = cap.parse(result)
             if args is None:
@@ -341,4 +577,21 @@ class CapabilityOrchestrator:
                     drafts.append(action.goal)
                 elif isinstance(action, DeleteIntentAction):
                     intents.append(DeleteIntentOut(goal_title=action.goal_title))
-        return CapabilityResult(drafts=drafts, intents=intents)
+                elif isinstance(action, DailyReviewAction):
+                    reviews.append(DailyReviewOut(
+                        progress_text=action.progress_text,
+                        mood=action.mood,
+                        blockers=action.blockers,
+                    ))
+                elif isinstance(action, ProgressSuggestionAction):
+                    progress_suggestions.append(ProgressSuggestionOut(
+                        goal_title=action.goal_title,
+                        progress=action.progress,
+                        reason=action.reason,
+                    ))
+        return CapabilityResult(
+            drafts=drafts,
+            intents=intents,
+            reviews=reviews,
+            progress_suggestions=progress_suggestions,
+        )
