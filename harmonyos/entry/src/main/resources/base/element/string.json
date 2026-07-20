@@ -2,6 +2,7 @@
   "string": [
     { "name": "module_desc", "value": "入口模块" },
     { "name": "EntryAbility_desc", "value": "主入口" },
-    { "name": "EntryAbility_label", "value": "北极星" }
+    { "name": "EntryAbility_label", "value": "北极星" },
+    { "name": "mic_permission_reason", "value": "用于语音输入，将你说的话转换为文字" }
   ]
 }

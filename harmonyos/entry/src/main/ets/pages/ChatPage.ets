@@ -1,5 +1,5 @@
 // 对话页（F1 创建 / F2 打开即达 / F4 纠偏 / 周检视 的统一入口，对齐手机版 2a/2c/2d/2e）
-import { ChatMessage, DraftStep, Goal, GoalDraftCreate, Health, MilestoneInput, TodayStatus, TodayTask } from '../models';
+import { ChatMessage, DraftStep, Goal, GoalDraftCreate, Health, MilestoneInput, TodayStatus, TodayTask, Deviation, DeviationType, DeviationSeverity } from '../models';
 import { themeTokens, uiTokens } from '../theme';
 import { healthColor, capsuleHealthColor, goalStatusText, formatDueDays, SUCCESS_GREEN } from '../utils/goalLogic';
 import { goalRepository, RepoSnapshot, EMPTY_REPO_SNAPSHOT } from '../data/GoalRepository';
@@ -10,8 +10,10 @@ import { SseParser, SseEvent } from '../utils/SseParser';
 import { promptAction } from '@kit.ArkUI';
 import { KeyboardAware } from '../components/KeyboardAware';
 import { preferences } from '@kit.ArkData';
-import { common } from '@kit.AbilityKit';
+import { abilityAccessCtrl, common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { audio } from '@kit.AudioKit';
+import { speechRecognizer } from '@kit.CoreSpeechKit';
 
 
 // 对话请求/响应（P2：接 /api/chat；P2.1：多轮上下文 + 人设）
@@ -41,6 +43,18 @@ interface CapabilitiesReq {
   trigger: string;
 }
 
+// 语音识别 extraParams：禁用 Record<string,Object> 字面量（触发 10605038），用显式 interface 承接字面量；
+// ArkTS 不支持索引签名（10605017），故 interface 不能带 [key:string]:Object；且禁 any/unknown（10605008），故赋给 Record<string,Object> 字段时不能用 `as unknown as`，
+// 改用 `as Object as Record<string,Object>`（接口→Object 为上转合法；Object→Record 下转与 JSON.parse 先例同构，无需 unknown）
+interface AsrEngineExtraParams {
+  locate: string;
+  recognizerMode: string;
+}
+
+interface AsrListenExtraParams {
+  vadEnd: number;
+}
+
 // 主题材质中文映射（颜色圆点已收口到 themeTokens(theme).themeDot）
 function themeLabel(t: string): string {
   switch (t) {
@@ -67,15 +81,34 @@ export struct ChatPage {
   snapshot: RepoSnapshot = EMPTY_REPO_SNAPSHOT;
   @State retryUserText: string = ''; // P2.3：流式中断时保存用户输入，供重试复用
   @State retryId: string = '';       // P2.3：中断消息的 id，非空时渲染重试提示条
+  @State isVoiceRecording: boolean = false; // 语音听写进行中：控制输入框声波动画与录音态 UI
+  @State voicePressed: boolean = false;     // 用户是否正按住麦克风（按压式录音意图）；与 isVoiceRecording 分离，因 ASR 引擎就绪有延迟
+  private voiceAborted: boolean = false;     // 用户在引擎/权限就绪前松手，本次录音应放弃
+  // 按钮/麦克风高亮态：录音中或正按住（引擎就绪有延迟，按住即应给红底反馈）
+  get voiceActive(): boolean {
+    return this.isVoiceRecording || this.voicePressed;
+  }
+  @State voiceInputBuffer: string = ''; // 语音识别实时结果缓冲：回调里逐步覆盖输入框文案
   private dateTimer: number = -1;
   private statusTimer: number = -1;
   private messageScroller: Scroller = new Scroller(); // 消息列表滚动控制器：发送消息 / AI 流式回复后滚到底部
+  @State showJumpBtn: boolean = false;   // 上滑超过一屏时显示「回到底部」悬浮按钮
+  @State scrollViewportH: number = 0;   // 消息区可视高度(vp)，用于判定「离底是否超过一屏」
+  private maxScrollY: number = 0;       // 已观测到的最大滚动偏移（贴底位置），用于计算离底距离
+  private firstScrollSettled: boolean = false; // 首次进入的自动滚底是否完成；完成前强制隐藏回底按钮，避免加载/滚底过程闪现箭头
   @State streamingId: string = '';        // 当前正在流式渲染的 AI 消息 id；气泡据此绑定 streamingText（简单 @State 在 dataReceive 回调里已验证可实时刷 UI，绕开“数组元素替换在异步回调不刷”的坑）
   @State streamingText: string = '';      // 流式增量实时累积文本（@State string，dataReceive 里直接 += 即可逐字刷 UI）
   private inputController: TextInputController = new TextInputController(); // 输入框控制器：发送后 stopEditing 收起键盘
   @State statusBarH: number = 0;     // 顶部状态栏高度(vp)；全屏沉浸下用于把顶部 pill 下移到状态栏正下方（由 KeyboardAware @Link 回传）
   private chatPref: preferences.Preferences | undefined = undefined; // P2.1：消息持久化（preferences 落盘）
   private suppressCollapse: boolean = false; // 点击用户消息气泡时设 true，阻止冒泡到 Scroll 的 collapseKeyboard（ArkUI ClickEvent 无 stopPropagation）
+  private asrEngine: speechRecognizer.SpeechRecognitionEngine | undefined = undefined;
+  private audioCapturer: audio.AudioCapturer | undefined = undefined;
+  private voiceSessionId: string = '';
+  private asrEngineReady: boolean = false;
+  private audioCapturerReady: boolean = false;
+  private voiceRecognizerMode: string = 'short';
+  private voiceBaseText: string = ''; // 开始听写前输入框已有文本：识别结果以此为基础拼接，避免覆盖用户已输入内容
 
   aboutToAppear(): void {
     // 键盘避让已收口到 KeyboardAware 组件（包住底部输入区）；顶部状态栏高度由其 @Link 回传，
@@ -102,6 +135,19 @@ export struct ChatPage {
       .catch(() => {
         // 首次无数据或读取失败：忽略
       });
+      // 兜底：首次进入后延迟解除「加载期隐藏」锁。覆盖短列表已贴底（onScrollEdge 不触发）的场景；
+      // maxScrollY 由 onScroll 的 Math.max 维护，不必在此读取，避免动画收尾帧竞争与过冲污染。
+      // 窗口长度需 > 滚底动画时长，800ms 足够覆盖长列表。
+      setTimeout((): void => {
+        // 兜底：首次进入后延迟解除「加载期隐藏」锁。覆盖 scrollEdge 平滑动画收尾帧竞争，
+        // 以及短列表已贴底（onScrollEdge 不触发）的场景；解除时同步真实底部偏移，避免阈值误判。
+        // 窗口长度需 > 滚底动画时长，800ms 足够覆盖长列表。
+        this.firstScrollSettled = true;
+        this.maxScrollY = this.messageScroller.currentOffset().yOffset;
+        this.showJumpBtn = false;
+      }, 800);
+      // B 引擎：进入今日页主动拉取最新偏离（/api/chat/deviations），刷新预警卡片与星图亮度
+      goalRepository.fetchDeviations();
   }
 
   aboutToDisappear(): void {
@@ -113,6 +159,8 @@ export struct ChatPage {
       clearInterval(this.statusTimer);
       this.statusTimer = -1;
     }
+    this.stopVoiceInput(false);
+    this.releaseVoiceResources();
   }
 
   // 发送后收起键盘：KeyboardAware 已接管键盘避让（KeyboardAvoidMode.NONE），无系统自动收起；
@@ -127,6 +175,16 @@ export struct ChatPage {
       return; // 空数据时不轮播，避免 NaN 索引
     }
     this.statusIndex = (this.statusIndex + 1) % len;
+  }
+
+  updateTime(): void {
+    const d = new Date();
+    const mm = (d.getMonth() + 1).toString().padStart(2, '0');
+    const dd = d.getDate().toString().padStart(2, '0');
+    const w = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][d.getDay()];
+    const hh = d.getHours().toString().padStart(2, '0');
+    const min = d.getMinutes().toString().padStart(2, '0');
+    this.dateTimeStr = `${mm}·${dd} ${w} · ${hh}:${min}`;
   }
 
   // 当前轮播计划（安全访问：goals 为空或索引越界时返回 undefined，避免首屏读 .health 崩溃）
@@ -189,6 +247,83 @@ export struct ChatPage {
     return this.snapshot.goals.length > 1;
   }
 
+  // —— B 引擎：防偏离预警卡片（消费 snapshot.deviations）——
+  deviationTypeLabel(t: DeviationType): string {
+    switch (t) {
+      case 'lag': return '滞后';
+      case 'stagnant': return '停滞';
+      case 'starving': return '饥饿';
+      case 'silent': return '失联';
+      default: return '偏离';
+    }
+  }
+
+  deviationSeverityColor(sev: DeviationSeverity): string {
+    if (sev === 'high') { return uiTokens.dangerColor; }
+    if (sev === 'mid') { return uiTokens.accentGold; }
+    return SUCCESS_GREEN;
+  }
+
+  deviationGoalTitle(gid: string): string {
+    const g: Goal | undefined = this.snapshot.goals.find((it: Goal): boolean => it.id === gid);
+    return g ? g.title : '目标';
+  }
+
+  // 偏离预警列表：严重度竖条 + 类型标签 + 目标名 + 系统消息
+  @Builder
+  deviationCards() {
+    Column({ space: 10 }) {
+      Row({ space: 6 }) {
+        Text('纠偏提醒')
+          .fontSize(12)
+          .fontColor(uiTokens.accentGold)
+        Text(`· ${this.snapshot.deviations.length}`)
+          .fontSize(12)
+          .fontColor(themeTokens(this.theme).textTertiary)
+      }
+      .width('100%')
+      .padding({ left: 2, top: 2, bottom: 2 })
+
+      ForEach(this.snapshot.deviations.slice(), (d: Deviation) => {
+        Row({ space: 10 }) {
+          Column()
+            .width(3)
+            .height(36)
+            .borderRadius(2)
+            .backgroundColor(this.deviationSeverityColor(d.severity))
+          Column({ space: 4 }) {
+            Row({ space: 6 }) {
+              Text(this.deviationTypeLabel(d.type))
+                .fontSize(12)
+                .fontColor(this.deviationSeverityColor(d.severity))
+                .fontWeight(FontWeight.Medium)
+              Text(this.deviationGoalTitle(d.goalId))
+                .fontSize(13)
+                .fontColor(themeTokens(this.theme).textPrimary)
+                .fontWeight(FontWeight.Medium)
+                .layoutWeight(1)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .width('100%')
+            Text(d.message)
+              .fontSize(12)
+              .fontColor(themeTokens(this.theme).textSecondary)
+              .width('100%')
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+        }
+        .width('100%')
+        .padding(12)
+        .backgroundColor(themeTokens(this.theme).bubbleAi)
+        .borderRadius(uiTokens.cardRadius)
+        .alignItems(VerticalAlign.Center)
+      }, (d: Deviation) => d.goalId + d.type)
+    }
+    .width('100%')
+  }
+
   // 当前打卡计划的今日任务
   getCheckInTask(): TodayTask | undefined {
     return this.getCheckInGoal()?.todayTask;
@@ -199,14 +334,222 @@ export struct ChatPage {
     return idx === 0 ? 'done' : idx === 1 ? 'partial' : 'skipped';
   }
 
-  updateTime(): void {
-    const d = new Date();
-    const mm = (d.getMonth() + 1).toString().padStart(2, '0');
-    const dd = d.getDate().toString().padStart(2, '0');
-    const w = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][d.getDay()];
-    const hh = d.getHours().toString().padStart(2, '0');
-    const min = d.getMinutes().toString().padStart(2, '0');
-    this.dateTimeStr = `${mm}·${dd} ${w} · ${hh}:${min}`;
+
+  private setVoiceIdle(): void {
+    this.isVoiceRecording = false;
+    this.voiceSessionId = '';
+    this.voiceInputBuffer = '';
+  }
+
+  private ensureMicPermission(): Promise<boolean> {
+    const atManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
+    const ctx: common.Context = getContext(this) as common.Context;
+    return atManager.requestPermissionsFromUser(ctx, ['ohos.permission.MICROPHONE'])
+      .then((res) => {
+        const granted: boolean = res.authResults.length > 0 && res.authResults.every((item: number) => item === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED);
+        if (!granted) {
+          promptAction.showToast({ message: '需要麦克风权限后才能语音输入' });
+        }
+        return granted;
+      })
+      .catch((_err: BusinessError) => {
+        promptAction.showToast({ message: '麦克风权限申请失败' });
+        return false;
+      });
+  }
+
+  private ensureVoiceEngine(): Promise<boolean> {
+    if (this.asrEngineReady && this.asrEngine !== undefined) {
+      return Promise.resolve(true);
+    }
+    const engineExtraParams: AsrEngineExtraParams = {
+      locate: 'CN',
+      recognizerMode: this.voiceRecognizerMode,
+    };
+    const params: speechRecognizer.CreateEngineParams = {
+      language: 'zh-CN',
+      online: 1,
+      extraParams: engineExtraParams as Object as Record<string, Object>,
+    };
+    return new Promise((resolve: (value: boolean) => void) => {
+      speechRecognizer.createEngine(params, (err: BusinessError, engine: speechRecognizer.SpeechRecognitionEngine) => {
+        if (err) {
+          this.asrEngineReady = false;
+          promptAction.showToast({ message: '语音识别暂不可用' });
+          resolve(false);
+          return;
+        }
+        this.asrEngine = engine;
+        this.asrEngineReady = true;
+        this.bindVoiceListener();
+        resolve(true);
+      });
+    });
+  }
+
+  private bindVoiceListener(): void {
+    this.asrEngine?.setListener({
+      onStart: (_sessionId: string, _eventMessage: string): void => {
+      },
+      onEvent: (_sessionId: string, _eventCode: number, _eventMessage: string): void => {
+      },
+      onResult: (_sessionId: string, result: speechRecognizer.SpeechRecognitionResult): void => {
+        // 官方回调结构为 { result: string, isLast: boolean }，直接取 result 字段，勿 JSON.stringify 后正则提取（会把字段名拼进文本）
+        const text: string = (result.result ?? '').trim();
+        if (text.length === 0) {
+          return;
+        }
+        this.voiceInputBuffer = text;
+        // 在用户已输入文本基础上拼接，避免录音期间覆盖原内容
+        this.input = this.voiceBaseText.length > 0 ? `${this.voiceBaseText} ${text}` : text;
+      },
+      onComplete: (): void => {
+        this.stopVoiceInput(false);
+      },
+      onError: (_sessionId: string, _errorCode: number, _errorMessage: string): void => {
+        this.stopVoiceInput(false);
+        promptAction.showToast({ message: '语音识别已中断' });
+      }
+    });
+  }
+
+  private ensureAudioCapturer(): Promise<boolean> {
+    if (this.audioCapturerReady && this.audioCapturer !== undefined) {
+      return Promise.resolve(true);
+    }
+    const audioStreamInfo: audio.AudioStreamInfo = {
+      samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_16000,
+      channels: audio.AudioChannel.CHANNEL_1,
+      sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE,
+      encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW
+    };
+    const audioCapturerInfo: audio.AudioCapturerInfo = {
+      source: audio.SourceType.SOURCE_TYPE_MIC,
+      capturerFlags: 0
+    };
+    const options: audio.AudioCapturerOptions = {
+      streamInfo: audioStreamInfo,
+      capturerInfo: audioCapturerInfo
+    };
+    return new Promise((resolve: (value: boolean) => void) => {
+      audio.createAudioCapturer(options, (err: BusinessError, capturer: audio.AudioCapturer) => {
+        if (err) {
+          this.audioCapturerReady = false;
+          promptAction.showToast({ message: '麦克风初始化失败' });
+          resolve(false);
+          return;
+        }
+        this.audioCapturer = capturer;
+        this.audioCapturerReady = true;
+        resolve(true);
+      });
+    });
+  }
+
+  private startVoiceReadLoop(sessionId: string): void {
+    const pump = (): void => {
+      if (!this.isVoiceRecording || this.audioCapturer === undefined || this.asrEngine === undefined) {
+        return;
+      }
+      this.audioCapturer.read(1280, true)
+        .then((buffer: ArrayBuffer) => {
+          if (!this.isVoiceRecording || this.asrEngine === undefined) {
+            return;
+          }
+          const chunk: Uint8Array = new Uint8Array(buffer);
+          this.asrEngine.writeAudio(sessionId, chunk);
+          pump();
+        })
+        .catch((_err: BusinessError) => {
+          this.stopVoiceInput(false);
+          promptAction.showToast({ message: '录音采集失败' });
+        });
+    };
+    pump();
+  }
+
+  private startVoiceInput(): void {
+    this.ensureMicPermission()
+      .then((granted: boolean) => {
+        if (!granted) {
+          return;
+        }
+        return this.ensureVoiceEngine();
+      })
+      .then((engineReady: boolean | void) => {
+        if (engineReady !== true) {
+          return;
+        }
+        // 用户在引擎/权限就绪前已松手：放弃本次录音，避免引擎就绪后才开始却无人按住
+        if (this.voiceAborted || !this.voicePressed) {
+          return;
+        }
+        return this.ensureAudioCapturer();
+      })
+      .then((capturerReady: boolean | void) => {
+        if (capturerReady !== true || this.asrEngine === undefined || this.audioCapturer === undefined) {
+          return;
+        }
+        const sessionId: string = Date.now().toString();
+        this.voiceSessionId = sessionId;
+        this.voiceInputBuffer = '';
+        this.voiceBaseText = this.input.trim();
+        this.isVoiceRecording = true;
+        this.collapseKeyboard();
+        const audioInfo: speechRecognizer.AudioInfo = {
+          audioType: 'pcm',
+          sampleRate: 16000,
+          soundChannel: 1,
+          sampleBit: 16
+        };
+        const listenExtraParams: AsrListenExtraParams = { vadEnd: 1200 };
+        // 用上下文类型承接 startListening 的参数（避免引用不存在的 speechRecognizer.StartListeningParams 命名），extraParams 以显式 interface 承接后强转 Record<string,Object>
+        this.asrEngine.startListening({
+          sessionId: sessionId,
+          audioInfo: audioInfo,
+          extraParams: listenExtraParams as Object as Record<string, Object>,
+        });
+        this.audioCapturer.start()
+          .then(() => {
+            this.startVoiceReadLoop(sessionId);
+          })
+          .catch((_err: BusinessError) => {
+            this.stopVoiceInput(false);
+            promptAction.showToast({ message: '无法开始录音' });
+          });
+      })
+      .catch((_err: BusinessError) => {
+        this.setVoiceIdle();
+      });
+  }
+
+  private stopVoiceInput(notifyComplete: boolean = true): void {
+    const sessionId: string = this.voiceSessionId;
+    if (this.audioCapturer !== undefined) {
+      this.audioCapturer.stop().catch(() => {});
+    }
+    if (sessionId.length > 0 && this.asrEngine !== undefined) {
+      if (notifyComplete) {
+        this.asrEngine.finish(sessionId);
+      } else {
+        this.asrEngine.cancel(sessionId);
+      }
+    }
+    this.setVoiceIdle();
+  }
+
+  private releaseVoiceResources(): void {
+    if (this.asrEngine !== undefined) {
+      this.asrEngine.shutdown();
+      this.asrEngine = undefined;
+    }
+    if (this.audioCapturer !== undefined) {
+      this.audioCapturer.release().catch(() => {});
+      this.audioCapturer = undefined;
+    }
+    this.asrEngineReady = false;
+    this.audioCapturerReady = false;
+    this.setVoiceIdle();
   }
 
   // 今日打卡卡片（日检视）：上下滑动切换计划，点击按钮设置今日进度
@@ -636,6 +979,16 @@ export struct ChatPage {
       .margin({ top: 12 })
       .padding({ left: 16, right: 16 })
 
+      // 防偏离引擎预警卡片（B 引擎 /api/chat/deviations）：进入今日页已拉取最新偏离
+      if (this.snapshot.deviations.length > 0) {
+        Row() {
+          this.deviationCards()
+        }
+        .width('100%')
+        .margin({ top: 12 })
+        .padding({ left: 16, right: 16 })
+      }
+
       // 所有计划进度条：横向滑动查看全部计划（滚动区铺满宽度，两侧无外间距，pill 可滑到贴边）
       if (this.hasGoals()) {
         Row() {
@@ -706,6 +1059,39 @@ export struct ChatPage {
         .width('100%')
         .height('100%')
         .align(Alignment.TopStart)
+        .edgeEffect(EdgeEffect.None)
+        .onScroll((xOffset: number, yOffset: number): void => {
+          // 首次进入的自动滚底完成前，强制隐藏回底按钮（避免加载/滚底动画过程中闪现箭头）
+          if (!this.firstScrollSettled) {
+            this.showJumpBtn = false;
+            return;
+          }
+          // 视口高度未就绪（onSizeChange 尚未回调）或已贴底时一律隐藏：
+          // 前者阈值会塌陷为 >0，后者根绝滚底收尾帧与 onScrollEdge 的回调竞争造成的闪烁
+          if (this.scrollViewportH <= 0 || this.messageScroller.isAtEnd()) {
+            this.showJumpBtn = false;
+            return;
+          }
+          // 离底距离 = 真实底部偏移 - 当前偏移；超过一屏才显示回底按钮。
+          // 注意：maxScrollY 只由 onScrollEdge(Bottom) / 兜底定时器经 currentOffset() 维护，
+          // 此处不读 Math.max(yOffset)，避免平滑动画过冲帧把阈值高估而“早显 + 闪一下”。
+          const curY: number = this.messageScroller.currentOffset().yOffset;
+          this.showJumpBtn = (this.maxScrollY - curY) > this.scrollViewportH;
+        })
+        .onSizeChange((_oldValue: SizeOptions, newValue: SizeOptions): void => {
+          this.scrollViewportH = newValue.height as number;
+        })
+        .onScrollEdge((side: Edge): void => {
+          if (side === Edge.Bottom) {
+            // 权威记录真实底部偏移：此刻 isAtEnd 为 true，currentOffset 无过冲，
+            // 用其覆盖动画过程中可能因过冲被推高的 maxScrollY，并解除加载锁、隐藏按钮
+            this.maxScrollY = this.messageScroller.currentOffset().yOffset;
+            this.firstScrollSettled = true;
+            this.showJumpBtn = false;
+          } else if (side === Edge.Top) {
+            this.showJumpBtn = true;
+          }
+        })
         .onClick(() => {
           if (this.suppressCollapse) {
             this.suppressCollapse = false;
@@ -713,52 +1099,126 @@ export struct ChatPage {
           }
           this.collapseKeyboard();
         })
+
+        // 上滑超过一屏时浮现的「回到底部」悬浮按钮（右下角，位于输入区上方）
+        // Stack 子项定位由 alignContent 统一控制、单子项无法用 .align/.alignSelf 覆盖，
+        // 故套一层撑满 Stack 的定位层，用 justifyContent+alignItems 把按钮推到右下角；
+        // .hitTestBehavior(Transparent) 让空白区点击穿透到下层 Scroll，保留点空白收起键盘。
+        if (this.showJumpBtn) {
+          Column() {
+            Button() {
+              SymbolGlyph($r('sys.symbol.chevron_down'))
+                .fontSize(16)
+                .fontColor([themeTokens(this.theme).textPrimary])
+            }
+            .width(32)
+            .height(32)
+            .borderRadius(16)
+            .backgroundColor(themeTokens(this.theme).bubbleAi)
+            .border({ width: 1, color: themeTokens(this.theme).inputBorder })
+            .onClick(() => {
+              this.scrollToBottom();
+            })
+          }
+          .width('100%')
+          .height('100%')
+          .justifyContent(FlexAlign.End)
+          .alignItems(HorizontalAlign.End)
+          .padding({ right: 24, bottom: 64 })
+          .hitTestBehavior(HitTestMode.Transparent)
+        }
         // 键盘避让由 KeyboardAware 封装；@Link statusBarH 回传顶部状态栏高度供上方 pill 避让。
         KeyboardAware({ statusBarH: $statusBarH }) {
           Column() {
             Row({ space: 8 }) {
-            TextInput({ placeholder: '说点什么，或丢个新想法进来…', text: this.input, controller: this.inputController })
-              .onChange((v: string) => {
-                this.input = v;
-              })
-              .layoutWeight(1)
-              .height(32)
-              .backgroundColor(uiTokens.transparent)
-              .borderRadius(uiTokens.pillRadius)
-              .padding({ left: 8, right: 8 })
-              .fontColor(themeTokens(this.theme).textPrimary)
-              .fontSize(14)
-              .placeholderColor(themeTokens(this.theme).inputPh)
-            Button() {
-              Text('↑')
-                .fontSize(15)
-                .fontColor(themeTokens(this.theme).sendText)
-            }
+              Button() {
+                SymbolGlyph($r('sys.symbol.mic'))
+                  .fontSize(16)
+                  .fontColor([this.voiceActive ? uiTokens.userBubbleText : themeTokens(this.theme).textSecondary])
+              }
               .width(32)
               .height(32)
               .borderRadius(uiTokens.pillRadius)
-              .linearGradient({
-                angle: 180,
-                colors: themeTokens(this.theme).sendGrad
-              })
-              .onClick(() => {
-                const text: string = this.input.trim();
-                if (text) {
-                  const userText: string = text;
-                  this.messages.push({ id: 'u' + Date.now().toString(), role: 'user', kind: 'text', text: userText });
-                  this.input = '';
-                  this.collapseKeyboard();
-                  const aiId: string = 'a' + Date.now().toString();
-                  this.messages.push({ id: aiId, role: 'ai', kind: 'text', text: '正在思考…' });
-                  this.streamingId = aiId;
-                  this.streamingText = '';
-                  this.scrollToBottom();
-                  this.saveMessages();
-                  this.sendToAI(userText, aiId);
+              .backgroundColor(this.voiceActive ? uiTokens.dangerColor : themeTokens(this.theme).bubbleAi)
+              .border({ width: 1, color: this.voiceActive ? uiTokens.dangerColor : themeTokens(this.theme).inputBorder })
+              .onTouch((event: TouchEvent) => {
+                if (event.type === TouchType.Down) {
+                  // 防重复触发（长按期间可能多次收到 Down）
+                  if (this.isVoiceRecording || this.voicePressed) {
+                    return;
+                  }
+                  this.voicePressed = true;
+                  this.voiceAborted = false;
+                  this.startVoiceInput();
+                } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+                  this.voicePressed = false;
+                  if (this.isVoiceRecording) {
+                    // 松手：结束录音并触发最终转写，结果回填输入框
+                    this.stopVoiceInput(true);
+                  } else {
+                    // 引擎尚未就绪即松手：标记放弃，startVoiceInput 就绪前会跳过启动
+                    this.voiceAborted = true;
+                  }
                 }
               })
+              if (this.isVoiceRecording) {
+                Row() {
+                  VoiceWave()
+                  Text('正在聆听…松手结束并转写')
+                    .fontSize(13)
+                    .fontColor(themeTokens(this.theme).textSecondary)
+                    .margin({ left: 10 })
+                }
+                .layoutWeight(1)
+                .height(32)
+                .alignItems(VerticalAlign.Center)
+              } else {
+                TextInput({ placeholder: '说点什么，或丢个新想法进来…', text: this.input, controller: this.inputController })
+                  .onChange((v: string) => {
+                    this.input = v;
+                  })
+                  .layoutWeight(1)
+                  .height(32)
+                  .backgroundColor(uiTokens.transparent)
+                  .borderRadius(uiTokens.pillRadius)
+                  .padding({ left: 8, right: 8 })
+                  .fontColor(themeTokens(this.theme).textPrimary)
+                  .fontSize(13)
+                  .placeholderColor(themeTokens(this.theme).inputPh)
+              }
+              Button() {
+                Text('↑')
+                  .fontSize(15)
+                  .fontColor(themeTokens(this.theme).sendText)
+              }
+                .width(32)
+                .height(32)
+                .borderRadius(uiTokens.pillRadius)
+                .linearGradient({
+                  angle: 180,
+                  colors: themeTokens(this.theme).sendGrad
+                })
+                .onClick(() => {
+                  const text: string = this.input.trim();
+                  if (text) {
+                    if (this.isVoiceRecording) {
+                      this.stopVoiceInput(true);
+                    }
+                    const userText: string = text;
+                    this.messages.push({ id: 'u' + Date.now().toString(), role: 'user', kind: 'text', text: userText });
+                    this.input = '';
+                    this.collapseKeyboard();
+                    const aiId: string = 'a' + Date.now().toString();
+                    this.messages.push({ id: aiId, role: 'ai', kind: 'text', text: '正在思考…' });
+                    this.streamingId = aiId;
+                    this.streamingText = '';
+                    this.scrollToBottom();
+                    this.saveMessages();
+                    this.sendToAI(userText, aiId);
+                  }
+                })
           }
-          .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+          .padding({ left: 8, right: 8, top: 6, bottom: 6 })
           .margin({ left: 16, right: 16 })
           .backgroundColor(themeTokens(this.theme).inputAreaBg)
           .borderRadius(uiTokens.pillRadius)
@@ -801,6 +1261,9 @@ export struct ChatPage {
   // 消息更新后立即把列表滚到最底部（发送消息、AI 流式回复每帧均调用）
   private scrollToBottom(): void {
     this.messageScroller.scrollEdge(Edge.Bottom);
+    // 回底即隐藏悬浮按钮；maxScrollY 的真实底部由 onScrollEdge(Bottom) / 兜底定时器经
+    // currentOffset() 权威维护，此处不读 currentOffset，避免读到滚底动画中途值
+    this.showJumpBtn = false;
   }
 
   private sendToAI(userText: string, aiId: string): void {
@@ -1136,6 +1599,53 @@ export struct ChatPage {
     if (idx >= 0) {
       this.messages.splice(idx, 1);
       this.messages = [...this.messages];
+    }
+  }
+}
+
+// 语音录制中的声波动画：按压式录音态显示在输入框位置，替代 TextInput
+@Component
+struct VoiceWave {
+  private static readonly BAR_COUNT: number = 7;        // 竖条数量
+  private static readonly BAR_WIDTH: number = 4;        // 单根竖条宽度(vp)
+  private static readonly BAR_BASE_H: number = 8;       // 竖条最小高度(vp)
+  private static readonly BAR_AMP_H: number = 20;       // 竖条振幅(vp)，决定跳动幅度
+  private static readonly BAR_GAP: number = 5;          // 竖条间距(vp)
+  private static readonly BAR_RADIUS: number = 2;       // 竖条圆角(vp)
+  private static readonly PHASE_OFFSET: number = 0.6;   // 相邻竖条相位差，形成波浪错落
+  private static readonly PHASE_STEP: number = 0.45;    // 每帧相位步进
+  private static readonly TICK_MS: number = 130;        // 律动刷新间隔(ms)，需与下方 .animation 时长一致
+  private static readonly WAVE_OPACITY: number = 0.85;  // 波形色透明度
+
+  @State phase: number = 0;       // 动画相位：setInterval 递增，驱动各竖条高度律动
+  private timer: number = -1;     // 律动定时器句柄，aboutToDisappear 中清理避免泄漏
+
+  build(): void {
+    Row({ space: VoiceWave.BAR_GAP }) {
+      // 高度依赖简单 @State phase 在 build 期计算，规避「@State 数组元素替换在异步回调不刷」的坑
+      ForEach([0, 1, 2, 3, 4, 5, 6], (i: number) => {
+        Column()
+          .width(VoiceWave.BAR_WIDTH)
+          .height(VoiceWave.BAR_BASE_H + VoiceWave.BAR_AMP_H * Math.abs(Math.sin(this.phase + i * VoiceWave.PHASE_OFFSET)))
+          .borderRadius(VoiceWave.BAR_RADIUS)
+          .backgroundColor(uiTokens.dangerColor)
+          .opacity(VoiceWave.WAVE_OPACITY)
+          .animation({ duration: VoiceWave.TICK_MS, curve: Curve.EaseInOut })
+      }, (i: number) => i.toString())
+    }
+    .alignItems(VerticalAlign.Center)
+  }
+
+  aboutToAppear(): void {
+    this.timer = setInterval((): void => {
+      this.phase += VoiceWave.PHASE_STEP;
+    }, VoiceWave.TICK_MS);
+  }
+
+  aboutToDisappear(): void {
+    if (this.timer !== -1) {
+      clearInterval(this.timer);
+      this.timer = -1;
     }
   }
 }
