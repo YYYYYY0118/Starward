@@ -16,6 +16,7 @@
 StructuredAction[] → 组装为 ``CapabilityResult``（drafts / intents）。
 后续加能力前端零改动：注册一个新 Capability 即可，路由与前端都不动。
 """
+import asyncio
 import json
 import logging
 from dataclasses import dataclass, field
@@ -27,6 +28,14 @@ from app.schemas import BaseSchema
 from app.schemas.goal import GoalCreate
 
 logger = logging.getLogger(__name__)
+
+# 共享输出风格约束（A 方案：软约束，禁用 emoji）。
+# 在 Orchestrator.run() 拼装 system 指令时统一注入，所有 LLM 能力一次覆盖。
+_STYLE_RULES = (
+    "【输出风格】\n"
+    "- 回复中不要使用任何 emoji 或表情符号（如 🌟 ⭐ 💡 ✨ 🎯 🚀 等），保持纯文本。\n"
+    "- 用平实、克制的语言组织内容，避免花哨装饰。"
+)
 
 
 @dataclass
@@ -67,6 +76,16 @@ class ProgressSuggestionAction(StructuredAction):
     reason: str = ""
 
 
+class DeviationAction(StructuredAction):
+    """偏离检测结果（规则引擎产出，可安全落库，非 LLM 越权）。"""
+
+    kind: str = "deviation"
+    goal_id: int
+    deviation_type: str  # 'lag' | 'stagnant' | 'starving' | 'silent'
+    severity: str = "mid"  # 'low' | 'mid' | 'high'
+    message: str = ""
+
+
 class Capability:
     """一个 LLM 结构化能力的定义、前置、提示拼装与副作用。"""
 
@@ -81,6 +100,7 @@ class Capability:
         precondition: Optional[Callable[["CapabilityContext"], bool]] = None,
         build_system_prompt: Optional[Callable[["CapabilityContext"], str]] = None,
         side_effect: Optional[Callable[[Dict, "CapabilityContext"], List[StructuredAction]]] = None,
+        compute: Optional[Callable[["CapabilityContext"], "List[StructuredAction]"]] = None,
         tool_choice: Optional[Dict] = None,
     ) -> None:
         self.name = name
@@ -93,6 +113,9 @@ class Capability:
         self.precondition = precondition or (lambda _ctx: True)
         self.build_system_prompt = build_system_prompt or (lambda _ctx: self.system_prompt)
         self.side_effect = side_effect or (lambda _args, _ctx: [])
+        # compute 型能力（规则引擎，不调 LLM）：存在则绕过 provider.function_call
+        self.compute = compute
+        self.is_llm = compute is None
         self.tool_choice = tool_choice
 
 
@@ -514,6 +537,15 @@ class ProgressSuggestionOut(BaseSchema):
     reason: str = ""
 
 
+class DeviationOut(BaseSchema):
+    """偏离检测结果（对外响应；也可落 Alert 表供通知/历史）。"""
+
+    goal_id: int
+    deviation_type: str
+    severity: str
+    message: str
+
+
 class CapabilityResult(BaseSchema):
     """能力聚合端点响应。空数组表示本轮该类无产出。
 
@@ -547,7 +579,9 @@ class CapabilityOrchestrator:
         if not eligible:
             return CapabilityResult()
 
-        system_prompt = "\n\n".join(c.build_system_prompt(ctx) for c in eligible)
+        system_prompt = _STYLE_RULES + "\n\n" + "\n\n".join(
+            c.build_system_prompt(ctx) for c in eligible
+        )
         messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
         for item in history:
             role = "assistant" if item.get("role") == "ai" else item.get("role", "user")
@@ -595,3 +629,157 @@ class CapabilityOrchestrator:
             reviews=reviews,
             progress_suggestions=progress_suggestions,
         )
+
+    async def run_compute(self, trigger: str, ctx: CapabilityContext) -> List[StructuredAction]:
+        """只跑 compute 型能力（规则引擎，不调 LLM），返回 StructuredAction[]。
+
+        供 SCHEDULED/数据驱动能力（如 deviation_detect）使用；与 run() 的 LLM
+        合并路径互不干扰，现有 STREAM_END 能力零影响。
+        """
+        actions: List[StructuredAction] = []
+        for cap in CAPABILITIES.values():
+            if cap.trigger != trigger or not cap.compute:
+                continue
+            if not cap.precondition(ctx):
+                continue
+            result = cap.compute(ctx)
+            if asyncio.iscoroutine(result):
+                result = await result
+            actions.extend(result or [])
+        return actions
+
+
+# ——— deviation_detect 能力（B 防偏离引擎，规则型，不调 LLM）———
+# 基于目标数据（due_days/end_date/progress/milestones/checkins）检测偏离：
+# 滞后(lag)/停滞(stagnant)/饥饿(starving)。失联(silent)缺 last_active 数据源暂不做。
+# 规则引擎产出 DeviationAction，由端点落 Alert 表（客观数据判断，安全落库）。
+# trigger=SCHEDULED（数据驱动），Orchestrator.run_compute 仅跑此类能力，不调 LLM。
+
+import contextlib
+
+_STAGNANT_DAYS_SHORT = 7
+_STARVING_DAYS_LONG = 14
+_LAG_PROGRESS_THRESHOLD = 50
+
+
+def _parse_date(s):
+    if not s:
+        return None
+    from datetime import datetime as _dt
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d"):
+        try:
+            return _dt.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+async def _compute_deviation(ctx: CapabilityContext) -> List[StructuredAction]:
+    """拉取当前用户 active 目标 + 里程碑 + 最近打卡，按规则产出偏离动作。
+
+    规则引擎（不调 LLM）：滞后 lag / 停滞 stagnant / 饥饿 starving。
+    复杂度为 4 条规则 × 2 目标类型的固有分支，集中于本函数便于一处维护与单测。
+    """
+    from app.core.db import get_db
+    from app.models import Goal as GoalModel, Checkin
+    from sqlalchemy import select, func
+    from sqlalchemy.orm import selectinload
+    from datetime import date
+
+    actions: List[StructuredAction] = []
+    try:
+        db_gen = get_db()
+        db = await db_gen.__anext__()
+        try:
+            goals = (
+                await db.execute(
+                    select(GoalModel)
+                    .options(selectinload(GoalModel.milestones))
+                    .where(
+                        GoalModel.user_id == ctx.user_id,
+                        GoalModel.archived.is_(False),
+                    )
+                )
+            ).scalars().all()
+
+            for g in goals:
+                title = g.title
+                gid = g.id
+                # —— 滞后（lag）：时间过半而进度 < 50% ——
+                lag = False
+                if g.type == "short" and g.due_days:
+                    start = _parse_date(g.start_date)
+                    if start:
+                        elapsed = (date.today() - start).days
+                        if elapsed > g.due_days / 2 and g.progress < _LAG_PROGRESS_THRESHOLD:
+                            lag = True
+                elif g.type == "long" and g.end_date:
+                    end = _parse_date(g.end_date)
+                    start = _parse_date(g.start_date)
+                    if end and start and start < end:
+                        total = (end - start).days
+                        remaining = (end - date.today()).days
+                        done_m = sum(1 for m in g.milestones if m.status == "done")
+                        total_m = len(g.milestones) or 1
+                        ms_ratio = done_m / total_m
+                        if remaining < total / 2 and (
+                            g.progress < _LAG_PROGRESS_THRESHOLD and ms_ratio < 0.5
+                        ):
+                            lag = True
+                if lag:
+                    gap = _LAG_PROGRESS_THRESHOLD - g.progress
+                    sev = "high" if gap >= 30 else "mid"
+                    actions.append(DeviationAction(
+                        goal_id=gid,
+                        deviation_type="lag",
+                        severity=sev,
+                        message=f"「{title}」已过半程但进度仅 {g.progress}%，需加快节奏",
+                    ))
+
+                # —— 停滞/饥饿：基于最近打卡间隔 ——
+                last = (
+                    await db.execute(
+                        select(func.max(Checkin.check_date)).where(
+                            Checkin.goal_id == gid,
+                            Checkin.status.in_(["done", "partial"]),
+                        )
+                    )
+                ).scalar()
+                ref = last or start or (g.created_at.date() if g.created_at else date.today())
+                days_since = (date.today() - ref).days
+                if g.type == "short" and days_since > _STAGNANT_DAYS_SHORT:
+                    sev = "high" if days_since > _STAGNANT_DAYS_SHORT * 2 else "mid"
+                    actions.append(DeviationAction(
+                        goal_id=gid,
+                        deviation_type="stagnant",
+                        severity=sev,
+                        message=f"「{title}」已 {days_since} 天无行动打卡，节奏断了",
+                    ))
+                elif g.type == "long" and days_since > _STARVING_DAYS_LONG:
+                    sev = "high" if days_since > _STARVING_DAYS_LONG * 2 else "mid"
+                    actions.append(DeviationAction(
+                        goal_id=gid,
+                        deviation_type="starving",
+                        severity=sev,
+                        message=f"「{title}」已 {days_since} 天无进展，长期目标容易冷却",
+                    ))
+        finally:
+            with contextlib.suppress(Exception):
+                await db_gen.aclose()
+    except Exception:
+        logger.exception("deviation compute failed")
+        return []
+    return actions
+
+
+register(
+    Capability(
+        name="deviation_detect",
+        description="基于目标数据检测偏离（滞后/停滞/饥饿），产出可落库的偏离动作",
+        system_prompt="",  # 规则引擎不调 LLM，占位
+        tool_schema={"type": "function", "function": {"name": "_noop", "parameters": {}}},
+        parse=lambda _r: None,  # 不调 LLM，parse 永不触发
+        trigger="SCHEDULED",
+        compute=_compute_deviation,
+    )
+)

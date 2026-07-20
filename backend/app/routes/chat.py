@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from app.api.deps import get_current_user
 from app.models import User
 from app.services.llm import get_provider
-from app.capabilities import CapabilityOrchestrator, CapabilityContext, CapabilityResult
+from app.capabilities import CapabilityOrchestrator, CapabilityContext, CapabilityResult, DeviationOut
 
 logger = logging.getLogger(__name__)
 
@@ -187,3 +187,65 @@ async def run_capabilities(
         history=history,
         ctx=ctx,
     )
+
+
+@router.get("/deviations", response_model=List[DeviationOut])
+async def get_deviations(current_user: User = Depends(get_current_user)):
+    """B 防偏离：触发 deviation_detect 规则扫描，落 Alert（去重）并返回当前偏离。
+
+    规则引擎（非 LLM）基于目标数据检测滞后/停滞/饥饿；扫描时先清该用户旧的
+    偏离类 Alert 再插当前检测到的，使 Alert 表反映实时状态（偏离解除即消失）。
+    """
+    ctx = CapabilityContext(user_id=current_user.id, goal_titles=[])
+    orch = CapabilityOrchestrator()
+    actions = await orch.run_compute("SCHEDULED", ctx)
+
+    # 落 Alert（先清旧的偏离类 Alert，再插当前检测到的，反映实时状态）
+    try:
+        from app.core.db import get_db
+        from app.models import Goal as GoalModel, Alert
+        from sqlalchemy import select
+
+        level_map = {"high": "red", "mid": "yellow", "low": "green"}
+        db_gen = get_db()
+        db = await db_gen.__anext__()
+        try:
+            old = (
+                await db.execute(
+                    select(Alert).where(
+                        Alert.user_id == current_user.id,
+                        Alert.title.like("%｜%"),
+                    )
+                )
+            ).scalars().all()
+            for a in old:
+                await db.delete(a)
+            for act in actions:
+                goal = (
+                    await db.execute(
+                        select(GoalModel).where(GoalModel.id == act.goal_id)
+                    )
+                ).scalars().first()
+                title = goal.title if goal else str(act.goal_id)
+                db.add(Alert(
+                    user_id=current_user.id,
+                    title=f"{title}｜{act.deviation_type}",
+                    detail=act.message,
+                    level=level_map.get(act.severity, "yellow"),
+                ))
+            await db.commit()
+        finally:
+            with contextlib.suppress(Exception):
+                await db_gen.aclose()
+    except Exception:
+        logger.exception("deviation alert persist failed")
+
+    return [
+        DeviationOut(
+            goal_id=a.goal_id,
+            deviation_type=a.deviation_type,
+            severity=a.severity,
+            message=a.message,
+        )
+        for a in actions
+    ]
