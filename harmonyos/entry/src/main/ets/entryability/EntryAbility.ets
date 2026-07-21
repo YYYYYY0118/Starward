@@ -1,7 +1,7 @@
 import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
-import { goalRepository } from '../data/GoalRepository';
+import { goalRepository, setMockMode } from '../data/GoalRepository';
 import { applySystemBarProperties } from '../utils/systemBar';
 
 const DOMAIN: number = 0x0000;
@@ -10,8 +10,41 @@ const TAG: string = 'GoalKeeper';
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onCreate');
+    // 测试注入点：Instrument UI 测试通过 Want 参数 weeklyForceMonday=true 强制"周一"
+    this.applyWeeklyForceFlag(want);
+    // 测试注入点：Want 带 mockData=true 时切到 MockGoalRepository 本地种子（无后端也能验证周报内容）
+    this.applyMockFlag(want);
     // C2：注入 AbilityContext，使仓库加载/落盘今日打卡状态（持久化）
     goalRepository.init(this.context);
+  }
+
+  onNewWant(want: Want): void {
+    this.applyWeeklyForceFlag(want);
+    this.applyMockFlag(want);
+  }
+
+  // 测试注入点：Instrument UI 测试通过 Want 参数 weeklyForceMonday=true 强制"周一"，
+  // 使周报弹出判定在任意一天也可触发。跨进程场景：参数随 Want 经 IPC 传入主 app 进程，
+  // 在本进程 AppStorage 写入，Index 页面 @StorageLink 即可读到。生产环境无此参数，行为不变。
+  private applyWeeklyForceFlag(want: Want): void {
+    const params: Record<string, Object> | undefined =
+      want.parameters as Record<string, Object> | undefined;
+    const flag: Object | undefined = params !== undefined ? params['weeklyForceMonday'] : undefined;
+    if (flag !== undefined && flag !== null && flag.toString() === 'true') {
+      AppStorage.setOrCreate('weeklyForceMonday', true);
+    }
+  }
+
+  // 测试注入点：Instrument UI 测试通过 Want 参数 mockData=true 切到 MockGoalRepository 本地种子，
+  // 使无后端的真机也能生成确定性周报内容（5 目标 / 完成率 52% / 1 项偏离）。
+  // 生产环境无此参数，_useMock 恒为 false → 始终走 HttpGoalRepository，行为不变。
+  private applyMockFlag(want: Want): void {
+    const params: Record<string, Object> | undefined =
+      want.parameters as Record<string, Object> | undefined;
+    const flag: Object | undefined = params !== undefined ? params['mockData'] : undefined;
+    if (flag !== undefined && flag !== null && flag.toString() === 'true') {
+      setMockMode(true);
+    }
   }
 
   onDestroy(): void {

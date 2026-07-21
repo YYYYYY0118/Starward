@@ -9,6 +9,10 @@ import {
   AlertItem,
   TodayStatus,
   GoalDraftCreate,
+  Deviation,
+  WeeklyReport,
+  DeviationType,
+  DeviationSeverity,
   buildGoalFromDraft,
   goals,
   parkItems,
@@ -40,6 +44,16 @@ export interface GoalRepository {
   deleteGoal(id: string): Promise<void>;
   getParkItems(): ReadonlyArray<ParkItem>;
   getAlerts(): ReadonlyArray<AlertItem>;
+  // —— 防偏离引擎产出（B 引擎 /api/chat/deviations）：今日页预警卡片 / 星图亮度联动(F6) 共用 ——
+  getDeviations(): ReadonlyArray<Deviation>;
+  // —— 主动触发后端扫描并刷新偏离（进入今日页 / 星图时调用；失败不影响主流程）——
+  fetchDeviations(): Promise<void>;
+  // —— 周报（F9）：GET 取最新（本周优先）/ POST 生成落库（同周 upsert），供每周一首开卡片 ——
+  getWeeklyReport(): WeeklyReport | null;
+  // 主动生成（每周一首开触发；内部按本周是否已生成防重复），失败返回 null
+  generateWeeklyReport(): Promise<WeeklyReport | null>;
+  // 拉取最新（本周优先），供平时查看，不落库、不标记
+  fetchWeeklyReport(): Promise<WeeklyReport | null>;
   getReminderOptions(): ReadonlyArray<string>;
   getAllBadges(): ReadonlyArray<string>;
   // —— 今日打卡状态（源真相在仓库，本地 preferences 持久化）——
@@ -61,6 +75,7 @@ export class RepoSnapshot {
   shortCount: number;
   totalStardust: number;
   alertCount: number;
+  deviations: ReadonlyArray<Deviation>;
   parkItems: ReadonlyArray<ParkItem>;
   alerts: ReadonlyArray<AlertItem>;
   allBadges: ReadonlyArray<string>;
@@ -73,6 +88,7 @@ export class RepoSnapshot {
     shortCount: number,
     totalStardust: number,
     alertCount: number,
+    deviations: ReadonlyArray<Deviation>,
     parkItems: ReadonlyArray<ParkItem>,
     alerts: ReadonlyArray<AlertItem>,
     allBadges: ReadonlyArray<string>,
@@ -84,6 +100,7 @@ export class RepoSnapshot {
     this.shortCount = shortCount;
     this.totalStardust = totalStardust;
     this.alertCount = alertCount;
+    this.deviations = deviations;
     this.parkItems = parkItems;
     this.alerts = alerts;
     this.allBadges = allBadges;
@@ -93,7 +110,7 @@ export class RepoSnapshot {
 }
 
 // 空快照：消费者 @StorageLink 初始默认值（init 已 publishSnapshot，首帧非 undefined，此值仅语法兜底）
-export const EMPTY_REPO_SNAPSHOT: RepoSnapshot = new RepoSnapshot([], 0, 0, 0, 0, [], [], [], [], 0);
+export const EMPTY_REPO_SNAPSHOT: RepoSnapshot = new RepoSnapshot([], 0, 0, 0, 0, [], [], [], [], [], 0);
 
 const REPO_SNAPSHOT_KEY: string = 'repoSnapshot';
 
@@ -103,8 +120,8 @@ function buildSnapshot(repo: GoalRepository): RepoSnapshot {
   const longCount: number = goals.filter((g: Goal): boolean => g.type === 'long').length;
   const shortCount: number = goals.filter((g: Goal): boolean => g.type === 'short').length;
   const totalStardust: number = goals.reduce((sum: number, g: Goal): number => sum + (g.stardust ?? 0), 0);
-  return new RepoSnapshot(
-    goals, longCount, shortCount, totalStardust, repo.getAlerts().length,
+    return new RepoSnapshot(
+    goals, longCount, shortCount, totalStardust, repo.getAlerts().length, repo.getDeviations(),
     repo.getParkItems(), repo.getAlerts(), repo.getAllBadges(), repo.getReminderOptions(),
     repo.getTodayVersion()
   );
@@ -122,6 +139,70 @@ interface GoalBoardDTO {
   alerts: AlertItem[];
   allBadges: string[];
   reminderOptions: string[];
+}
+
+// 后端 /api/chat/deviations 响应契约（camelCase；goal_id 为 int，前端收口为 string）
+interface DeviationDTO {
+  goal_id: number;
+  deviation_type: string;
+  severity: string;
+  message: string;
+}
+
+// 字符串 → DeviationType 字面量联合（ArkTS 严格模式禁用 string 直接断言到字面量，逐字面量收窄）
+function normDeviationType(s: string): DeviationType {
+  if (s === 'lag') { return 'lag'; }
+  if (s === 'stagnant') { return 'stagnant'; }
+  if (s === 'starving') { return 'starving'; }
+  if (s === 'silent') { return 'silent'; }
+  return 'lag';
+}
+
+// 字符串 → DeviationSeverity 字面量联合
+function normDeviationSeverity(s: string): DeviationSeverity {
+  if (s === 'low') { return 'low'; }
+  if (s === 'mid') { return 'mid'; }
+  if (s === 'high') { return 'high'; }
+  return 'mid';
+}
+
+// 本周一 ISO 日期（YYYY-MM-DD）：与后端 week_start 计算对齐（周一为一周起点）
+export function mondayOfThisWeekIso(): string {
+  const d: Date = new Date();
+  const day: number = d.getDay(); // 0=周日..6=周六
+  const diff: number = (day === 0) ? -6 : 1 - day;
+  d.setDate(d.getDate() + diff);
+  d.setHours(0, 0, 0, 0);
+  const y: number = d.getFullYear();
+  const m: number = d.getMonth() + 1;
+  const dayNum: number = d.getDate();
+  const mm: string = (m < 10 ? '0' : '') + m.toString();
+  const dd: string = (dayNum < 10 ? '0' : '') + dayNum.toString();
+  return y.toString() + '-' + mm + '-' + dd;
+}
+
+// Mock 降级合成周报（无后端时本地生成，语义与后端降级一致：基于真实目标进度均值 + 偏离数，不造数）
+function synthesizeWeeklyReport(goals: ReadonlyArray<Goal>, deviations: ReadonlyArray<Deviation>): WeeklyReport {
+  const total: number = goals.length;
+  const avg: number = total > 0 ? Math.round(goals.reduce((s: number, g: Goal): number => s + g.progress, 0) / total) : 0;
+  const devN: number = deviations.length;
+  const monday: string = mondayOfThisWeekIso();
+  const summary: string =
+    '本周共 ' + total.toString() + ' 项目标，平均完成率约 ' + avg.toString() + '%。' +
+    (devN === 0 ? '整体在推进。' : '其中 ' + devN.toString() + ' 项出现偏离，需关注。');
+  const gaps: string = devN > 0 ? '本周检测到 ' + devN.toString() + ' 项偏离（滞后/停滞/饥饿）。' : '';
+  const plan: string = devN > 0
+    ? '回顾偏离目标并拆小步行动；保持节奏继续推进。'
+    : '保持当前节奏，继续推进各目标。';
+  return {
+    id: 'wr_' + Date.now().toString(),
+    weekStart: monday,
+    completionRate: avg,
+    summary: summary,
+    gaps: gaps,
+    nextWeekPlan: plan,
+    createdAt: new Date().toISOString()
+  };
 }
 
 // 今日打卡状态管理：内存 Map 为源真相，preferences 落盘（与后端无关的前端本地行为）。
@@ -188,6 +269,33 @@ class MockGoalRepository implements GoalRepository {
   private _goals: Goal[] = goals;
   private _parkItems: ParkItem[] = parkItems;
   private _alerts: AlertItem[] = alerts;
+  private _deviations: Deviation[] = [
+    { goalId: 'g2', type: 'stagnant', severity: 'mid', message: '「转行数据分析」已 8 天无行动打卡，节奏断了' }
+  ];
+  private _weeklyReport: WeeklyReport | null = null;
+  private _weeklyMarkedWeekStart: string = ''; // 本周是否已生成（内存防重，配合后端同周 upsert）
+  getDeviations(): ReadonlyArray<Deviation> {
+    return this._deviations;
+  }
+  async fetchDeviations(): Promise<void> {
+    // Mock 模式无后端：保留初始示例偏离，不发起网络请求
+  }
+  getWeeklyReport(): WeeklyReport | null {
+    return this._weeklyReport;
+  }
+  async generateWeeklyReport(): Promise<WeeklyReport | null> {
+    const monday: string = mondayOfThisWeekIso();
+    if (this._weeklyMarkedWeekStart === monday) {
+      return null; // 本周已生成，防重复
+    }
+    const wr: WeeklyReport = synthesizeWeeklyReport(this.getGoals(), this.getDeviations());
+    this._weeklyReport = wr;
+    this._weeklyMarkedWeekStart = monday;
+    return wr;
+  }
+  async fetchWeeklyReport(): Promise<WeeklyReport | null> {
+    return this._weeklyReport;
+  }
   private _allBadges: string[] = allBadges;
   private _reminderOptions: string[] = reminderOptions;
   private _today: TodayStatusStore = new TodayStatusStore();
@@ -275,6 +383,56 @@ class HttpGoalRepository implements GoalRepository {
   private _goals: Goal[] = [];
   private _parkItems: ParkItem[] = [];
   private _alerts: AlertItem[] = [];
+  private _deviations: Deviation[] = [];
+  private _weeklyReport: WeeklyReport | null = null;
+  private _weeklyMarkedWeekStart: string = '';
+  getDeviations(): ReadonlyArray<Deviation> {
+    return this._deviations;
+  }
+  async fetchDeviations(): Promise<void> {
+    try {
+      const list: DeviationDTO[] = await get<DeviationDTO[]>('/api/chat/deviations', 15000);
+      this._deviations = list.map((d: DeviationDTO): Deviation => ({
+        goalId: String(d.goal_id),
+        type: normDeviationType(d.deviation_type),
+        severity: normDeviationSeverity(d.severity),
+        message: d.message
+      }));
+    } catch (_e) {
+      // 偏离为增强信息，拉取失败不影响主流程（看板/对话照常）
+      this._deviations = [];
+    }
+    this.notify();
+  }
+  getWeeklyReport(): WeeklyReport | null {
+    return this._weeklyReport;
+  }
+  async generateWeeklyReport(): Promise<WeeklyReport | null> {
+    const monday: string = mondayOfThisWeekIso();
+    if (this._weeklyMarkedWeekStart === monday) {
+      return null; // 本周已生成，防重复
+    }
+    try {
+      const wr: WeeklyReport = await post<WeeklyReport>('/api/chat/weekly-review');
+      this._weeklyReport = wr;
+      this._weeklyMarkedWeekStart = monday;
+      return wr;
+    } catch (_e) {
+      return null;
+    }
+  }
+  async fetchWeeklyReport(): Promise<WeeklyReport | null> {
+    try {
+      const wr: WeeklyReport | null = await get<WeeklyReport>('/api/chat/weekly-report', 15000);
+      if (wr !== null) {
+        this._weeklyReport = wr;
+        this._weeklyMarkedWeekStart = wr.weekStart;
+      }
+      return wr;
+    } catch (_e) {
+      return null;
+    }
+  }
   private _allBadges: string[] = [];
   private _reminderOptions: string[] = [];
   private _today: TodayStatusStore = new TodayStatusStore();
@@ -371,7 +529,44 @@ class HttpGoalRepository implements GoalRepository {
   }
 }
 
-// 组合根（P2.4 起切真实后端）：HttpGoalRepository 拉 /api/board + createGoal 落 /api/goals。
-// 需后端在跑（设备号登录 + board 接口可达），否则 Index.ets 的 bootstrap 会失败。
-// 无后端纯 UI 调试时改回 `new MockGoalRepository()`（DI 注入点不变，页面零改）。
-export const goalRepository: GoalRepository = new HttpGoalRepository();
+// 组合根：默认 HttpGoalRepository（真实后端）；测试可通过 setMockMode(true) 切到 MockGoalRepository 本地种子。
+// 设计意图：默认 _useMock=false 走 http，生产无参行为完全不变；仅 Instrument UI 测试经 EntryAbility
+// 读 Want.mockData='true' 触发 setMockMode(true)，使无后端的真机也能用确定性种子数据验证周报。
+// 页面 import 的仍是 `goalRepository` 单例（Bridge 实现 GoalRepository 接口），调用点零改。
+const httpRepo: GoalRepository = new HttpGoalRepository();
+const mockRepo: GoalRepository = new MockGoalRepository();
+let _useMock: boolean = false;
+
+// 测试注入点：仅当 Instrument UI 测试 Want 带 mockData='true' 时切 Mock（本地种子数据，确定性基准）。
+// 生产环境无此参数，_useMock 恒为 false → 始终走 HttpGoalRepository。
+export function setMockMode(enabled: boolean): void {
+  _useMock = enabled;
+}
+
+// 桥接仓库：按 _useMock 转发到 mock/http 实例，对页面透明。
+class BridgeGoalRepository implements GoalRepository {
+  private active(): GoalRepository {
+    return _useMock ? mockRepo : httpRepo;
+  }
+  init(context: common.Context): void { this.active().init(context); }
+  bootstrap(): Promise<void> { return this.active().bootstrap(); }
+  getGoals(): ReadonlyArray<Goal> { return this.active().getGoals(); }
+  getGoalById(id: string): Goal | undefined { return this.active().getGoalById(id); }
+  createGoal(draft: GoalDraftCreate): Promise<void> { return this.active().createGoal(draft); }
+  deleteGoal(id: string): Promise<void> { return this.active().deleteGoal(id); }
+  getParkItems(): ReadonlyArray<ParkItem> { return this.active().getParkItems(); }
+  getAlerts(): ReadonlyArray<AlertItem> { return this.active().getAlerts(); }
+  getDeviations(): ReadonlyArray<Deviation> { return this.active().getDeviations(); }
+  fetchDeviations(): Promise<void> { return this.active().fetchDeviations(); }
+  getWeeklyReport(): WeeklyReport | null { return this.active().getWeeklyReport(); }
+  generateWeeklyReport(): Promise<WeeklyReport | null> { return this.active().generateWeeklyReport(); }
+  fetchWeeklyReport(): Promise<WeeklyReport | null> { return this.active().fetchWeeklyReport(); }
+  getReminderOptions(): ReadonlyArray<string> { return this.active().getReminderOptions(); }
+  getAllBadges(): ReadonlyArray<string> { return this.active().getAllBadges(); }
+  getTodayStatus(goalId: string): TodayStatus { return this.active().getTodayStatus(goalId); }
+  setTodayStatus(goalId: string, status: TodayStatus): void { this.active().setTodayStatus(goalId, status); }
+  getTodayVersion(): number { return this.active().getTodayVersion(); }
+  subscribe(listener: RepositoryListener): () => void { return this.active().subscribe(listener); }
+}
+
+export const goalRepository: GoalRepository = new BridgeGoalRepository();

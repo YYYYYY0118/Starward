@@ -25,8 +25,16 @@ export class SseParser {
     // stream:true 让解码器自动缓冲跨分片的多字节 UTF-8 字符（中文 3 字节可能被切在分片边界）
     const text: string = this.decoder.decodeToString(new Uint8Array(chunk), { stream: true });
     this.buffer += text;
-    const lines: string[] = this.buffer.split('\n');
-    this.buffer = lines.pop() ?? ''; // 最后一行可能不完整，留到下次
+    const hasNewline: boolean = this.buffer.includes('\n');
+    let lines: string[] = this.buffer.split('\n');
+    if (hasNewline) {
+      // 有换行：最后一段可能不完整，留到下次拼接
+      this.buffer = lines.pop() ?? '';
+    } else {
+      // 完全没有换行：整段都是潜在不完整行，本次不解析，
+      // 保留在 buffer，留给下次分片或 flush 解析，避免末行数据丢失
+      lines = [];
+    }
     for (const line of lines) {
       const trimmed: string = line.trimEnd();
       if (trimmed === '') {
@@ -47,10 +55,20 @@ export class SseParser {
     return events;
   }
 
-  // 流结束时调用，flush 残留 buffer 中最后一个事件（若有）。
+  // 流结束时调用：buffer 中可能残留最后一行（无换行结尾）。
+  // 将其作为完整行解析后再补出，避免丢失末行数据。
   flush(): SseEvent[] {
     const events: SseEvent[] = [];
-    if (this.buffer.length > 0 && this.currentData.length > 0) {
+    if (this.buffer.length > 0) {
+      const trimmed: string = this.buffer.trimEnd();
+      if (trimmed.startsWith('data:')) {
+        const content: string = trimmed.slice(5).trimStart();
+        this.currentData += (this.currentData.length > 0 ? '\n' : '') + content;
+      } else if (trimmed.startsWith('event:')) {
+        this.currentEvent = trimmed.slice(6).trim();
+      }
+    }
+    if (this.currentData.length > 0) {
       events.push({ data: this.currentData, event: this.currentEvent });
     }
     this.buffer = '';

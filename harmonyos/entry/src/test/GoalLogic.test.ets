@@ -9,10 +9,12 @@ import {
   capsuleHealthColor,
   formatDueDays,
   goalStatusText,
+  milestoneColor,
+  milestoneLabel,
   HEALTH_COLORS,
   HEALTH_RED_ACCENT
 } from '../main/ets/utils/goalLogic';
-import { Goal } from '../main/ets/models';
+import { Goal, MilestoneStatus } from '../main/ets/models';
 
 // 构造最小 Goal 用于 goalStatusText 测试（必填字段齐全，可选字段按需覆盖）
 // ⚠️ ArkTS 禁止对象 spread（arkts-no-spread），用 ?? 逐字段合并；
@@ -88,6 +90,40 @@ export default function goalLogicTest() {
     it('goalStatusText_others_progress_percent', DEFAULT, () => {
       expect(goalStatusText(makeGoal({ title: '读书', progress: 30 })))
         .assertEqual('「读书」进度 30%');
+    });
+  });
+
+  describe('milestoneColor', () => {
+    // 已完成 → 健康绿
+    it('milestoneColor_done_returns_green', DEFAULT, () => {
+      expect(milestoneColor('done')).assertEqual('#57A64B');
+    });
+    // 进行中 → 蓝
+    it('milestoneColor_active_returns_blue', DEFAULT, () => {
+      expect(milestoneColor('active')).assertEqual('#2F6FE4');
+    });
+    // 已停滞 → 红
+    it('milestoneColor_paused_returns_red', DEFAULT, () => {
+      expect(milestoneColor('paused')).assertEqual('#E0443E');
+    });
+    // 未开始 → 灰
+    it('milestoneColor_todo_returns_gray', DEFAULT, () => {
+      expect(milestoneColor('todo')).assertEqual('#C7C7CC');
+    });
+  });
+
+  describe('milestoneLabel', () => {
+    it('milestoneLabel_done', DEFAULT, () => {
+      expect(milestoneLabel('done')).assertEqual('已完成');
+    });
+    it('milestoneLabel_active', DEFAULT, () => {
+      expect(milestoneLabel('active')).assertEqual('进行中');
+    });
+    it('milestoneLabel_paused', DEFAULT, () => {
+      expect(milestoneLabel('paused')).assertEqual('已停滞');
+    });
+    it('milestoneLabel_todo', DEFAULT, () => {
+      expect(milestoneLabel('todo')).assertEqual('未开始');
     });
   });
 }

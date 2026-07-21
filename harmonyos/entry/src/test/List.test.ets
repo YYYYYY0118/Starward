@@ -4,8 +4,14 @@
 // ⚠️ 维护约定：每新增一个 *.test.ets 用例，必须在此 import 并加入 testsuite() 调用，否则不会被运行。
 import goalLogicTest from './GoalLogic.test';
 import goalRepositoryTest from './GoalRepository.test';
+import weeklyReportTest from './WeeklyReport.test';
+import goalModelTest from './GoalModel.test';
+import themeTokensTest from './ThemeTokens.test';
 
 export default function testsuite() {
   goalLogicTest();
   goalRepositoryTest();
+  weeklyReportTest();
+  goalModelTest();
+  themeTokensTest();
 }

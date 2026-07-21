@@ -15,11 +15,19 @@ from typing import Dict, List, Optional
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
+from app.core.db import get_db
 from app.models import User
 from app.services.llm import get_provider
-from app.capabilities import CapabilityOrchestrator, CapabilityContext, CapabilityResult, DeviationOut
+from app.capabilities import (
+    CapabilityOrchestrator,
+    CapabilityContext,
+    CapabilityResult,
+    DeviationOut,
+    WeeklyReportResponse,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -249,3 +257,148 @@ async def get_deviations(current_user: User = Depends(get_current_user)):
         )
         for a in actions
     ]
+
+
+@router.post("/weekly-review", response_model=WeeklyReportResponse)
+async def generate_weekly_report(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """F2 每周深检视（#56 突破 A1）：触发 weekly_review 能力生成周报并落库 WeeklyReport。
+
+    - 正常：weekly_review（LLM，USER_INITIATED）产出结构化周报，落库。
+    - 降级：LLM 不可用/无产出时，基于目标进度均值 + 偏离数合成简化周报落库（不造数）。
+    - 同一 week_start 重复触发则更新既有报告，避免每周堆积多份。
+    - db 经 Depends(get_db) 注入，与 conftest override 一致，保证测试隔离。
+    """
+    from datetime import date, timedelta
+
+    from sqlalchemy import select
+
+    from app.models import Goal as GoalModel, WeeklyReport
+
+    uid = current_user.id
+    goals = (
+        await db.execute(
+            select(GoalModel).where(
+                GoalModel.user_id == uid, GoalModel.archived.is_(False)
+            )
+        )
+    ).scalars().all()
+    goal_titles = [g.title for g in goals]
+    ctx = CapabilityContext(user_id=uid, goal_titles=goal_titles)
+    orch = CapabilityOrchestrator()
+    result = await orch.run(trigger="USER_INITIATED", content="", history=[], ctx=ctx)
+
+    if result.weekly_reports:
+        wr = result.weekly_reports[0]
+        completion_rate = wr.completion_rate
+        summary = wr.summary
+        gaps = wr.gaps
+        plan = wr.next_week_plan
+    else:
+        # 降级：基于真实目标数据合成（不造数）。复用 deviation_detect 规则拿偏离数。
+        avg = round(sum(g.progress for g in goals) / len(goals)) if goals else 0
+        dev_n = 0
+        try:
+            dev_n = len(await orch.run_compute("SCHEDULED", ctx))
+        except Exception:
+            dev_n = 0
+        completion_rate = float(avg)
+        summary = (
+            f"本周共 {len(goals)} 项目标，平均完成率约 {avg}%。"
+            + ("整体在推进。" if dev_n == 0 else f"其中 {dev_n} 项出现偏离，需关注。")
+        )
+        gaps = f"本周检测到 {dev_n} 项偏离（滞后/停滞/饥饿）。" if dev_n else ""
+        plan = (
+            "回顾偏离目标并拆小步行动；无偏离则保持节奏继续推进。"
+            if dev_n
+            else "保持当前节奏，继续推进各目标。"
+        )
+
+    # 落库：同一 week_start 更新既有，避免堆积。
+    today = date.today()
+    week_start = today - timedelta(days=today.weekday())
+    existing = (
+        await db.execute(
+            select(WeeklyReport).where(
+                WeeklyReport.user_id == uid, WeeklyReport.week_start == week_start
+            )
+        )
+    ).scalars().first()
+    if existing:
+        existing.completion_rate = completion_rate
+        existing.summary = summary
+        existing.gaps = gaps
+        existing.next_week_plan = plan
+        rep = existing
+    else:
+        rep = WeeklyReport(
+            user_id=uid,
+            week_start=week_start,
+            completion_rate=completion_rate,
+            summary=summary,
+            gaps=gaps,
+            next_week_plan=plan,
+        )
+        db.add(rep)
+    await db.commit()
+    await db.refresh(rep)
+
+    return WeeklyReportResponse(
+        id=rep.id,
+        week_start=rep.week_start.isoformat(),
+        completion_rate=rep.completion_rate,
+        summary=rep.summary,
+        gaps=rep.gaps,
+        next_week_plan=rep.next_week_plan,
+        created_at=rep.created_at.isoformat() if rep.created_at else "",
+    )
+
+
+@router.get("/weekly-report", response_model=WeeklyReportResponse | None)
+async def get_weekly_report(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """取最近一份周报（本周优先，否则最新一份）；无则返回 null。"""
+    from datetime import date, timedelta
+
+    from sqlalchemy import select
+
+    from app.models import WeeklyReport
+
+    uid = current_user.id
+    try:
+        today = date.today()
+        week_start = today - timedelta(days=today.weekday())
+        rep = (
+            await db.execute(
+                select(WeeklyReport).where(
+                    WeeklyReport.user_id == uid, WeeklyReport.week_start == week_start
+                )
+            )
+        ).scalars().first()
+        if rep is None:
+            rep = (
+                await db.execute(
+                    select(WeeklyReport)
+                    .where(WeeklyReport.user_id == uid)
+                    .order_by(WeeklyReport.week_start.desc())
+                )
+            ).scalars().first()
+    except Exception:
+        logger.exception("weekly report fetch failed")
+        return None
+
+    if rep is None:
+        return None
+    return WeeklyReportResponse(
+        id=rep.id,
+        week_start=rep.week_start.isoformat(),
+        completion_rate=rep.completion_rate,
+        summary=rep.summary,
+        gaps=rep.gaps,
+        next_week_plan=rep.next_week_plan,
+        created_at=rep.created_at.isoformat() if rep.created_at else "",
+    )

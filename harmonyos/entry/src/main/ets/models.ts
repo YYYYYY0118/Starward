@@ -62,6 +62,29 @@ export interface AlertItem {
   level: Health;           // 预警等级复用健康色
 }
 
+// 防偏离引擎产出（B 引擎 /api/chat/deviations；规则引擎不调 LLM，已落 Alert 去重）
+// type 对齐后端 deviation_type；severity 对齐后端 severity。
+export type DeviationType = 'lag' | 'stagnant' | 'starving' | 'silent';
+export type DeviationSeverity = 'low' | 'mid' | 'high';
+export interface Deviation {
+  goalId: string;            // 注意：后端 goal_id 为 int，前端统一收口为 string 以对齐 Goal.id
+  type: DeviationType;
+  severity: DeviationSeverity;
+  message: string;
+}
+
+// 周报（F9 /api/chat/weekly-report 取最新 与 /api/chat/weekly-review 生成落库；快照语义：截至本周一的目标状态汇总）
+// 字段与后端 WeeklyReportResponse 的 camelCase 完全一致，故可直接断言。
+export interface WeeklyReport {
+  id: string;                 // 后端经 BaseSchema 序列化为字符串
+  weekStart: string;          // 本周一 ISO 日期（YYYY-MM-DD）
+  completionRate: number;     // 平均完成率 0-100
+  summary: string;            // 本周进展概述
+  gaps: string;               // 待补缺口
+  nextWeekPlan: string;       // 本周计划
+  createdAt: string;          // 生成时间 ISO
+}
+
 // 对话消息：文本 / 拆解草案 / 分支出口 / 目标确认卡 / 删除确认卡
 export type ChatKind = 'text' | 'draft' | 'branches' | 'goal_draft' | 'goal_delete';
 

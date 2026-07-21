@@ -3,7 +3,11 @@ import { ChatPage } from './ChatPage';
 import { SettingsPage } from './SettingsPage';
 import { themeTokens, uiTokens } from '../theme';
 import { applySystemBarProperties } from '../utils/systemBar';
-import { goalRepository } from '../data/GoalRepository';
+import { goalRepository, mondayOfThisWeekIso } from '../data/GoalRepository';
+import { shouldPopupWeeklyReport } from '../utils/weeklyReportLogic';
+import { WeeklyReport } from '../models';
+import { WeeklyReportSheet } from '../components/WeeklyReportSheet';
+import { BottomSheet } from '../components/BottomSheet';
 import { window } from '@kit.ArkUI';
 
 @Entry
@@ -12,6 +16,12 @@ struct Index {
   @State currentTab: number = 0;
   @State private ready: boolean = false;
   @State private loadError: string = '';
+  @State private showWeeklySheet: boolean = false;
+  @State private weeklyReport: WeeklyReport | null = null;
+  // 测试钩子：Instrument UI 测试置 AppStorage.weeklyForceMonday=true 强制"周一"，
+  // 使周报弹出判定在任意一天也可触发（@Watch 在值变化后重跑 maybeShowWeeklyReport）。生产默认 false，行为不变。
+  @StorageLink('weeklyForceMonday') @Watch('onForceMonday')
+  private forceMonday: boolean = false;
   @StorageLink('theme')
   @Watch('onThemeChange')
   theme: string = 'liquid';
@@ -34,14 +44,49 @@ struct Index {
     applySystemBarProperties(this.mainWin, this.theme);
   }
 
+  // 测试钩子回调：强制周一时重跑触发逻辑（见 forceMonday 字段注释）
+  private onForceMonday(): void {
+    this.maybeShowWeeklyReport();
+  }
+
   // 启动门控：先登录拿 token，再拉真实看板；完成后才放行三 Tab 页面的首次渲染
   // （三页面在 build 时同步读 goalRepository，必须先有数据再挂载，否则首屏空白）。
   private async loadData(): Promise<void> {
     try {
       await goalRepository.bootstrap();
       this.ready = true;
+      this.maybeShowWeeklyReport();
     } catch (e) {
       this.loadError = (e instanceof Error) ? e.message : String(e);
+    }
+  }
+
+  // 周报 F9：每周一首次进入 → 取最新周报，本周已有则不弹；否则周一当天 POST 生成并弹卡片。
+  // 防重复依赖后端同周 upsert（本周已有周报即视为已弹），不碰本地 preferences 异步状态。
+  // 判定逻辑抽到 weeklyReportLogic.shouldPopupWeeklyReport（纯函数，便于单测），本方法只保留副作用。
+  private async maybeShowWeeklyReport(): Promise<void> {
+    if (this.showWeeklySheet) {
+      return; // 已弹出则不重复生成
+    }
+    try {
+      const existing: WeeklyReport | null = await goalRepository.fetchWeeklyReport();
+      const shouldShow: boolean = shouldPopupWeeklyReport({
+        dayOfWeek: this.forceMonday ? 1 : new Date().getDay(),
+        thisMonday: mondayOfThisWeekIso(),
+        existingWeekStart: existing !== null ? existing.weekStart : null,
+        goalCount: goalRepository.getGoals().length,
+        forceShow: this.forceMonday
+      });
+      if (!shouldShow) {
+        return;
+      }
+      const wr: WeeklyReport | null = await goalRepository.generateWeeklyReport();
+      if (wr !== null) {
+        this.weeklyReport = wr;
+        this.showWeeklySheet = true;
+      }
+    } catch (_e) {
+      // 周报为增强信息，失败不影响主流程
     }
   }
 
@@ -156,6 +201,18 @@ struct Index {
       .padding({ bottom: uiTokens.tabBarLift })
       .width('100%')
       .height('100%')
+
+      // 周报 F9：每周一首开弹出的半屏交互卡片（BottomSheet 内置遮罩 + 开关）
+      BottomSheet({ show: $showWeeklySheet }) {
+        WeeklyReportSheet({
+          report: this.weeklyReport,
+          show: $showWeeklySheet,
+          onViewStarMap: () => {
+            this.showWeeklySheet = false;
+            this.currentTab = 1;
+          }
+        })
+      }
     }
   }
 }

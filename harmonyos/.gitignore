@@ -6,3 +6,4 @@ oh_modules/
 *.hap
 *.app
 .idea/
+.test/

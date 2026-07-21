@@ -51,3 +51,29 @@ def test_delete_goal_parse():
 def test_delete_goal_no_call_returns_none():
     cap = get_capability("delete_goal")
     assert cap.parse({"tool_calls": []}) is None
+
+
+def test_weekly_review_registered_and_user_initiated():
+    cap = get_capability("weekly_review")
+    assert cap is not None
+    assert cap.trigger == "USER_INITIATED"
+    assert cap.is_llm is True  # 突破 A1 的 LLM 能力，可落库
+
+
+def test_weekly_review_parse_full():
+    cap = get_capability("weekly_review")
+    parsed = cap.parse(
+        _fc(
+            "weekly_review",
+            '{"completion_rate": 75, "summary": "本周稳步推进", '
+            '"gaps": "", "next_week_plan": "继续推进各目标"}',
+        )
+    )
+    assert parsed["completion_rate"] == 75
+    assert parsed["summary"] == "本周稳步推进"
+    assert parsed["next_week_plan"] == "继续推进各目标"
+
+
+def test_weekly_review_no_call_returns_none():
+    cap = get_capability("weekly_review")
+    assert cap.parse({"tool_calls": []}) is None

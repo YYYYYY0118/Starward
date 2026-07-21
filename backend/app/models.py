@@ -9,6 +9,7 @@
 - Witness   见证人
 - ChatLog   对话消息日志（文本/草案/分支）
 - Checkin   打卡历史（连续之光/星尘累计）
+- WeeklyReport 周报（F2 每周深检视；突破 A1 契约，LLM 产出可直接落库）
 
 JSON 字段统一用 SQLAlchemy.JSON，兼容 sqlite 与 postgresql。
 """
@@ -138,3 +139,29 @@ class Checkin(Base):
     check_date: Mapped[date] = mapped_column(Date, default=date.today)
     status: Mapped[str] = mapped_column(String(16), default="none")  # none|done|partial|skipped
     note: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+
+class WeeklyReport(Base):
+    """周报（F2 每周深检视；突破 A1 契约的首个落库型 LLM 能力产出）。
+
+    - 由 weekly_review 能力在 USER_INITIATED（用户主动触发，如周末首次打开）时生成，
+      经端点落库本表（A1 原契约下 LLM 产出只进内存 CapabilityResult 不落库；周报属
+      用户主动发起、可回溯查阅的周期性总结，故允许直接落库）。
+    - completion_rate：本周完成率（0-100），来自 LLM 评估或降级时目标均值。
+    - summary/gaps/next_week_plan：周报文本主体（完成率/差距/下周计划）。
+    - 投入趋势（investment_trend）因 Q8 无数据源暂不建字段，前端以隐藏取代造数。
+    - week_start：本周一日期，用于唯一定位某周报告、避免重复生成。
+    """
+
+    __tablename__ = "weekly_reports"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id"), nullable=True, index=True
+    )
+    week_start: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    completion_rate: Mapped[float] = mapped_column(default=0.0)  # 0-100
+    summary: Mapped[str] = mapped_column(Text, default="")
+    gaps: Mapped[str] = mapped_column(Text, default="")
+    next_week_plan: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
