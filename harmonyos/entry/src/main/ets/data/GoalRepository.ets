@@ -25,7 +25,7 @@ import { ensureAuthToken } from './auth';
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 
-const PREF_NAME: string = 'goalkeeper';
+const PREF_NAME: string = 'starward';
 
 // 订阅回调：仓库数据变更时通知监听方（驱动 UI 刷新）
 export type RepositoryListener = () => void;

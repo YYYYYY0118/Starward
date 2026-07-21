@@ -8,6 +8,12 @@
     "deliveryWithInstall": true,
     "installationFree": false,
     "pages": "$profile:main_pages",
+    "metadata": [
+      {
+        "name": "client_id",
+        "value": "6917611525006948349"
+      }
+    ],
     "requestPermissions": [
       {
         "name": "ohos.permission.INTERNET"

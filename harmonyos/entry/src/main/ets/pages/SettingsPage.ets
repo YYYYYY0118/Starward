@@ -8,10 +8,15 @@ import { goalRepository } from '../data/GoalRepository';
 import { Goal } from '../models';
 import { AppCard } from '../components/AppCard';
 import { EntryRow } from '../components/EntryRow';
+import { logout } from '../data/auth';
 import { promptAction, window } from '@kit.ArkUI';
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { getStatusBarHeight } from '../utils/systemBar';
+
+// 头像：一颗星星（与吉祥物一致的品牌金色，纯展示固定昵称头像）
+const STAR_AVATAR_PATH: string =
+  'M12 2 L15.09 8.26 L22 9.27 L17 14.14 L18.18 21.02 L12 17.77 L5.82 21.02 L7 14.14 L2 9.27 L8.91 8.26 Z';
 
 @Component
 export struct SettingsPage {
@@ -22,10 +27,18 @@ export struct SettingsPage {
   @StorageLink('starReminderTime')
   starReminderTime: string = '21:00';
   @State statusBarH: number = 0; // 顶部状态栏高度(vp)，全屏沉浸下用于把顶部标题下移到状态栏正下方
+  @State hwNickname: string = ''; // 华为账号昵称（登录后从授权响应保存，覆盖默认「摘星人」）
+  @State hwAvatar: string = '';   // 华为账号头像 URI（同上）
 
   aboutToAppear(): void {
     window.getLastWindow(getContext(this)).then((win: window.Window) => {
       this.statusBarH = getStatusBarHeight(win);
+    }).catch(() => {});
+    // 读取华为账号昵称/头像（若已登录），用于覆盖默认展示
+    const ctx: common.Context = getContext(this) as common.Context;
+    preferences.getPreferences(ctx, 'starward').then((pref: preferences.Preferences) => {
+      this.hwNickname = pref.getSync('hw_nickname', '') as string;
+      this.hwAvatar = pref.getSync('hw_avatar', '') as string;
     }).catch(() => {});
   }
 
@@ -58,7 +71,7 @@ export struct SettingsPage {
       Promise.all(tasks).then(() => {
         // 清空聊天记录
         const ctx: common.Context = getContext(this) as common.Context;
-        return preferences.getPreferences(ctx, 'goalkeeper');
+        return preferences.getPreferences(ctx, 'starward');
       }).then((pref: preferences.Preferences) => {
         pref.put('chat_messages', '[]');
         return pref.flush();
@@ -70,13 +83,28 @@ export struct SettingsPage {
     });
   }
 
-  @Builder
-  sectionHeader(title: string) {
-    Text(title)
-      .fontSize(15)
-      .fontWeight(FontWeight.Medium)
-      .fontColor(themeTokens(this.theme).textSecondary)
-      .alignSelf(ItemAlign.Start)
+  // 退出登录（方案 B：清本地 token + 取消华为授权 + 重置引导态）。
+  // 二次确认后调 auth.logout()，引导页重弹由 Index 监听 AppStorage 'needOnboarding' 完成。
+  logoutAccount(): void {
+    promptAction.showDialog({
+      title: '退出登录',
+      message: '将清除本地登录态，并解除本机与华为账号的授权（下次登录需重新授权）。',
+      buttons: [
+        { text: '取消', color: '#6B6B6B' },
+        { text: '退出', color: '#FF3B30' }
+      ]
+    }).then((result: promptAction.ShowDialogSuccessResponse) => {
+      if (result.index !== 1) {
+        return;
+      }
+      logout()
+        .then(() => {
+          promptAction.showToast({ message: '已退出登录' });
+        })
+        .catch(() => {
+          promptAction.showToast({ message: '退出失败，请重试' });
+        });
+    });
   }
 
   // AI 人设双胶囊按钮（左星标/右表情）
@@ -123,35 +151,22 @@ export struct SettingsPage {
       })
   }
 
-  // 外观主题网格卡片
+  // 外观主题色板（小圆点，选中显环形描边），单行紧凑
   @Builder
-  themeCard(label: string, key: string, dotColor: string) {
-    Row({ space: 10 }) {
+  themeSwatch(key: string, dotColor: string) {
+    Stack({ alignContent: Alignment.Center }) {
       Circle()
-        .width(16)
-        .height(16)
+        .width(34)
+        .height(34)
+        .fill(this.theme === key
+          ? (this.theme === 'dark' ? '#FFFFFF' : '#1C1C1E')
+          : Color.Transparent)
+      Circle()
+        .width(26)
+        .height(26)
         .fill(dotColor)
-      Text(label)
-        .fontSize(14)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(this.theme === key
-          ? (this.theme === 'dark' ? '#000000' : '#FFFFFF')
-          : themeTokens(this.theme).textPrimary)
-        .layoutWeight(1)
     }
-    .layoutWeight(1)
-      .padding({ left: 12, right: 12, top: 14, bottom: 14 })
-      .backgroundColor(this.theme === key
-        ? (this.theme === 'dark' ? '#FFFFFF' : '#1C1C1E')
-        : (this.theme === 'dark' ? 'rgba(255,255,255,0.12)' : '#F7F7F9'))
-      .border({
-        width: uiTokens.optionBorderWidth,
-        color: this.theme === key
-          ? (this.theme === 'dark' ? uiTokens.selectedBorderDark : uiTokens.selectedBorderLight)
-          : (this.theme === 'dark' ? uiTokens.optionBorderDark : uiTokens.optionBorderLight)
-      })
-      .borderRadius(uiTokens.optionRadius)
-      .onClick(() => {
+    .onClick(() => {
       this.theme = key;
     })
   }
@@ -159,54 +174,73 @@ export struct SettingsPage {
   build() {
     Scroll() {
       Column({ space: 16 }) {
-        // 头部：仅「我的」标题
-        Row() {
-          Text('我的')
-            .fontSize(22)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(themeTokens(this.theme).textPrimary)
+        // 头部：头像 + 昵称。未登录显示默认星星头像 + 「亲爱的摘星人」；
+        // 华为账号登录后用授权响应中的昵称/头像覆盖（本地偏好 hw_nickname/hw_avatar）。
+        Row({ space: 14 }) {
+          if (this.hwAvatar && this.hwAvatar.length > 0) {
+            Image(this.hwAvatar)
+              .width(56)
+              .height(56)
+              .borderRadius(28)
+              .objectFit(ImageFit.Cover)
+          } else {
+            Stack({ alignContent: Alignment.Center }) {
+              Circle()
+                .width(56)
+                .height(56)
+                .fill('#E7BE5E')
+              Path({ width: 30, height: 30, commands: STAR_AVATAR_PATH })
+                .fill('#FFF7E0')
+            }
+          }
+          Column({ space: 4 }) {
+            Text(this.hwNickname && this.hwNickname.length > 0 ? this.hwNickname : '亲爱的摘星人')
+              .fontSize(19)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(themeTokens(this.theme).textPrimary)
+            Text('摘星人')
+              .fontSize(12)
+              .fontColor(themeTokens(this.theme).textSecondary)
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
         }
         .width('100%')
-        .padding({ left: 16, right: 16, top: this.statusBarH })
+        .padding({ left: 16, right: 16, top: this.statusBarH, bottom: 4 })
         .alignItems(VerticalAlign.Center)
 
-        // AI 人设（F7）：左侧表情，右侧标题 + 双胶囊
+        // AI 人设（F7）：单行紧凑，左侧标题 + 右侧双胶囊
         AppCard() {
-        Column({ space: 12 }) {
-          Row({ space: 16 }) {
-            Text(this.persona === 'gentle' ? '😊' : '🧐')
-              .fontSize(44)
-            Column({ space: 8 }) {
-              Text('AI 人设 · 只影响话术')
-                .fontSize(14)
-                .fontColor(themeTokens(this.theme).textSecondary)
-              Row({ space: 8 }) {
-                this.personaButton('温和陪伴', 'gentle')
-                this.personaButton('严格教练', 'strict')
-              }
-            }
-            .layoutWeight(1)
-            .alignItems(HorizontalAlign.Start)
+          Row({ space: 10 }) {
+            Text('AI 人设')
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(themeTokens(this.theme).textPrimary)
+              .layoutWeight(1)
+              .alignSelf(ItemAlign.Center)
+            this.personaButton('温和陪伴', 'gentle')
+            this.personaButton('严格教练', 'strict')
           }
           .width('100%')
-        }
+          .alignItems(VerticalAlign.Center)
         }
 
-        // 主题材质（v2 四套，真实切换，2×2 网格）
+        // 外观主题（v2 四套，真实切换，单行色板）
         AppCard() {
-        Column({ space: 12 }) {
-          this.sectionHeader('外观主题')
           Row({ space: 12 }) {
-            this.themeCard('精致纸本', 'paper', '#F0E6D6')
-            this.themeCard('液态玻璃', 'liquid', '#E0F0FA')
+            Text('外观主题')
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(themeTokens(this.theme).textPrimary)
+              .layoutWeight(1)
+              .alignSelf(ItemAlign.Center)
+            this.themeSwatch('paper', '#F0E6D6')
+            this.themeSwatch('liquid', '#E0F0FA')
+            this.themeSwatch('warm', '#F5E6D3')
+            this.themeSwatch('dark', '#2A2A3E')
           }
           .width('100%')
-          Row({ space: 12 }) {
-            this.themeCard('暖调玻璃', 'warm', '#F5E6D3')
-            this.themeCard('暗黑', 'dark', '#2A2A3E')
-          }
-          .width('100%')
-        }
+          .alignItems(VerticalAlign.Center)
         }
 
         // 见证人（F10.2）：无数据态
@@ -288,6 +322,13 @@ export struct SettingsPage {
         Column({ space: 0 }) {
           EntryRow({ title: '清空会话与目标', onClickRow: () => this.clearAllData() })
         }
+        }
+
+        // 退出登录（方案 B：清本地 + 取消华为授权；红色醒目）
+        AppCard({ pad: 0 }) {
+          Column({ space: 0 }) {
+            EntryRow({ title: '退出登录', titleColor: '#FF3B30', onClickRow: () => this.logoutAccount() })
+          }
         }
       }
       .width('100%')

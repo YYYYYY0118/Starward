@@ -5,7 +5,7 @@ import { goalRepository, setMockMode } from '../data/GoalRepository';
 import { applySystemBarProperties } from '../utils/systemBar';
 
 const DOMAIN: number = 0x0000;
-const TAG: string = 'GoalKeeper';
+const TAG: string = 'Starward';
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {

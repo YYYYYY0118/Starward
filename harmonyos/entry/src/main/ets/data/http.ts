@@ -69,10 +69,31 @@ function extractErrorMessage(body: object): string {
   return '请求失败';
 }
 
+// 401 处理器：由鉴权层（auth.ts）注册。收到 401 时清掉失效 token 并回到入口页重登，
+// 不再静默游客重登（避免身份错乱）。处理器返回 Promise<void>，处理完即视为已失效。
+// 用注册式解耦，避免 http.ts 反向依赖 auth.ts 形成循环 import。
+type UnauthorizedHandler = () => Promise<void>;
+let unauthorizedHandler: UnauthorizedHandler | undefined = undefined;
+
+export function setUnauthorizedHandler(fn: UnauthorizedHandler): void {
+  unauthorizedHandler = fn;
+}
+
 // 核心请求方法。body 为 undefined 时不带请求体（GET 等）。
 // T 约束为 object，使 `parsed as T` 合法（基类 object 断言到子类型 object）。
 // timeout 为可选读取超时（ms），默认 10s；AI 对话等慢接口可传更大值（如 60000）。
 export function request<T extends object>(method: http.RequestMethod, path: string, body?: object, timeout?: number): Promise<T> {
+  return doRequest<T>(method, path, body, timeout, false);
+}
+
+// 内部实现：相比 request 多一个 __retried 标记，防止 401 重登录失败后无限循环。
+function doRequest<T extends object>(
+  method: http.RequestMethod,
+  path: string,
+  body: object | undefined,
+  timeout: number | undefined,
+  retried: boolean
+): Promise<T> {
   const url: string = API_BASE_URL + path;
   const headers: Record<string, string> = {
     'Content-Type': 'application/json'
@@ -112,6 +133,18 @@ export function request<T extends object>(method: http.RequestMethod, path: stri
           return;
         }
         if (status < 200 || status >= 300) {
+          // 401 且尚未处理：触发会话过期流程（清失效 token + 回入口页重登），
+          // 不再静默游客重登（避免身份错乱）。处理完成后直接 reject，由用户重新登录。
+          if (status === 401 && !retried && unauthorizedHandler !== undefined) {
+            unauthorizedHandler()
+              .then(() => {
+                reject(new ApiError(401, '登录已失效，请重新登录'));
+              })
+              .catch((err: Error) => {
+                reject(new ApiError(401, '登录已失效: ' + err.message));
+              });
+            return;
+          }
           reject(new ApiError(status, extractErrorMessage(parsed)));
           return;
         }

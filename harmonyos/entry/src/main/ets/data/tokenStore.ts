@@ -2,7 +2,7 @@
 // 独立成模块，解耦 http（读 token 注入 header）与 auth（登录写 token）的循环依赖。
 import { preferences } from '@kit.ArkData';
 
-const PREF_NAME: string = 'goalkeeper';
+const PREF_NAME: string = 'starward';
 const KEY_TOKEN: string = 'auth_token';
 
 // 内存缓存：同步可读，避免每次请求都走异步 preferences。

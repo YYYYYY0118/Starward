@@ -4,7 +4,7 @@ import { themeTokens, uiTokens } from '../theme';
 import { healthColor, capsuleHealthColor, goalStatusText, formatDueDays, SUCCESS_GREEN } from '../utils/goalLogic';
 import { goalRepository, RepoSnapshot, EMPTY_REPO_SNAPSHOT } from '../data/GoalRepository';
 import { getApiBaseUrl, post } from '../data/http';
-import { ensureAuthToken, refreshAuthToken } from '../data/auth';
+import { ensureAuthToken, onSessionExpired } from '../data/auth';
 import { http } from '@kit.NetworkKit';
 import { SseParser, SseEvent } from '../utils/SseParser';
 import { promptAction } from '@kit.ArkUI';
@@ -119,7 +119,7 @@ export struct ChatPage {
     // ⑨ 数据经 @StorageLink('repoSnapshot') 响应式驱动（goals + todayStatusVersion），无需手动 subscribe
     // P2.1：加载持久化的聊天记录（切 Tab/重进不丢）
     const ctx: common.Context = getContext(this) as common.Context;
-    preferences.getPreferences(ctx, 'goalkeeper')
+    preferences.getPreferences(ctx, 'starward')
       .then((pref: preferences.Preferences) => {
         this.chatPref = pref;
         const raw: string = pref.getSync('chat_messages', '[]') as string;
@@ -1368,23 +1368,16 @@ export struct ChatPage {
         this.retryUserText = userText;
         this.retryId = aiId;
       } else if (attempt === 0) {
-        // 未收到任何数据 → 尝试 token 刷新后重试一次
-        refreshAuthToken().then((newToken: string): void => {
-          if (idx >= 0) {
-            this.messages[idx] = { id: aiId, role: 'ai', kind: 'text', text: '正在思考…' };
-            this.messages = [...this.messages];
-          }
-          this.streamOnce(userText, aiId, newToken, 1);
-        }).catch((): void => {
-          if (idx >= 0) {
-            this.messages.splice(idx, 1, {
-              id: aiId + '_r', role: 'ai', kind: 'text',
-              text: '[AI 暂时无法回复] 登录失效，请重启应用',
-            });
-            this.messages = [...this.messages];
-            this.saveMessages();
-          }
-        });
+        // 未收到任何数据 → 会话过期，触发重登流程（清 token + 回入口页），不再静默游客降级
+        onSessionExpired();
+        if (idx >= 0) {
+          this.messages.splice(idx, 1, {
+            id: aiId + '_r', role: 'ai', kind: 'text',
+            text: '[AI 暂时无法回复] 登录已失效，请重新登录',
+          });
+          this.messages = [...this.messages];
+          this.saveMessages();
+        }
       } else {
         // 已重试过仍然失败 → 显示错误
         if (idx >= 0) {

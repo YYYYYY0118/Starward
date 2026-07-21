@@ -11,6 +11,7 @@ export struct EntryRow {
   @Prop subtitle: string = '';
   @Prop rightText: string = '';
   @Prop showArrow: boolean = true;
+  @Prop titleColor: string = '';
   onClickRow?: () => void;
 
   build() {
@@ -18,7 +19,7 @@ export struct EntryRow {
       Column({ space: 2 }) {
         Text(this.title)
           .fontSize(15)
-          .fontColor(themeTokens(this.theme).textPrimary)
+          .fontColor(this.titleColor !== '' ? this.titleColor : themeTokens(this.theme).textPrimary)
         if (this.subtitle !== '') {
           Text(this.subtitle)
             .fontSize(12)

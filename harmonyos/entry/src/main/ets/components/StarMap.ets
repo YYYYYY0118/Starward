@@ -3,7 +3,7 @@
 // 组件自包含：经 @StorageLink('repoSnapshot') 读目标快照，不依赖外部传参，与页面解耦。
 // 星空卡背景恒为深色（跨主题固定），故内部配色硬编码视为该组件专属视觉，不在主题令牌体系内。
 
-import { Goal } from '../models';
+import { Goal, Deviation } from '../models';
 import { RepoSnapshot, EMPTY_REPO_SNAPSHOT } from '../data/GoalRepository';
 import { healthColor } from '../utils/goalLogic';
 import { uiTokens } from '../theme';
@@ -145,6 +145,9 @@ export struct StarMap {
       const nx = cx + rr * Math.cos(phi);
       const ny = cy + rr * Math.sin(phi);
       const color = healthColor(g.health);
+      // F6 亮度联动：偏离目标对应星体变暗（alpha 降至约 33%），并加红色警示外环
+      const deviating: boolean = this.snapshot.deviations.some((d: Deviation): boolean => d.goalId === g.id);
+      const nodeColor: string = deviating ? color + '55' : color;
 
       ctx.beginPath();
       ctx.arc(nx, ny, ringR, 0, 2 * Math.PI);
@@ -155,22 +158,30 @@ export struct StarMap {
       const progressAngle = -Math.PI / 2 + (2 * Math.PI * (g.progress / 100));
       ctx.beginPath();
       ctx.arc(nx, ny, ringR, -Math.PI / 2, progressAngle);
-      ctx.strokeStyle = color;
+      ctx.strokeStyle = nodeColor;
       ctx.lineWidth = Math.max(2, ringR * 0.3);
       ctx.stroke();
 
       ctx.beginPath();
       ctx.arc(nx, ny, ringR * 0.25, 0, 2 * Math.PI);
-      ctx.fillStyle = color;
+      ctx.fillStyle = nodeColor;
       ctx.fill();
 
+      if (deviating) {
+        ctx.beginPath();
+        ctx.arc(nx, ny, ringR + 2, 0, 2 * Math.PI);
+        ctx.strokeStyle = 'rgba(255,107,107,0.9)';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+
       const t: string = g.title.length > labelMax ? g.title.slice(0, labelMax) + '…' : g.title;
-      ctx.fillStyle = '#FFFFFF';
+      ctx.fillStyle = deviating ? 'rgba(255,255,255,0.45)' : '#FFFFFF';
       ctx.font = `${titleFont}px sans-serif`;
       ctx.textAlign = 'center';
       ctx.fillText(t, nx, ny + ringR + 10);
 
-      ctx.fillStyle = '#E8D49E';
+      ctx.fillStyle = deviating ? 'rgba(232,212,158,0.5)' : '#E8D49E';
       ctx.font = `${statusFont}px sans-serif`;
       const statusText: string = g.health === 'red' ? `${g.progress}% · 停滞` : `${g.progress}%`;
       ctx.fillText(statusText, nx, ny + ringR + 10 + titleFont * 0.8);
