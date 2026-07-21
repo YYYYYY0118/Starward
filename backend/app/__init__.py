@@ -1,1 +1,1 @@
-"""GoalKeeper 后端应用包。"""
+"""Starward 后端应用包。"""

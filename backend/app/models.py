@@ -40,6 +40,28 @@ class User(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     device_id: Mapped[str] = mapped_column(String(128), unique=True, index=True)
     reminder_options: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # 账号体系（F11）：第三方登录绑定字段，均 nullable。游客路径仅 device_id 即可登录。
+    union_id: Mapped[str | None] = mapped_column(
+        String(128), unique=True, index=True, nullable=True
+    )  # 华为 unionId（OAuth 授权码换得）
+    phone: Mapped[str | None] = mapped_column(
+        String(32), unique=True, index=True, nullable=True
+    )  # 手机号（短信验证码登录）
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class RevokedToken(Base):
+    """已吊销的 JWT（退出登录主动失效）。
+
+    仅存 jti + exp：吊销检查（deps.get_current_user）查 jti 是否在表内即可，
+    过期 token 的 jti 由定时清理（或查询时按 exp 过滤）回收，避免无限增长。
+    """
+
+    __tablename__ = "revoked_tokens"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    jti: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    exp: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
 
 

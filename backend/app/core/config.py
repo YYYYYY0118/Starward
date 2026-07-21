@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     )
 
     # 应用
-    PROJECT_NAME: str = "GoalKeeper API"
+    PROJECT_NAME: str = "Starward API"
     API_V1_PREFIX: str = "/api"
     # 运行环境：development（默认，挂载 dev 路由与 /db-check）/ production（移除开发辅助端点）
     ENVIRONMENT: str = "development"
@@ -46,6 +46,21 @@ class Settings(BaseSettings):
     # 默认开发态 localhost；生产须通过 .env 覆盖为真实前端域名，
     # 或显式置空（CORS_ORIGINS=）表示无需浏览器跨域。
     CORS_ORIGINS: str = "http://localhost:8000,http://127.0.0.1:8000"
+
+    # 账号体系（F11）：华为一键登录 + 短信验证码登录。
+    # 以下均为空字符串即「未配置」——后端进入 dev mock 模式（短信不发真实短信，
+    # 华为登录直接返回明确未配置错误），便于无外部凭证时也能联调账号链路。
+    HUAWEI_CLIENT_ID: str = ""
+    HUAWEI_CLIENT_SECRET: str = ""
+    # OAuth2 redirect_uri：Account Kit 标准登录授权码流程中，AGC 与后端换 token 必须一致。
+    # App 内登录不会实际回调该 URL，但华为 OAuth 服务器会校验字符串匹配。
+    HUAWEI_REDIRECT_URI: str = "https://com.starward.app/auth/callback"
+    HUAWEI_TOKEN_URL: str = "https://oauth-login.cloud.huawei.com/oauth2/v3/token"
+    SMS_API_KEY: str = ""
+    SMS_API_SECRET: str = ""
+    SMS_SIGN_NAME: str = ""
+    SMS_TEMPLATE_CODE: str = ""
+    SMS_ENDPOINT: str = ""
 
     @property
     def cors_origins(self) -> List[str]:

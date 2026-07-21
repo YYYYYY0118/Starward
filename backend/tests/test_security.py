@@ -25,6 +25,15 @@ def test_decode_invalid_token_raises():
         decode_token("not-a-valid-token")
 
 
+def test_token_has_jti():
+    """每个 token 应带唯一 jti，供退出登录主动吊销。"""
+    token = create_access_token(user_id=1, device_id="d1")
+    payload = decode_token(token)
+    assert "jti" in payload and payload["jti"]
+    # 不同 token 的 jti 不同
+    assert decode_token(create_access_token(user_id=1, device_id="d1"))["jti"] != payload["jti"]
+
+
 def test_production_rejects_default_secret():
     with pytest.raises(ValueError):
         Settings(

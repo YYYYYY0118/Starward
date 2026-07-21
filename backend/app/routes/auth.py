@@ -1,27 +1,71 @@
-"""鉴权路由：设备号登录换 token（最小 user，P0.4）。"""
-from typing import List, Optional
+"""鉴权路由：设备号 / 华为一键登录 / 手机号验证码登录换 token（F11 账号体系）。
 
-from fastapi import APIRouter, Depends
+- device-login：游客路径（最小 user，设备号换 JWT），对应入口页「先随便看看」。
+- huawei-login：后端用授权码换真实 union_id 建/绑账号（union_id 绝不由前端提供，防冒用）。
+- phone-send-code / phone-login：短信验证码登录（未配置短信商走 dev mock）。
+- logout：主动吊销当前 token（jti 写入 RevokedToken，旧 JWT 立即失效）。
+
+安全约定：
+- 建号统一走 _get_or_create_user，并发唯一冲突回滚重查，避免 race condition 500。
+- 生产环境（ENVIRONMENT=production）未配置真实短信商时，手机号登录端点 fail-fast 返回 503，
+  禁止把 dev mock 校验带上生产。
+- 短信验证码加内存级频率限制（60s/号），防爆破。
+"""
+import re
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Dict, List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import get_current_user
+from app.core.config import settings
 from app.core.db import get_db
-from app.core.security import create_access_token
-from app.models import User
+from app.core.huawei import (
+    HuaweiExchangeError,
+    HuaweiNotConfigured,
+    exchange_huawei_code,
+)
+from app.core.security import create_access_token, decode_token
+from app.core.sms import send_code, verify_code
+from app.models import RevokedToken, User
 from app.schemas import BaseSchema
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
+_PHONE_RE = re.compile(r"^1[3-9]\d{9}$")
+
+# 手机号验证码频率限制：phone -> 上次发送时间戳(monotonic)，内存级（多 worker 不共享，MVP 够用）。
+_phone_rate_limit: Dict[str, float] = {}
+_PHONE_RATE_WINDOW: float = 60.0
+
 
 class DeviceLoginRequest(BaseSchema):
-    device_id: str  # 请求体 camelCase(deviceId) -> 别名自动接收
-    reminder_options: Optional[List[str]] = None
+    deviceId: str
+    reminderOptions: Optional[List[str]] = None
+
+
+class HuaweiLoginRequest(BaseSchema):
+    authorizationCode: str
+    unionId: str  # 前端授权响应附带，仅作一致性校验；建号以后端换得的 union_id 为准
+
+
+class PhoneCodeRequest(BaseSchema):
+    phone: str
+
+
+class PhoneLoginRequest(BaseSchema):
+    phone: str
+    code: str
 
 
 class TokenResponse(BaseSchema):
-    access_token: str  # 响应体 camelCase(accessToken) 输出
-    token_type: str = "bearer"
+    accessToken: str
+    tokenType: str = "bearer"
 
 
 class UserSchema(BaseSchema):
@@ -30,21 +74,166 @@ class UserSchema(BaseSchema):
     reminder_options: Optional[List[str]] = None
 
 
+def _gen_device_id() -> str:
+    """生成唯一 device_id（华为/手机号新建用户时需要，保证非空唯一）。"""
+    return f"acct_{uuid.uuid4().hex}"
+
+
+def _is_valid_phone(phone: str) -> bool:
+    return bool(_PHONE_RE.match(phone or ""))
+
+
+def _issue_token(user: User, login_type: str) -> TokenResponse:
+    """统一签发 JWT，login_type 标记来源（device/huawei/phone）。"""
+    return TokenResponse(
+        accessToken=create_access_token(
+            user_id=user.id,
+            device_id=user.device_id,
+            login_type=login_type,
+        )
+    )
+
+
+async def _get_or_create_user(
+    db: AsyncSession, lookup: dict, create: Optional[dict] = None
+) -> User:
+    """按 lookup 查用户，存在则返回；不存在则尝试新建（用 create 字段）。
+
+    并发下双 insert 触发唯一冲突时回滚并重查一次，避免 500（race condition 防护）。
+    """
+    create = create or dict(lookup)
+    result = await db.execute(select(User).filter_by(**lookup))
+    user = result.scalar_one_or_none()
+    if user is not None:
+        return user
+    try:
+        user = User(**create)
+        db.add(user)
+        await db.commit()
+        await db.refresh(user)
+        return user
+    except IntegrityError:
+        await db.rollback()
+        result = await db.execute(select(User).filter_by(**lookup))
+        existing = result.scalar_one_or_none()
+        if existing is not None:
+            return existing
+        raise
+
+
 @router.post("/device-login", response_model=TokenResponse)
 async def device_login(body: DeviceLoginRequest, db: AsyncSession = Depends(get_db)):
-    """设备号登录：已存在则更新提醒选项，否则创建最小 user。返回 JWT。"""
-    result = await db.execute(select(User).where(User.device_id == body.device_id))
-    user = result.scalar_one_or_none()
-    if user is None:
-        user = User(device_id=body.device_id)
-        db.add(user)
-    if body.reminder_options is not None:
-        user.reminder_options = body.reminder_options
-    await db.commit()
-    await db.refresh(user)
+    """设备号登录（游客）：已存在则更新提醒选项，否则创建最小 user。返回 JWT。"""
+    user = await _get_or_create_user(db, {"device_id": body.deviceId}, {"device_id": body.deviceId})
+    if body.reminderOptions is not None:
+        user.reminderOptions = body.reminderOptions
+        await db.commit()
+        await db.refresh(user)
+    return _issue_token(user, "device")
 
-    token = create_access_token(user_id=user.id, device_id=user.device_id)
-    return TokenResponse(access_token=token)
+
+@router.post("/huawei-login", response_model=TokenResponse)
+async def huawei_login(body: HuaweiLoginRequest, db: AsyncSession = Depends(get_db)):
+    """华为登录：后端用授权码换真实 union_id 建/绑账号后返回 JWT。
+
+    安全：union_id 由后端解析华为 id_token 得到，绝不信任前端传入值（防冒用）。
+    body.unionId 仅作一致性校验（不一致视为前端异常，拒绝）。
+    """
+    try:
+        real_union = await exchange_huawei_code(body.authorizationCode)
+    except HuaweiNotConfigured as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    except HuaweiExchangeError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
+
+    if body.unionId and body.unionId != real_union:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="unionId 与授权凭证不一致",
+        )
+
+    user = await _get_or_create_user(
+        db,
+        lookup={"union_id": real_union},
+        create={"union_id": real_union, "device_id": _gen_device_id()},
+    )
+    return _issue_token(user, "huawei")
+
+
+@router.post("/phone-send-code", status_code=status.HTTP_200_OK)
+async def phone_send_code(body: PhoneCodeRequest):
+    """发送短信验证码（未配置短信商走 dev mock，验证码打印到服务端日志）。
+
+    频率限制：同一手机号 60s 内仅发一次（内存级防刷）。
+    生产环境未配置真实短信商 → 503 fail-fast，禁止 mock 登录带上生产。
+    """
+    if not _is_valid_phone(body.phone):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="手机号格式不正确")
+
+    now = time.monotonic()
+    last = _phone_rate_limit.get(body.phone)
+    if last is not None and now - last < _PHONE_RATE_WINDOW:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="验证码发送过于频繁，请稍后再试",
+        )
+    _phone_rate_limit[body.phone] = now
+
+    if settings.ENVIRONMENT == "production" and not settings.SMS_API_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="短信服务未配置，暂不支持手机号登录",
+        )
+
+    await send_code(body.phone)
+    return {"sent": True}
+
+
+@router.post("/phone-login", response_model=TokenResponse)
+async def phone_login(body: PhoneLoginRequest, db: AsyncSession = Depends(get_db)):
+    """手机号验证码登录：校验码后建/绑账号并返回 JWT。"""
+    if settings.ENVIRONMENT == "production" and not settings.SMS_API_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="短信服务未配置，暂不支持手机号登录",
+        )
+    if not _is_valid_phone(body.phone):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="手机号格式不正确")
+    if not await verify_code(body.phone, body.code):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="验证码错误或已过期")
+    user = await _get_or_create_user(
+        db,
+        lookup={"phone": body.phone},
+        create={"phone": body.phone, "device_id": _gen_device_id()},
+    )
+    return _issue_token(user, "phone")
+
+
+@router.post("/logout", status_code=status.HTTP_200_OK)
+async def logout(
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """退出登录：吊销当前 token（jti 写入 RevokedToken），旧 JWT 立即失效。"""
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        try:
+            payload = decode_token(auth[7:])
+            jti = payload.get("jti")
+            exp = payload.get("exp")
+            if jti:
+                db.add(
+                    RevokedToken(
+                        jti=jti,
+                        exp=datetime.fromtimestamp(exp, tz=timezone.utc) if exp else None,
+                    )
+                )
+                await db.commit()
+        except Exception:
+            # 解码失败（理论上不会，get_current_user 已校验）不影响登出结果
+            pass
+    return {"ok": True}
 
 
 @router.get("/me", response_model=UserSchema)

@@ -21,4 +21,6 @@ __pycache__/
 backend/logs/
 goalkeeper.db
 *.db
+*.db.bak*
 backend/.venv/
+backend/.env

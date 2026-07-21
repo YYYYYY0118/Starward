@@ -145,7 +145,7 @@ def get_capability(name: str) -> Optional[Capability]:
 # ——— extract_goal 能力 ———
 
 _EXTRACT_SYSTEM_PROMPT = (
-    "你是 GoalKeeper（目标守护）App 的目标抽取引擎。"
+    "你是 Starward（目标守护）App 的目标抽取引擎。"
     "你会收到一段用户与 AI 的对话。请判断对话中是否浮现了一个"
     "用户明确想要达成的具体目标。\n"
     "判定规则：\n"
@@ -241,7 +241,7 @@ register(
 # 破坏性操作：仅抽取意图与名称，真正删除由前端二次确认后调用 DELETE /api/goals/{id}。
 
 _DELETE_SYSTEM_PROMPT = (
-    "你是 GoalKeeper（目标守护）App 的删除意图识别引擎。"
+    "你是 Starward（目标守护）App 的删除意图识别引擎。"
     "你会收到一段对话，以及用户当前已存在目标的标题列表（goal_titles）。\n"
     "请判断用户是否明确表达了想【删除 / 去掉 / 移除 / 不要了】某个已存在目标。\n"
     "判定规则：\n"
@@ -331,7 +331,7 @@ register(
 # 工具内联定义（不 import tools.py），规避 app.services.llm 的模块级循环导入雷区。
 
 _DAILY_REVIEW_SYSTEM_PROMPT = (
-    "你是 GoalKeeper（目标守护）App 的日检视引擎。"
+    "你是 Starward（目标守护）App 的日检视引擎。"
     "你会收到一段用户与 AI 的对话。请判断用户是否在【描述今天的进展、状态或心情】。\n"
     "判定规则：\n"
     "1. 只有当用户明确谈及『今天做了什么 / 进展如何 / 现在的状态心情』时，才调用 daily_review 工具；"
@@ -419,7 +419,7 @@ register(
 # （改世界须前端二次确认，守住 A0 安全契约）。precondition=有目标才量化。
 
 _PROGRESS_QUANT_SYSTEM_PROMPT = (
-    "你是 GoalKeeper（目标守护）App 的进度量化引擎。"
+    "你是 Starward（目标守护）App 的进度量化引擎。"
     "你会收到一段对话，以及用户当前已存在目标的标题列表（goal_titles）。\n"
     "请判断对话中用户是否谈及某个【已存在目标】的推进情况，可据此评估其完成进度。\n"
     "判定规则：\n"
@@ -532,7 +532,7 @@ register(
 # 投入趋势（investment_trend）因 Q8 无数据源，本期不产出，避免造数。
 
 _WEEKLY_REVIEW_SYSTEM_PROMPT = (
-    "你是 GoalKeeper（目标守护）App 的每周深检视引擎。"
+    "你是 Starward（目标守护）App 的每周深检视引擎。"
     "你会收到用户本周的目标列表与进展摘要。请生成一份克制的周报。\n"
     "判定规则：\n"
     "1. completion_rate：综合各目标进度给出本周整体完成率整数（0-100），不虚高。\n"

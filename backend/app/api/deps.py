@@ -27,6 +27,21 @@ async def get_current_user(
         )
     payload = decode_token(creds.credentials)
     user_id = int(payload.get("sub"))
+    # 主动吊销检查（退出登录写入 RevokedToken）；旧 token 无 jti 时跳过（兼容升级前签发）。
+    jti = payload.get("jti")
+    if jti is not None:
+        from sqlalchemy import select
+
+        from app.models import RevokedToken
+
+        result = await db.execute(select(RevokedToken).where(RevokedToken.jti == jti))
+        revoked = result.scalar_one_or_none()
+        if revoked is not None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="凭证已失效，请重新登录",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
     user = await db.get(User, user_id)
     if user is None:
         raise HTTPException(

@@ -1,4 +1,4 @@
-"""GoalKeeper 后端入口。
+"""Starward 后端入口。
 
 P0.5：挂载 /api 完整数据路由（鉴权 + 看板 + goals/park/alerts/badges/reminder + dev），
 保留 /health 与 /db-check。
