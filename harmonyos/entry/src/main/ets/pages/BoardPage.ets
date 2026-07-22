@@ -16,7 +16,7 @@ import { getStatusBarHeight } from '../utils/systemBar';
 import { StarMap } from '../components/StarMap';
 import { LongGoalDetailSheet } from '../sheets/LongGoalDetailSheet';
 import { ShortGoalDetailSheet } from '../sheets/ShortGoalDetailSheet';
-import { healthColor, formatDueDays, ACCENT_WARN } from '../utils/goalLogic';
+import { healthColor, formatDueDays, ACCENT_WARN, computePlanProgress } from '../utils/goalLogic';
 import { window, promptAction } from '@kit.ArkUI';
 
 // 长期目标精简卡片副标题：当前里程碑 / 停滞提示 / 北极星指标兜底
@@ -143,8 +143,9 @@ export struct BoardPage {
           .width('100%')
           .padding({ left: 16, right: 16 })
 
-          if (this.snapshot.goals.length > 0) {
-          // 长期目标区
+          if (this.snapshot.goals.length > 0 || this.snapshot.parkItems.length > 0) {
+          // 长期目标区（无长期目标时整区隐藏）
+          if (this.snapshot.longCount > 0) {
           this.sectionTitle('长期目标', this.snapshot.longCount)
           Column({ space: uiTokens.listSpace }) {
             ForEach(this.snapshot.goals.filter((g: Goal) => g.type === 'long'), (g: Goal) => {
@@ -156,8 +157,10 @@ export struct BoardPage {
           }
           .width('100%')
           .padding({ left: 16, right: 16 })
+          }
 
-          // 短期冲刺区
+          // 短期冲刺区（无短期目标时整区隐藏）
+          if (this.snapshot.shortCount > 0) {
           this.sectionTitle('短期冲刺', this.snapshot.shortCount)
           Column({ space: uiTokens.listSpace }) {
             ForEach(this.snapshot.goals.filter((g: Goal) => g.type === 'short'), (g: Goal) => {
@@ -169,8 +172,10 @@ export struct BoardPage {
           }
           .width('100%')
           .padding({ left: 16, right: 16 })
+          }
 
-          // 候航区（可折叠，原停车场）
+          // 候航区（可折叠，原停车场）：无候航目标时整区隐藏
+          if (this.snapshot.parkItems.length > 0) {
           Column() {
             Column({ space: uiTokens.listSpace }) {
               // 标题行：标题 + 展开/收起
@@ -221,6 +226,7 @@ export struct BoardPage {
           .width('100%')
           .padding({ left: 16, right: 16 })
           }
+          }
         }
         .width('100%')
         .padding({ bottom: 24 })
@@ -267,6 +273,11 @@ struct LongGoalCard {
     return longCardSubtitle(this.goal);
   }
 
+  // 卡片进度：有计划树(kr/milestone/cadence)时用加权统一进度，否则回退 goal.progress
+  getProgress(): number {
+    return computePlanProgress(this.goal);
+  }
+
   build() {
     Column({ space: uiTokens.listSpace }) {
       Row() {
@@ -276,7 +287,7 @@ struct LongGoalCard {
           .fontColor(themeTokens(this.theme).textPrimary)
           .layoutWeight(1)
         Row({ space: 4 }) {
-          Text(`${this.goal.progress}%`)
+          Text(`${this.getProgress()}%`)
             .fontSize(18)
             .fontWeight(FontWeight.Medium)
             .fontColor(healthColor(this.goal.health))
@@ -291,7 +302,7 @@ struct LongGoalCard {
       // 进度条
       Row() {
         Row()
-          .width(`${this.goal.progress}%`)
+          .width(`${this.getProgress()}%`)
           .height('100%')
           .backgroundColor(healthColor(this.goal.health))
           .borderRadius(uiTokens.pillRadius)
@@ -348,6 +359,11 @@ struct ShortGoalCard {
     return shortCardSubtitle(this.goal);
   }
 
+  // 卡片进度：有计划树(kr/milestone/cadence)时用加权统一进度，否则回退 goal.progress
+  getProgress(): number {
+    return computePlanProgress(this.goal);
+  }
+
   build() {
     Column({ space: uiTokens.listSpace }) {
       // 标题 + D-day + 箭头
@@ -377,7 +393,7 @@ struct ShortGoalCard {
       // 进度条
       Row() {
         Row()
-          .width(`${this.goal.progress}%`)
+          .width(`${this.getProgress()}%`)
           .height('100%')
           .backgroundColor(healthColor(this.goal.health))
           .borderRadius(uiTokens.pillRadius)

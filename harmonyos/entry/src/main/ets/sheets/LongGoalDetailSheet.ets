@@ -1,8 +1,8 @@
 // 长期目标详情 Sheet（底部上拉弹窗）。由 BoardPage 配合 BottomSheet 使用，
 // 自身负责 70% 高度、顶部圆角与上滑过渡；关闭通过 @Link show 反写。
-import { Goal, Milestone, MilestoneStatus } from '../models';
+import { Goal, Milestone, MilestoneStatus, PlanItem } from '../models';
 import { themeTokens, uiTokens } from '../theme';
-import { milestoneColor, milestoneLabel, ACCENT_WARN, SUCCESS_GREEN, SUCCESS_BG } from '../utils/goalLogic';
+import { milestoneColor, milestoneLabel, ACCENT_WARN, SUCCESS_GREEN, SUCCESS_BG, planItemProgress, computePlanProgress } from '../utils/goalLogic';
 
 @Component
 export struct LongGoalDetailSheet {
@@ -15,6 +15,43 @@ export struct LongGoalDetailSheet {
     const ms = this.goal.milestones ?? [];
     const active = ms.find((m: Milestone) => m.status === 'active');
     return active ? active.title : '';
+  }
+
+  // 目标总进度：与 BoardPage 卡片同口径（优先加权计划树，无计划树回退 goal.progress）
+  overallProgress(): number {
+    return computePlanProgress(this.goal);
+  }
+
+  hasPlan(): boolean {
+    return this.goal.plan !== undefined && this.goal.plan.length > 0;
+  }
+
+  // 计划节点类型标签（量化 / 节奏 / 节点）
+  planKindTag(it: PlanItem): string {
+    switch (it.kind) {
+      case 'kr': return '量化';
+      case 'cadence': return '节奏';
+      default: return '节点';
+    }
+  }
+
+  // 计划节点副文案（按 kind 展示关键字段）
+  planSub(it: PlanItem): string {
+    switch (it.kind) {
+      case 'kr': {
+        const k = it.kr;
+        if (!k) { return ''; }
+        const u: string = k.unit ? k.unit : '';
+        return `${k.currentValue}${u} / ${k.targetValue}${u}（起 ${k.startValue}${u}）`;
+      }
+      case 'cadence': {
+        const c = it.cadence;
+        if (!c) { return ''; }
+        return `本周 ${c.doneThisWeek} / ${c.freqPerWeek} 次`;
+      }
+      default:
+        return it.done ? '已完成' : '未开始';
+    }
   }
 
   build() {
@@ -49,6 +86,36 @@ export struct LongGoalDetailSheet {
             .fontColor(themeTokens(this.theme).textPrimary)
             .alignSelf(ItemAlign.Start)
 
+          // 总进度（与 BoardPage 卡片同口径：加权计划树，无计划树回退 goal.progress）
+          Column({ space: 6 }) {
+            Row() {
+              Text('总进度')
+                .fontSize(12)
+                .fontColor(themeTokens(this.theme).textTertiary)
+              Text(`${this.overallProgress()}%`)
+                .fontSize(16)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(uiTokens.accentGold)
+                .layoutWeight(1)
+                .textAlign(TextAlign.End)
+            }
+            .width('100%')
+            // 进度条
+            Row() {
+              Row()
+                .width(`${this.overallProgress()}%`)
+                .height('100%')
+                .backgroundColor(uiTokens.accentGold)
+                .borderRadius(uiTokens.pillRadius)
+            }
+            .width('100%')
+            .height(6)
+            .backgroundColor(themeTokens(this.theme).bubbleAi)
+            .borderRadius(uiTokens.pillRadius)
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+
           // 北极星指标
           if (this.goal.polaris) {
             Column({ space: 6 }) {
@@ -65,8 +132,54 @@ export struct LongGoalDetailSheet {
             .alignItems(HorizontalAlign.Start)
           }
 
-          // 里程碑
-          if (this.goal.milestones && this.goal.milestones.length > 0) {
+          // 统一计划树（有则渲染；取代下方旧 milestones 展示）
+          if (this.hasPlan()) {
+            Column({ space: uiTokens.listSpace }) {
+              Text('计划')
+                .fontSize(12)
+                .fontColor(themeTokens(this.theme).textTertiary)
+                .alignSelf(ItemAlign.Start)
+              ForEach(this.goal.plan ?? [], (it: PlanItem, idx: number) => {
+                Row({ space: 10 }) {
+                  Text(this.planKindTag(it))
+                    .fontSize(10)
+                    .fontColor(ACCENT_WARN)
+                    .margin({ top: 4 })
+                  Column({ space: 2 }) {
+                    Text(it.title)
+                      .fontSize(15)
+                      .fontColor(it.kind === 'milestone' && !it.done
+                        ? themeTokens(this.theme).textTertiary
+                        : themeTokens(this.theme).textPrimary)
+                      Text(this.planSub(it))
+                        .fontSize(12)
+                        .fontColor(themeTokens(this.theme).textTertiary)
+                    // 进度条（kr/cadence 有量化进度时展示）
+                    if (it.kind !== 'milestone') {
+                      Row()
+                        .width(`${planItemProgress(it)}%`)
+                        .height(4)
+                        .backgroundColor(uiTokens.accentGold)
+                        .borderRadius(2)
+                        .margin({ top: 2 })
+                    }
+                  }
+                  .layoutWeight(1)
+                  .alignItems(HorizontalAlign.Start)
+                  Text(`${planItemProgress(it)}%`)
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(uiTokens.accentGold)
+                }
+                .width('100%')
+              }, (_it: PlanItem, idx: number) => 'plan-' + idx)
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+          }
+
+          // 里程碑（仅无统一计划树时回退展示）
+          if (!this.hasPlan() && this.goal.milestones && this.goal.milestones.length > 0) {
             Column({ space: uiTokens.listSpace }) {
               Text('里程碑')
                 .fontSize(12)
