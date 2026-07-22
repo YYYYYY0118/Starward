@@ -65,6 +65,7 @@ async def create_goal(
         start_date=payload.start_date,
         end_date=payload.end_date,
         today_task=payload.today_task.model_dump() if payload.today_task else None,
+        plan=[{**p.model_dump(), "id": p.id or f"p{i}"} for i, p in enumerate(payload.plan)],
     )
     for m in payload.milestones:
         goal.milestones.append(
@@ -97,6 +98,8 @@ async def update_goal(
     for field, value in data.items():
         if field == "today_task" and payload.today_task is not None:
             value = payload.today_task.model_dump()
+        if field == "plan" and payload.plan is not None:
+            value = [{**p.model_dump(), "id": p.id or f"p{i}"} for i, p in enumerate(payload.plan)]
         setattr(goal, field, value)
     await db.commit()
     await db.refresh(goal, attribute_names=["milestones"])

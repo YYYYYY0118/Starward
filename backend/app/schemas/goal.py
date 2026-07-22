@@ -8,6 +8,8 @@
 P0.5 新增：GoalCreate / GoalUpdate / MilestoneCreate / ParkItemCreate /
 CheckinRequest / ReminderOptionsUpdate 等请求模型。
 """
+from __future__ import annotations
+
 from typing import List, Optional
 
 from app.schemas import BaseSchema
@@ -49,6 +51,7 @@ class GoalSchema(BaseSchema):
     start_date: Optional[str] = None
     end_date: Optional[str] = None
     ai_assessment: Optional[str] = None
+    plan: List[PlanItemCreate] = []
 
 
 class ParkItemSchema(BaseSchema):
@@ -84,6 +87,30 @@ class MilestoneCreate(BaseSchema):
     order_index: int = 0
 
 
+class PlanItemCreate(BaseSchema):
+    """统一计划树节点：kind 区分可量化(KR)/里程碑/节奏类。
+
+    - kr: 可量化关键结果，start/current/target + unit 自动算 %。
+    - milestone: 不可量化节点，done 与否（二值）。
+    - cadence: 节奏类行动，freq_per_week 配合打卡记录算达成率。
+    weight 默认 1.0；多个节点时建议总和≈1（前端可改）。
+    """
+
+    kind: str  # kr | milestone | cadence
+    title: str
+    id: Optional[str] = None  # 落库时路由补；LLM 抽取通常不提供
+    weight: float = 1.0
+    done: bool = False  # milestone 类：完成与否（二值），对齐前端 PlanItem.done
+    # —— kr ——
+    start_value: Optional[float] = None
+    current_value: Optional[float] = None
+    target_value: Optional[float] = None
+    unit: Optional[str] = None
+    # —— cadence ——
+    freq_per_week: Optional[int] = None
+    done_this_week: int = 0  # 本周已完成次数；cadence 进度 = done/freq，对齐前端 Cadence.doneThisWeek
+
+
 class GoalCreate(BaseSchema):
     title: str
     type: str = "long"  # long | short
@@ -94,6 +121,7 @@ class GoalCreate(BaseSchema):
     start_date: Optional[str] = None
     end_date: Optional[str] = None
     today_task: Optional[TodayTaskSchema] = None
+    plan: List[PlanItemCreate] = []
 
 
 class GoalUpdate(BaseSchema):
@@ -112,6 +140,7 @@ class GoalUpdate(BaseSchema):
     start_date: Optional[str] = None
     end_date: Optional[str] = None
     ai_assessment: Optional[str] = None
+    plan: Optional[List[PlanItemCreate]] = None
 
 
 class ParkItemCreate(BaseSchema):
