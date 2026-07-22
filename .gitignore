@@ -19,7 +19,7 @@ __pycache__/
 *.pyc
 *.pyo
 backend/logs/
-goalkeeper.db
+starward.db
 *.db
 *.db.bak*
 backend/.venv/

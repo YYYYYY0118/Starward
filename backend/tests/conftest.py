@@ -36,7 +36,7 @@ app.router.lifespan_context = _noop_lifespan
 
 def _build_db(tmp_path):
     """同步引擎建表到临时文件库（表结构与 async 引擎通用），返回 async 连接串。"""
-    db_file = tmp_path / "_test_goalkeeper.db"
+    db_file = tmp_path / "_test_starward.db"
     url = f"sqlite:///{db_file}"
     sync_engine = create_engine(url)
     Base.metadata.create_all(sync_engine)

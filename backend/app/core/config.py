@@ -14,6 +14,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 _DEV_JWT_SECRET_DEFAULT = "dev-secret-change-me-please-override-in-prod-32b"
 # CORS 开发态默认来源（仅本机联调）。生产须显式覆盖，否则启动 fail-fast。
 _DEV_CORS_DEFAULT = ["http://localhost:8000", "http://127.0.0.1:8000"]
+# 上下文压缩（Q39）默认 token 预算；生产可通过 .env 的 CHAT_CONTEXT_MAX_TOKENS 覆盖
+_DEFAULT_CHAT_CONTEXT_MAX_TOKENS = 3000
 
 
 class Settings(BaseSettings):
@@ -31,7 +33,7 @@ class Settings(BaseSettings):
     ENVIRONMENT: str = "development"
 
     # 数据库：默认 sqlite 兜底，便于无 PG 环境直接连库验证
-    DATABASE_URL: str = "sqlite+aiosqlite:///./goalkeeper.db"
+    DATABASE_URL: str = "sqlite+aiosqlite:///./starward.db"
     DB_ECHO: bool = False
 
     # JWT（P0.4 鉴权使用，此处先定义）
@@ -76,6 +78,12 @@ class Settings(BaseSettings):
     # 火山方舟模型/接入点 ID（doubao 系列，或你在方舟开通的 endpoint 如 ep-xxxx）。
     # 注意：不要填其他厂商模型名（如智谱 glm-*），方舟不认会导致调用失败。
     VOLCENGINE_MODEL: str = ""
+
+    # 上下文压缩（Q39，P0）：组装 LLM 上下文时按「估算 token」做确定性滑动窗口截断，
+    # 防止长对话超出模型上下文窗口（爆窗 4xx）或无效烧钱。估算 token 超此阈值即压缩：
+    # 保留 system + 一条「较早对话已省略」占位摘要 + 最近 6 轮(user/assistant) + 当前用户问题。
+    # 仅作用于「发给 LLM 的上下文」，绝不改动持久化进 DB 的原始消息（历史完整性不受影响）。
+    CHAT_CONTEXT_MAX_TOKENS: int = _DEFAULT_CHAT_CONTEXT_MAX_TOKENS
 
     @model_validator(mode="after")
     def _enforce_production_config(self) -> "Settings":

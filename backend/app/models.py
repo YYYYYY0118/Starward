@@ -48,6 +48,8 @@ class User(Base):
         String(32), unique=True, index=True, nullable=True
     )  # 手机号（短信验证码登录）
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    # F12 会话活跃时间：每次对话更新，供 F4「失联(silent)」规则判定（此前缺数据源未做）
+    last_active: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class RevokedToken(Base):
@@ -186,4 +188,47 @@ class WeeklyReport(Base):
     summary: Mapped[str] = mapped_column(Text, default="")
     gaps: Mapped[str] = mapped_column(Text, default="")
     next_week_plan: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class Conversation(Base):
+    """F12 会话线程（会话持久化前置）。
+
+    - 一个用户可有多条会话（多会话列表 Q44 后续启用），当前默认单条。
+    - 记忆隔离（A5）：消息与会话均按 user_id 归属，查询强制 user_id 过滤。
+    - 仅存会话级元信息，具体消息落 Message 表。
+    """
+
+    __tablename__ = "conversations"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    title: Mapped[str] = mapped_column(String(255), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=_utcnow, onupdate=_utcnow
+    )
+
+
+class Message(Base):
+    """F12 会话消息：聊天线程的最小持久单元，按 conversation 组织。
+
+    - role：user | assistant。
+    - 与 Conversation 级联删除；user_id 冗余存储便于按用户隔离查询与记忆召回。
+    - token_count 等压缩相关字段留待 Q39 实现时补，本阶段只落原文。
+    """
+
+    __tablename__ = "messages"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    conversation_id: Mapped[int] = mapped_column(
+        ForeignKey("conversations.id", ondelete="CASCADE"), index=True
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    role: Mapped[str] = mapped_column(String(16), default="user")  # user | assistant
+    content: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
