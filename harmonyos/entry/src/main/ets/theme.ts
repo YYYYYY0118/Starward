@@ -38,6 +38,9 @@ export interface ThemeTokens {
   statusCardBg: string;         // 顶部状态轮播卡暖黄奶油底（亮 #FAFCE6 / 暗 cardBg）
   statusCardBorder: string;     // 状态卡描边（亮 #E8D49E / 暗透明）
   cardBorder: string;            // 通用卡片描边（重试提示条等）
+  ctaGrad: [ResourceColor, number][]; // 空状态主行动按钮（CTA）渐变（对齐 iOS 设计稿，随主题变化）
+  ctaText: string;                   // CTA 文字色
+  emptyStar: string;                 // 空状态星形插画色（柔和，随主题弱化）
 }
 
 // 跨主题通用视觉令牌（不随主题变化，集中收口"反复微调"的视觉常量）
@@ -105,7 +108,7 @@ export const uiTokens: UiTokens = {
   btnBorderDark: 'rgba(255,255,255,0.18)',
   chatScrollBottomPad: 90,
   keyboardToolbarH: 20,
-  tabBarLift: 10,              // TabBar 抬高(vp)：固定 10vp，视觉贴底且留防误触余量（不再读系统安全区）
+  tabBarLift: 16,              // TabBar 抬高(vp)：固定 16vp，视觉贴底且留防误触余量（不再读系统安全区）
   dangerColor: '#E5524E'        // 警示红（跨主题固定）
 };
 
@@ -130,6 +133,9 @@ export function themeTokens(t: string): ThemeTokens {
         inputBorder: 'rgba(90,70,40,0.2)',
         inputPh: '#8d7a5e',
           sendGrad: [['#8a5c10', 0.0], ['#8a5c10', 1.0]],
+          ctaGrad: [['#4a3d2a', 0.0], ['#332a1c', 1.0]],
+          ctaText: '#fbf3e0',
+          emptyStar: '#c2b39a',
           sendText: '#fdf6e8',
           inputAreaBg: '#FCF8F2',
           inputAreaGrad: [['#FCF8F2', 0.0], ['#FCF8F2', 1.0]],
@@ -159,6 +165,9 @@ export function themeTokens(t: string): ThemeTokens {
         inputBorder: 'rgba(235,200,120,0.28)',
         inputPh: '#8a7c62',
           sendGrad: [['#e9b64d', 0.0], ['#c08a1e', 1.0]],
+          ctaGrad: [['#e9b64d', 0.0], ['#c08a1e', 1.0]],
+          ctaText: '#241a06',
+          emptyStar: '#6b604c',
           sendText: '#241a06',
           inputAreaBg: '#0F0F16',
           inputAreaGrad: [['#0F0F16', 0.0], ['#0F0F16', 1.0]],
@@ -188,6 +197,9 @@ export function themeTokens(t: string): ThemeTokens {
         inputBorder: 'rgba(90,70,40,0.2)',
         inputPh: '#98876d',
           sendGrad: [['#c8922e', 0.0], ['#a9720f', 1.0]],
+          ctaGrad: [['#8a5c10', 0.0], ['#8a5c10', 1.0]],
+          ctaText: '#fdf6e8',
+          emptyStar: '#b4a488',
           sendText: '#fdf6e8',
           inputAreaBg: '#FBF8F1',
           inputAreaGrad: [['#FBF8F1', 0.0], ['#FBF8F1', 1.0]],
@@ -217,6 +229,9 @@ export function themeTokens(t: string): ThemeTokens {
         inputBorder: 'rgba(255,255,255,0.6)',
         inputPh: '#8a8a92',
           sendGrad: [['#1d1d1f', 0.0], ['#1d1d1f', 1.0]],
+          ctaGrad: [['#1d1d1f', 0.0], ['#1d1d1f', 1.0]],
+          ctaText: '#ffffff',
+          emptyStar: '#a0a0a8',
           sendText: '#ffffff',
           inputAreaBg: '#FAFAFC',
           inputAreaGrad: [['#FAFAFC', 0.0], ['#FAFAFC', 1.0]],

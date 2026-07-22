@@ -26,6 +26,8 @@ export struct SettingsPage {
   theme: string = 'liquid';
   @StorageLink('starReminderTime')
   starReminderTime: string = '21:00';
+  @StorageLink('calendarReadAuth')
+  calendarReadAuth: boolean = false; // 日历观测·只读授权开关（确认卡读取本地日历，只匹配行动关键词）
   @State statusBarH: number = 0; // 顶部状态栏高度(vp)，全屏沉浸下用于把顶部标题下移到状态栏正下方
   @State hwNickname: string = ''; // 华为账号昵称（登录后从授权响应保存，覆盖默认「摘星人」）
   @State hwAvatar: string = '';   // 华为账号头像 URI（同上）
@@ -132,16 +134,16 @@ export struct SettingsPage {
       })
   }
 
-  // 收星提醒时刻胶囊
+  // 收星提醒时刻胶囊（设计图：更宽更圆的选项，选中深色底白字、未选中浅底灰字）
   @Builder
   timeButton(label: string) {
     Text(label)
-      .fontSize(14)
+      .fontSize(15)
       .fontWeight(FontWeight.Medium)
       .fontColor(this.starReminderTime === label
         ? (this.theme === 'dark' ? '#000000' : '#FFFFFF')
         : themeTokens(this.theme).textSecondary)
-      .padding({ left: 20, right: 20, top: 8, bottom: 8 })
+      .padding({ left: 26, right: 26, top: 10, bottom: 10 })
       .backgroundColor(this.starReminderTime === label
         ? (this.theme === 'dark' ? '#FFFFFF' : '#1C1C1E')
         : (this.theme === 'dark' ? 'rgba(255,255,255,0.12)' : '#F2F2F7'))
@@ -278,6 +280,36 @@ export struct SettingsPage {
         }
         }
 
+        // 日历观测·只读授权
+        AppCard() {
+        Column({ space: 10 }) {
+          Row({ space: 12 }) {
+            Text('日历观测·只读授权')
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(themeTokens(this.theme).textPrimary)
+              .layoutWeight(1)
+              .alignSelf(ItemAlign.Center)
+            Toggle({ type: ToggleType.Switch, isOn: this.calendarReadAuth })
+              .selectedColor('#C9963B')
+              .switchPointColor('#FFFFFF')
+              .width(48)
+              .height(28)
+              .onChange((isOn: boolean) => {
+                this.calendarReadAuth = isOn;
+              })
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Text('只匹配行动清单内的关键词，其余日程一律忽略。确认卡每天至多 1 张，随收星时刻出现；内容不上传不存储。')
+            .fontSize(12)
+            .fontColor(themeTokens(this.theme).textTertiary)
+            .lineHeight(18)
+            .alignSelf(ItemAlign.Start)
+        }
+        }
+
         // 收星提醒时刻（独立卡片）
         AppCard() {
         Column({ space: 10 }) {
@@ -293,6 +325,13 @@ export struct SettingsPage {
           }
           .alignSelf(ItemAlign.Start)
         }
+        }
+
+        // 桌面组件入口
+        AppCard({ pad: 0 }) {
+          Column({ space: 0 }) {
+            EntryRow({ title: '桌面组件', onClickRow: () => this.showTodo('桌面组件') })
+          }
         }
 
 

@@ -100,6 +100,7 @@ export struct ChatPage {
   @State streamingText: string = '';      // 流式增量实时累积文本（@State string，dataReceive 里直接 += 即可逐字刷 UI）
   private inputController: TextInputController = new TextInputController(); // 输入框控制器：发送后 stopEditing 收起键盘
   @State statusBarH: number = 0;     // 顶部状态栏高度(vp)；全屏沉浸下用于把顶部 pill 下移到状态栏正下方（由 KeyboardAware @Link 回传）
+  @State keyboardActive: boolean = false; // 键盘是否弹起（由 KeyboardAware 回传）：弹起时隐藏全屏居中空状态插画，避免与上移的输入区重叠遮挡
   private chatPref: preferences.Preferences | undefined = undefined; // P2.1：消息持久化（preferences 落盘）
   private suppressCollapse: boolean = false; // 点击用户消息气泡时设 true，阻止冒泡到 Scroll 的 collapseKeyboard（ArkUI ClickEvent 无 stopPropagation）
   private asrEngine: speechRecognizer.SpeechRecognitionEngine | undefined = undefined;
@@ -555,20 +556,8 @@ export struct ChatPage {
   // 今日打卡卡片（日检视）：上下滑动切换计划，点击按钮设置今日进度
   @Builder
   checkInCard() {
-    // 空数据兜底：无目标时不渲染卡片内容，避免 getCheckInGoal().title/.id 崩溃
-    if (!this.hasGoals()) {
-      Column() {
-        Text('星图还是空的，先去「星图」添加目标吧')
-          .fontSize(14)
-          .fontColor(themeTokens(this.theme).isDark ? themeTokens(this.theme).textSecondary : uiTokens.accentGold)
-      }
-      .width('100%')
-      .padding({ left: 20, right: 20, top: 18, bottom: 18 })
-      .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
-      .borderRadius(20)
-      .border({ width: 1, color: themeTokens(this.theme).isDark ? uiTokens.cardBorderDark : uiTokens.cardBorderLight })
-    } else {
-      Column({ space: 16 }) {
+    // 仅在 hasGoals() 时调用（build() 已判空切到 emptyState），直接渲染完整卡片
+    Column({ space: 16 }) {
       // 顶部标签行：日检视 · 目标名 · 连续 N 天（多目标时右侧显示上下切换控件）
       Row({ space: 8 }) {
         Row({ space: 8 }) {
@@ -676,7 +665,6 @@ export struct ChatPage {
         })
     )
     }
-  }
 
   // 所有计划进度条：横向滑动，每个计划一个胶囊
   @Builder
@@ -895,8 +883,57 @@ export struct ChatPage {
     .alignItems(HorizontalAlign.Start)
   }
 
-  build() {
+      // 无目标空状态（对齐 iOS 设计稿「今日」emptyMode）：居中星形插画 + 标题 + 副标题 + 主行动按钮。
+  // 点 CTA「说出你的第一个目标」→ 引导用户看向底部聊天输入框，用自然语言说出第一个目标（AI 自动拆解）；
+  // 底部输入框在空状态下始终渲染，其 placeholder 会切换为引导文案，双保险引导。
+  @Builder
+  emptyState() {
     Column() {
+      // 4 角星（sparkle）：精确还原设计稿 clip-path 八点多边形（52×52）
+      Polygon()
+        .width(52)
+        .height(52)
+        .points([
+          [26, 0], [30.16, 21.84], [52, 26], [30.16, 30.16],
+          [26, 52], [21.84, 30.16], [0, 26], [21.84, 21.84]
+        ])
+        .fill(themeTokens(this.theme).emptyStar)
+        .opacity(0.7)
+      Text('还没有目标要守护')
+        .fontSize(17)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(themeTokens(this.theme).textInk)
+        .margin({ top: 14 })
+      Text('说一句你想做成的事，AI 帮你拆成可执行的步骤——两周读完一本书，或者半年转行。')
+        .fontSize(13)
+        .fontColor(themeTokens(this.theme).textSecondary)
+        .lineHeight(21)
+        .constraintSize({ maxWidth: 230 })
+        .textAlign(TextAlign.Center)
+        .margin({ top: 14 })
+      Button('说出你的第一个目标')
+        .fontSize(14)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(themeTokens(this.theme).ctaText)
+        .linearGradient({ angle: 180, colors: themeTokens(this.theme).ctaGrad })
+        .borderRadius(uiTokens.pillRadius)
+        .padding({ left: 26, right: 26, top: 12, bottom: 12 })
+        .margin({ top: 4 })
+        .onClick(() => {
+          // 本工程 @kit.ArkUI 未导出 focusControl，无法程序聚焦；改用轻提示引导用户至底部输入框。
+          promptAction.showToast({ message: '在下方输入框说出你的第一个目标吧' });
+        })
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
+  }
+
+  build() {
+    Stack() {
+      // 层1：pill + 状态卡 + 对话区，Column SpaceBetween 撑满全高（pill 贴顶、对话区贴底）
+      Column() {
       // 日期时间 + 主题材质 pill
       Row() {
         Text(this.dateTimeStr)
@@ -922,13 +959,12 @@ export struct ChatPage {
         })
       }
       .width('100%')
-      .padding({ left: 16, right: 16, top: this.statusBarH, bottom: 14 })
       .justifyContent(FlexAlign.SpaceBetween)
-      .alignItems(VerticalAlign.Center)
+      .padding({ left: 16, right: 16, top: this.statusBarH, bottom: 14 })
 
-      // 顶部状态轮播卡：每个计划状态轮流展示（goals 为空时降级为提示，避免首屏取 [0].health 崩溃）
-      Row() {
-        if (this.statusGoal() !== undefined) {
+      if (this.hasGoals()) {
+        // 顶部状态轮播卡：每个计划状态轮流展示
+        Row() {
           Row({ space: 10 }) {
             // 轮播状态点：按 UI 图，红色（停滞）用橙琥珀，黄/绿保持原健康色
             Circle()
@@ -957,40 +993,29 @@ export struct ChatPage {
           .onClick(() => {
             this.rotateStatus();
           })
-        } else {
-          Text('星图还是空的，去「星图」添加第一个目标吧')
-            .fontSize(14)
-            .fontColor(themeTokens(this.theme).isDark ? themeTokens(this.theme).textSecondary : uiTokens.accentGold)
-            .width('100%')
-            .padding({ left: 14, right: 14, top: 12, bottom: 12 })
-            .backgroundColor(themeTokens(this.theme).isDark ? themeTokens(this.theme).cardBg : themeTokens(this.theme).statusCardBg)
-            .border({ width: themeTokens(this.theme).isDark ? 0 : 0.5, color: themeTokens(this.theme).statusCardBorder })
-            .borderRadius(uiTokens.cardRadius)
         }
-      }
-      .width('100%')
-      .padding({ left: 16, right: 16 })
+        .width('100%')
+        .padding({ left: 16, right: 16 })
 
-      // 今日打卡卡片（日检视）：上下滑动切换计划
-      Row() {
-        this.checkInCard()
-      }
-      .width('100%')
-      .margin({ top: 12 })
-      .padding({ left: 16, right: 16 })
-
-      // 防偏离引擎预警卡片（B 引擎 /api/chat/deviations）：进入今日页已拉取最新偏离
-      if (this.snapshot.deviations.length > 0) {
+        // 今日打卡卡片（日检视）：上下滑动切换计划
         Row() {
-          this.deviationCards()
+          this.checkInCard()
         }
         .width('100%')
         .margin({ top: 12 })
         .padding({ left: 16, right: 16 })
-      }
 
-      // 所有计划进度条：横向滑动查看全部计划（滚动区铺满宽度，两侧无外间距，pill 可滑到贴边）
-      if (this.hasGoals()) {
+        // 防偏离引擎预警卡片（B 引擎 /api/chat/deviations）：进入今日页已拉取最新偏离
+        if (this.snapshot.deviations.length > 0) {
+          Row() {
+            this.deviationCards()
+          }
+          .width('100%')
+          .margin({ top: 12 })
+          .padding({ left: 16, right: 16 })
+        }
+
+        // 所有计划进度条：横向滑动查看全部计划（滚动区铺满宽度，两侧无外间距，pill 可滑到贴边）
         Row() {
           this.progressBar()
         }
@@ -1128,7 +1153,7 @@ export struct ChatPage {
           .hitTestBehavior(HitTestMode.Transparent)
         }
         // 键盘避让由 KeyboardAware 封装；@Link statusBarH 回传顶部状态栏高度供上方 pill 避让。
-        KeyboardAware({ statusBarH: $statusBarH }) {
+        KeyboardAware({ statusBarH: $statusBarH, onKeyboardActiveChange: (active: boolean): void => { this.keyboardActive = active; } }) {
           Column() {
             Row({ space: 8 }) {
               Button() {
@@ -1173,7 +1198,8 @@ export struct ChatPage {
                 .height(32)
                 .alignItems(VerticalAlign.Center)
               } else {
-                TextInput({ placeholder: '说点什么，或丢个新想法进来…', text: this.input, controller: this.inputController })
+                TextInput({ placeholder: this.hasGoals() ? '说点什么，或丢个新想法进来…' : '说出你的第一个目标…', text: this.input, controller: this.inputController })
+                  .id('chatInput')
                   .onChange((v: string) => {
                     this.input = v;
                   })
@@ -1229,6 +1255,23 @@ export struct ChatPage {
       }
       .layoutWeight(1)
       .width('100%')
+      }
+      .width('100%')
+      .height('100%')
+      .justifyContent(FlexAlign.SpaceBetween)
+
+      // 层2：空状态全屏居中（仅无目标、无对话、且键盘未弹起时），叠在层1之上，透明透传。
+      // 键盘弹起时隐藏——否则底部输入区上移到屏幕中部会被居中的星形插画/CTA 遮挡。
+      if (!this.hasGoals() && this.messages.length === 0 && !this.keyboardActive) {
+        Column() {
+          this.emptyState()
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .hitTestBehavior(HitTestMode.Transparent)
+      }
     }
     .width('100%')
     .height('100%')

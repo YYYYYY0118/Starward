@@ -6,7 +6,7 @@
 import { Goal, Deviation } from '../models';
 import { RepoSnapshot, EMPTY_REPO_SNAPSHOT } from '../data/GoalRepository';
 import { healthColor } from '../utils/goalLogic';
-import { uiTokens } from '../theme';
+import { themeTokens, uiTokens } from '../theme';
 import { CanvasChart } from './CanvasChart';
 
 // 星系装饰小星（显式类型，规避 arkts-no-untyped-obj-literals / arkts-no-noninferrable-arr-literals）
@@ -29,10 +29,13 @@ export struct StarMap {
   private context: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
   @State starW: number = 360; // 星系画布宽度，由 CanvasChart onAreaChange 回写真实值
   private starH: number = 140;
+  onCreate?: () => void; // 空状态 CTA 回调（由 BoardPage 传入，引导用户创建第一个目标）
 
   // ⑨ 应用级快照：仓库独占写，本组件经 @StorageLink 单向读（I6）；@Watch 在快照变更时触发 Canvas 重绘
   @StorageLink('repoSnapshot') @Watch('onSnapshotChange')
   snapshot: RepoSnapshot = EMPTY_REPO_SNAPSHOT;
+  @StorageLink('theme')
+  theme: string = 'liquid';
 
   // 绘制星系：北极星 + 连线 + 所有计划节点
   drawStarMap(): void {
@@ -195,23 +198,49 @@ export struct StarMap {
 
   build() {
     Column({ space: uiTokens.listSpace }) {
-      Row() {
-        Text('我的星空')
-          .fontSize(10)
-          .fontColor('#E8D49E')
-        Text(`${this.snapshot.longCount} 长期 · ${this.snapshot.shortCount} 冲刺`)
-          .fontSize(8)
-          .fontColor('#E8D49E')
-      }
-      .width('100%')
-      .justifyContent(FlexAlign.SpaceBetween)
+      if (this.snapshot.goals.length === 0) {
+        // 空状态（对齐 iOS 设计稿星图页 emptyMode）：小星形 + 提示文案 + CTA
+        Column() {
+          Polygon()
+            .width(15).height(15)
+            .points([[7.5,0],[8.7,6.3],[15,7.5],[8.7,8.7],[7.5,15],[6.3,8.7],[0,7.5],[6.3,6.3]])
+            .fill('#E8D49E').opacity(0.4)
+          Text('还没有星轨。创建第一个长期目标后，这里会长出你的北极星和它的卫星')
+            .fontSize(12).fontColor('#E8D49E').opacity(0.75)
+            .constraintSize({ maxWidth: 220 }).lineHeight(19.2)
+            .textAlign(TextAlign.Center)
+          Button('创建第一个目标')
+            .fontSize(12.5).fontWeight(FontWeight.Bold)
+            .fontColor(themeTokens(this.theme).ctaText)
+            .linearGradient({ angle: 180, colors: themeTokens(this.theme).ctaGrad })
+            .borderRadius(uiTokens.pillRadius)
+            .padding({ left: 20, right: 20, top: 9, bottom: 9 })
+            .margin({ top: 4 })
+            .onClick(() => { if (this.onCreate) { this.onCreate(); } })
+        }
+        .width('100%')
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .padding({ top: 56, bottom: 56 })
+      } else {
+        Row() {
+          Text('我的星空')
+            .fontSize(10)
+            .fontColor('#E8D49E')
+          Text(`${this.snapshot.longCount} 长期 · ${this.snapshot.shortCount} 冲刺`)
+            .fontSize(8)
+            .fontColor('#E8D49E')
+        }
+        .width('100%')
+        .justifyContent(FlexAlign.SpaceBetween)
 
-      CanvasChart({
-        context: this.context,
-        chartHeight: this.starH,
-        chartWidth: $starW,
-        onDraw: (): void => this.drawStarMap()
-      })
+        CanvasChart({
+          context: this.context,
+          chartHeight: this.starH,
+          chartWidth: $starW,
+          onDraw: (): void => this.drawStarMap()
+        })
+      }
     }
     .width('100%')
     .padding(16)

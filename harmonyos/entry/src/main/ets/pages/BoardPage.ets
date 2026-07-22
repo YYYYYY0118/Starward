@@ -17,7 +17,7 @@ import { StarMap } from '../components/StarMap';
 import { LongGoalDetailSheet } from '../sheets/LongGoalDetailSheet';
 import { ShortGoalDetailSheet } from '../sheets/ShortGoalDetailSheet';
 import { healthColor, formatDueDays, ACCENT_WARN } from '../utils/goalLogic';
-import { window } from '@kit.ArkUI';
+import { window, promptAction } from '@kit.ArkUI';
 
 // 长期目标精简卡片副标题：当前里程碑 / 停滞提示 / 北极星指标兜底
 function longCardSubtitle(g: Goal): string {
@@ -124,6 +124,9 @@ export struct BoardPage {
             .padding({ left: 12, right: 12, top: 6, bottom: 6 })
             .backgroundColor('#1D1D1F')
             .borderRadius(uiTokens.pillRadius)
+            .onClick(() => {
+              promptAction.showToast({ message: '去「今日」页说出你的第一个目标' });
+            })
           }
           .width('100%')
           .padding({ left: 16, right: 16, top: this.statusBarH })
@@ -131,11 +134,16 @@ export struct BoardPage {
 
           // 我的星空：星系总览卡片（外层 Row 提供左右外间距，规避横向 margin 钳制）
           Row() {
-            StarMap()
+            StarMap({
+              onCreate: () => {
+                promptAction.showToast({ message: '去「今日」页说出你的第一个目标' });
+              }
+            })
           }
           .width('100%')
           .padding({ left: 16, right: 16 })
 
+          if (this.snapshot.goals.length > 0) {
           // 长期目标区
           this.sectionTitle('长期目标', this.snapshot.longCount)
           Column({ space: uiTokens.listSpace }) {
@@ -212,6 +220,7 @@ export struct BoardPage {
           }
           .width('100%')
           .padding({ left: 16, right: 16 })
+          }
         }
         .width('100%')
         .padding({ bottom: 24 })

@@ -11,6 +11,9 @@ import { getStatusBarHeight, getNavSafeHeight } from '../utils/systemBar';
 export struct KeyboardAware {
   @State bottom: number = 12;       // 输入区底部 margin(vp)：键盘弹起时顶到键盘上方，收起为 12
   @Link statusBarH: number;         // 顶部状态栏高度(vp)，回传父组件供顶部 pill 避让
+  // 键盘可见状态回传（可选）：父组件据此决定是否隐藏全屏居中的空状态插画，
+  // 避免键盘弹起后底部输入区上移到屏幕中部与居中插画视觉重叠被遮挡。
+  onKeyboardActiveChange?: (active: boolean) => void;
   @BuilderParam content: () => void;
 
   private win: window.Window | null = null;
@@ -20,6 +23,10 @@ export struct KeyboardAware {
   private onKeyboard: (height: number) => void = (height: number): void => {
     const raw: number = height > 0 ? px2vp(height) - this.navSafeHeight - uiTokens.keyboardToolbarH : 12;
     const target: number = raw > 12 ? raw : 12;
+    // 键盘可见即回传 active（height>0），供父组件隐藏全屏居中空状态插画（立即回传，不等避让动画）
+    if (this.onKeyboardActiveChange !== undefined) {
+      this.onKeyboardActiveChange(height > 0);
+    }
     // 平滑过渡，避免直接赋值造成的跳动
     this.getUIContext().animateTo({ duration: 250, curve: Curve.EaseOut }, () => {
       this.bottom = target;

@@ -434,7 +434,9 @@ class HttpGoalRepository implements GoalRepository {
     }
   }
   private _allBadges: string[] = [];
-  private _reminderOptions: string[] = [];
+  // 收星时刻候选是固定产品配置：用种子常量初始化，保证首帧就有选项、不依赖网络/后端；
+  // 后端若返回非空的用户自定义列表才覆盖（见 bootstrap）。
+  private _reminderOptions: string[] = reminderOptions;
   private _today: TodayStatusStore = new TodayStatusStore();
   private _listeners: RepositoryListener[] = [];
   private _todayVersion: number = 0; // ⑨：打卡版本号，驱动快照 todayStatusVersion
@@ -453,7 +455,10 @@ class HttpGoalRepository implements GoalRepository {
     this._parkItems = board.parkItems;
     this._alerts = board.alerts;
     this._allBadges = board.allBadges;
-    this._reminderOptions = board.reminderOptions;
+    // 后端返回非空才覆盖种子，避免新设备/未配置用户把固定候选清空
+    if (board.reminderOptions.length > 0) {
+      this._reminderOptions = board.reminderOptions;
+    }
     // 通知订阅者（C2 打卡持久化刷新 UI 也走此 seam）
     this.notify();
   }

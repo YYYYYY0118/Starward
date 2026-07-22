@@ -19,9 +19,13 @@ export function applySystemBarProperties(win: window.Window | null, theme: strin
   }).catch(() => {});
 }
 
+// 顶部状态栏与页面内容之间的额外留白(vp)：沉浸全屏下状态栏悬浮在顶部，
+// 默认 statusBarH 正好贴着状态栏底缘，略加一点呼吸感，避免内容离状态栏过近。
+const STATUS_BAR_TOP_EXTRA: number = 8;
+
 // 顶部状态栏高度(vp)：全屏沉浸下状态栏悬浮在顶部，顶部 pill 需主动避让，否则被时间/电量盖住或贴顶。
 export function getStatusBarHeight(win: window.Window): number {
-  return px2vp(win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM).topRect.height);
+  return px2vp(win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM).topRect.height) + STATUS_BAR_TOP_EXTRA;
 }
 
 // 底部导航手势条安全区高度(vp)：键盘回调 height 从屏幕最底算、含此区，需单独读取以扣除，使输入区贴键盘顶。

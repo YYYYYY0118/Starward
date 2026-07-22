@@ -34,7 +34,7 @@ export default function themeTokensTest() {
     it('layout_vp', DEFAULT, () => {
       expect(uiTokens.chatScrollBottomPad).assertEqual(90);
       expect(uiTokens.keyboardToolbarH).assertEqual(20);
-      expect(uiTokens.tabBarLift).assertEqual(10);
+      expect(uiTokens.tabBarLift).assertEqual(16);
     });
   });
 }
