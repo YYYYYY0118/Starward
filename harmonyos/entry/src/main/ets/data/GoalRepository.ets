@@ -141,12 +141,15 @@ interface GoalBoardDTO {
   reminderOptions: string[];
 }
 
-// 后端 /api/chat/deviations 响应契约（camelCase；goal_id 为 int，前端收口为 string）
+// 后端 /api/chat/deviations 响应契约（camelCase，与真实 HTTP 输出及项目其他 DTO 基准一致）
+// 注意：goalId 为 int，前端收口为 string 以对齐 Goal.id
 interface DeviationDTO {
-  goal_id: number;
-  deviation_type: string;
+  goalId: number;
+  deviationType: string;
   severity: string;
   message: string;
+  expectedProgress?: number | null;
+  actualProgress?: number | null;
 }
 
 // 字符串 → DeviationType 字面量联合（ArkTS 严格模式禁用 string 直接断言到字面量，逐字面量收窄）
@@ -393,10 +396,12 @@ class HttpGoalRepository implements GoalRepository {
     try {
       const list: DeviationDTO[] = await get<DeviationDTO[]>('/api/chat/deviations', 15000);
       this._deviations = list.map((d: DeviationDTO): Deviation => ({
-        goalId: String(d.goal_id),
-        type: normDeviationType(d.deviation_type),
+        goalId: String(d.goalId),
+        type: normDeviationType(d.deviationType),
         severity: normDeviationSeverity(d.severity),
-        message: d.message
+        message: d.message,
+        expectedProgress: d.expectedProgress ?? undefined,
+        actualProgress: d.actualProgress ?? undefined,
       }));
     } catch (_e) {
       // 偏离为增强信息，拉取失败不影响主流程（看板/对话照常）

@@ -1,36 +1,48 @@
 // 品牌吉祥物：金色星星（设计稿「入口」屏的 Mascot）。
 // 配色固定为品牌金色，不随主题变化；整体浮动动画对应设计稿 gk-float(translateY -7px / 3.8s ease-in-out infinite)。
 // Canvas 绘制写法参照 components/StarMap.ets（已验证的 ArkTS Canvas 类型安全用法）。
+//
+// v2：加 size / floatPx 参数，让该组件可在多种上下文复用：
+//   - 登录入口页：默认 72 + 浮动 7px
+//   - 日检视卡片：56 + 浮动 0（避免与卡片内上下元素挤撞）
+// 几何仍以 viewBox=120 描述，draw 内部按 size 缩放，@Prop 改变时 Canvas 重建
 @Component
 export struct MascotStar {
   private settings: RenderingContextSettings = new RenderingContextSettings(true);
   private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
-  @State floatY: number = 0; // 浮动位移：animateTo 驱动，对应 gk-float 的 -7px
+  @Prop starSize: number = 72;    // 渲染边长(vp)；按 viewBox=120 等比缩放
+  @Prop floatPx: number = 7;  // 上下浮动幅度(vp)；0 = 关闭浮动（日检视卡片等紧贴上下文使用）
+  @State floatY: number = 0;  // 浮动位移：animateTo 驱动，对应 gk-float 的 -7px
 
   build(): void {
     Column() {
       Canvas(this.ctx)
-        .width(72)
-        .height(72)
+        .width(this.starSize)
+        .height(this.starSize)
         .onReady(() => {
           this.draw();
         })
     }
     .translate({ y: this.floatY })
     .onAppear(() => {
-      // 缓慢上下浮动（translateY 0 → -7px，3s ease-in-out 无限往返）。
+      // floatPx=0 时关闭浮动（日检视卡等上下文需要稳定居中、避免与上下元素挤撞）
+      if (this.floatPx === 0) {
+        return;
+      }
+      // 缓慢上下浮动（translateY 0 → -floatPx，3s ease-in-out 无限往返）。
       // 必须放在 onAppear（组件已挂载到显示树）启动，aboutToAppear 时首帧未提交会导致动画不触发。
       animateTo({ duration: 3000, iterations: -1, curve: Curve.EaseInOut, playMode: PlayMode.Alternate }, () => {
-        this.floatY = -7;
+        this.floatY = -this.floatPx;
       });
     })
   }
 
   private draw(): void {
     const c: CanvasRenderingContext2D = this.ctx;
-    c.clearRect(0, 0, 72, 72);
+    const s: number = this.starSize;
+    c.clearRect(0, 0, s, s);
     c.save();
-    c.scale(0.6, 0.6); // viewBox 120 → 72（显示尺寸 72x72）
+    c.scale(s / 120, s / 120); // viewBox 120 → size（按 size 等比缩放，几何描述保持不变）
     // 星星多边形（10 角，设计稿 polygon points）
     c.beginPath();
     c.moveTo(60, 12);

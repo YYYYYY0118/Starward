@@ -9,6 +9,7 @@ import { http } from '@kit.NetworkKit';
 import { SseParser, SseEvent } from '../utils/SseParser';
 import { promptAction } from '@kit.ArkUI';
 import { KeyboardAware } from '../components/KeyboardAware';
+import { MascotStar } from '../components/MascotStar';
 import { preferences } from '@kit.ArkData';
 import { abilityAccessCtrl, common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
@@ -311,6 +312,59 @@ export struct ChatPage {
               .fontSize(12)
               .fontColor(themeTokens(this.theme).textSecondary)
               .width('100%')
+            // lag 专项：应到 vs 实际 双进度条（仅 lag 有结构化进度）
+            if (d.type === 'lag' && d.expectedProgress !== undefined && d.actualProgress !== undefined) {
+              Column({ space: 4 }) {
+                Row({ space: 6 }) {
+                  Text('应到')
+                    .fontSize(11)
+                    .fontColor(themeTokens(this.theme).textTertiary)
+                    .width(32)
+                  Row() {
+                    Row()
+                      .width(`${(d.expectedProgress ?? 0).toFixed(0)}%`)
+                      .height(6)
+                      .backgroundColor(uiTokens.accentGold)
+                      .borderRadius(uiTokens.pillRadius)
+                  }
+                  .width('100%')
+                  .height(6)
+                  .backgroundColor(themeTokens(this.theme).bubbleAi)
+                  .borderRadius(uiTokens.pillRadius)
+                  Text(`${(d.expectedProgress ?? 0).toFixed(0)}%`)
+                    .fontSize(11)
+                    .fontColor(themeTokens(this.theme).textTertiary)
+                    .width(34)
+                    .textAlign(TextAlign.End)
+                }
+                .width('100%')
+                Row({ space: 6 }) {
+                  Text('实际')
+                    .fontSize(11)
+                    .fontColor(this.deviationSeverityColor(d.severity))
+                    .width(32)
+                  Row() {
+                    Row()
+                      .width(`${(d.actualProgress ?? 0).toFixed(0)}%`)
+                      .height(6)
+                      .backgroundColor(this.deviationSeverityColor(d.severity))
+                      .borderRadius(uiTokens.pillRadius)
+                  }
+                  .width('100%')
+                  .height(6)
+                  .backgroundColor(themeTokens(this.theme).bubbleAi)
+                  .borderRadius(uiTokens.pillRadius)
+                  Text(`${(d.actualProgress ?? 0).toFixed(0)}%`)
+                    .fontSize(11)
+                    .fontColor(this.deviationSeverityColor(d.severity))
+                    .width(34)
+                    .textAlign(TextAlign.End)
+                }
+                .width('100%')
+              }
+              .width('100%')
+              .padding({ top: 2 })
+            }
           }
           .layoutWeight(1)
           .alignItems(HorizontalAlign.Start)
@@ -607,10 +661,7 @@ export struct ChatPage {
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
 
-        Image($r('app.media.star_face'))
-          .width(56)
-          .height(56)
-          .objectFit(ImageFit.Contain)
+        MascotStar({ starSize: 56, floatPx: 0 })
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
@@ -665,6 +716,74 @@ export struct ChatPage {
         })
     )
     }
+
+  // 今日周打卡情况 + 连续 + 星尘（设计稿今日页时间条下方一行）
+  // 左：7 个圆点（已打卡=金，未打卡=灰）+ 下方"一 二 三 四 五 六 今"星期
+  // 右：连续 N 天 · 星尘 N
+  // 多目标轮播时跟随 getCheckInTask() 切换；缺 weekCheckIns 时回退为全灰占位（不报错）
+  // ⚠️ @Builder 体内不允许 const/let，下面 4 个方法为 weeklyCheckInRow 内部调用而外提
+  getWeekCheckIn(): boolean[] {
+    return this.getCheckInTask()?.weekCheckIns ?? [false, false, false, false, false, false, false];
+  }
+
+  getWeekDotLabels(): string[] {
+    return ['一', '二', '三', '四', '五', '六', '今'];
+  }
+
+  getWeekDotColor(): string {
+    return uiTokens.accentGold;
+  }
+
+  getWeekMutedColor(): string {
+    return themeTokens(this.theme).isDark ? uiTokens.btnBorderDark : uiTokens.btnBorderLight;
+  }
+
+  @Builder
+  weeklyCheckInRow() {
+    Row() {
+      // 左：7 圆点 + 星期（固定 20vp 槽宽 + 小 gap，避免均分撑太开）
+      Row({ space: 6 }) {
+        ForEach(this.getWeekCheckIn().slice(0, 7), (done: boolean, idx: number) => {
+          Column({ space: 3 }) {
+            Circle()
+              .width(8)
+              .height(8)
+              .fill(done ? this.getWeekDotColor() : this.getWeekMutedColor())
+            Text(this.getWeekDotLabels()[idx] ?? '')
+              .fontSize(10)
+              .fontColor(themeTokens(this.theme).textTertiary)
+          }
+          .width(12)
+          .alignItems(HorizontalAlign.Center)
+        }, (_v: boolean, idx: number) => 'wkdot-' + idx)
+      }
+      .layoutWeight(1)
+      .alignItems(VerticalAlign.Center)
+
+      // 右：连续 + 星尘（字号整体调小：标签/单位 11、数字 11）
+      Row({ space: 5 }) {
+        Row({ space: 4 }) {
+          Text(`连续 ${this.getCheckInTask()?.streakDays ?? 0} 天`)
+            .fontSize(10)
+            .fontColor(themeTokens(this.theme).textTertiary)
+        }
+        .alignItems(VerticalAlign.Center)
+
+        Row({ space: 4 }) {
+          Text('·')
+            .fontSize(10)
+            .fontColor(themeTokens(this.theme).textTertiary)
+          Text(`星尘 ${this.snapshot.totalStardust}`)
+            .fontSize(10)
+            .fontColor(themeTokens(this.theme).textTertiary)
+        }
+        .alignItems(VerticalAlign.Center)
+      }
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .padding({ left: 16, right: 16, top: 4, bottom: 10 })
+  }
 
   // 所有计划进度条：横向滑动，每个计划一个胶囊
   @Builder
@@ -937,8 +1056,8 @@ export struct ChatPage {
       // 日期时间 + 主题材质 pill
       Row() {
         Text(this.dateTimeStr)
-          .fontSize(13)
-          .fontColor(themeTokens(this.theme).textSecondary)
+          .fontSize(12)
+          .fontColor(themeTokens(this.theme).textTertiary)
 
         Row({ space: 6 }) {
           Circle()
@@ -946,8 +1065,8 @@ export struct ChatPage {
             .height(8)
             .fill(themeTokens(this.theme).themeDot)
           Text(themeLabel(this.theme))
-            .fontSize(13)
-            .fontColor(themeTokens(this.theme).textSecondary)
+            .fontSize(12)
+            .fontColor(themeTokens(this.theme).textTertiary)
         }
         .padding({ left: 10, right: 10, top: 5, bottom: 5 })
         .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
@@ -963,6 +1082,9 @@ export struct ChatPage {
       .padding({ left: 16, right: 16, top: this.statusBarH, bottom: 14 })
 
       if (this.hasGoals()) {
+        // 今日周打卡情况 + 连续 + 星尘（设计稿今日页时间条下方一行）
+        this.weeklyCheckInRow()
+
         // 顶部状态轮播卡：每个计划状态轮流展示
         Row() {
           Row({ space: 10 }) {
@@ -1552,6 +1674,7 @@ export struct ChatPage {
       polaris: draft.polaris,
       dueDays: draft.dueDays,
       steps: steps,
+      draft: draft,
     };
     this.messages.push(card);
     this.messages = [...this.messages];
@@ -1560,7 +1683,9 @@ export struct ChatPage {
 
   // P2.4：确认卡「存为目标」→ 落库 + 移除卡片
   private saveGoalDraft(m: ChatMessage): void {
-    const draft: GoalDraftCreate = {
+    // 优先用 appendGoalDraft 回写的完整草稿（含 plan/startDate/endDate），
+    // 避免用裁剪字段重建导致新抽出的计划树/时间丢失。
+    const draft: GoalDraftCreate = m.draft ?? {
       title: m.draftTitle ?? '',
       type: m.goalType ?? 'short',
       polaris: m.polaris,
