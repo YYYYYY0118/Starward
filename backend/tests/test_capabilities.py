@@ -31,6 +31,26 @@ def test_extract_goal_parse_full():
     assert parsed["milestones"][0]["title"] == "买跑鞋"
 
 
+def test_extract_goal_parse_plan_and_dates():
+    cap = get_capability("extract_goal")
+    result = _fc(
+        "create_goal",
+        '{"title": "雅思7.0", "type": "long", "start_date": "2026-06-01", '
+        '"end_date": "2026-12-31", '
+        '"plan": [{"kind": "kr", "title": "总分", "weight": 0.6, '
+        '"start_value": 6.5, "current_value": 6.8, "target_value": 7.0, "unit": "分"}, '
+        '{"kind": "milestone", "title": "报名考试", "done": true}]}',
+    )
+    parsed = cap.parse(result)
+    assert parsed["start_date"] == "2026-06-01"
+    assert parsed["end_date"] == "2026-12-31"
+    assert len(parsed["plan"]) == 2
+    assert parsed["plan"][0]["kind"] == "kr"
+    assert parsed["plan"][0]["target_value"] == 7.0
+    assert parsed["plan"][1]["kind"] == "milestone"
+    assert parsed["plan"][1]["done"] is True
+
+
 def test_extract_goal_no_call_returns_none():
     cap = get_capability("extract_goal")
     assert cap.parse({"tool_calls": []}) is None

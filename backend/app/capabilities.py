@@ -84,6 +84,10 @@ class DeviationAction(StructuredAction):
     deviation_type: str  # 'lag' | 'stagnant' | 'starving' | 'silent'
     severity: str = "mid"  # 'low' | 'mid' | 'high'
     message: str = ""
+    # 仅 lag 有：时间脊柱"应到"百分比 0-100；无日期/非 lag 为 None
+    expected_progress: Optional[float] = None
+    # 仅 lag 有：实际加权进度 0-100
+    actual_progress: Optional[float] = None
 
 
 class WeeklyReportAction(StructuredAction):
@@ -155,8 +159,13 @@ _EXTRACT_SYSTEM_PROMPT = (
     "若是能在近期内（约 30 天内）完成的具体任务 → 'short'。\n"
     "3. polaris：用一句话提炼这个目标的『北极星』内核（它为什么重要）。\n"
     "4. milestones：拆 2-4 个可执行的子步骤。\n"
-    "5. 若是 short 目标且有大致期限，给出 due_days 估算；long 目标不要填。\n"
-    "6. 没有清晰目标时，不要调用工具，正常简短回应即可。"
+    "5. 时间：start_date 用 ISO(YYYY-MM-DD)，用户没说开始就填今天；end_date 是目标达成日（long/short 都要尽量给，如『10 月前』→ 2026-10-31）。short 仍可给 due_days(剩余天数) 便于展示。\n"
+    "6. plan：统一计划树，2-4 个节点，每个含 kind(title 必填)：\n"
+    "   - kr：可量化关键结果，给 start_value/current_value(默认 0)/target_value/unit(如 '分'/'kg')，如『雅思总分 7.0(现 6.5)』。\n"
+    "   - milestone：不可量化节点(如『报名考试』)，done 与否。\n"
+    "   - cadence：节奏类行动，给 freq_per_week(如每周 3 次)。\n"
+    "   weight 建议 0.1-1.0，多个节点总和≈1；不确定就留默认 1.0(前端等权)。\n"
+    "7. 没有清晰目标时，不要调用工具，正常简短回应即可。"
 )
 
 _CREATE_GOAL_TOOL: Dict = {
@@ -191,7 +200,33 @@ _CREATE_GOAL_TOOL: Dict = {
                 },
                 "due_days": {
                     "type": "integer",
-                    "description": "short 目标的预计完成天数（约 30 天内）；long 目标不填",
+                    "description": "short 目标的预计剩余天数（约 30 天内）；long 目标不填",
+                },
+                "start_date": {
+                    "type": "string",
+                    "description": "开始日期 ISO(YYYY-MM-DD)；用户没说开始就填今天",
+                },
+                "end_date": {
+                    "type": "string",
+                    "description": "目标达成日期 ISO(YYYY-MM-DD)，long/short 都尽量给",
+                },
+                "plan": {
+                    "type": "array",
+                    "description": "统一计划树 2-4 节点；kind=kr|milestone|cadence",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "kind": {"type": "string", "enum": ["kr", "milestone", "cadence"]},
+                            "title": {"type": "string"},
+                            "weight": {"type": "number", "description": "0.1-1.0，多节点总和≈1；默认 1.0"},
+                            "start_value": {"type": "number"},
+                            "current_value": {"type": "number"},
+                            "target_value": {"type": "number"},
+                            "unit": {"type": "string"},
+                            "freq_per_week": {"type": "integer"}
+                        },
+                        "required": ["kind", "title"],
+                    },
                 },
             },
             "required": ["title", "type"],
@@ -674,6 +709,8 @@ class DeviationOut(BaseSchema):
     deviation_type: str
     severity: str
     message: str
+    expected_progress: Optional[float] = None
+    actual_progress: Optional[float] = None
 
 
 class WeeklyReportOut(BaseSchema):
@@ -821,6 +858,7 @@ import contextlib
 _STAGNANT_DAYS_SHORT = 7
 _STARVING_DAYS_LONG = 14
 _LAG_PROGRESS_THRESHOLD = 50
+_LAG_EXPECTED_GAP = 15  # 时间脊柱：实际比"应到进度"落后≥15个百分点即判 lag
 
 
 def _parse_date(s):
@@ -833,6 +871,81 @@ def _parse_date(s):
         except ValueError:
             continue
     return None
+
+
+def _expected_progress(start_date, end_date, due_days, today) -> float:
+    """时间脊柱：基于开始/达成日返回今天"应该完成"的进度 0-100；无法计算返回 -1。
+
+    兼容 short 目标：无 end_date 但有 due_days 时按 start+due_days 推导 end。
+    镜像前端 goalLogic.ets:expectedProgress，并补充 short 的 due_days→end 推导
+    （前端 short mock 仅靠 endDate，后端 short 仅持 start_date+due_days）。
+    """
+    from datetime import timedelta
+    start = _parse_date(start_date)
+    if start is None:
+        return -1.0
+    end = _parse_date(end_date)
+    if end is None and due_days:
+        try:
+            end = start + timedelta(days=int(due_days))
+        except (TypeError, ValueError):
+            end = None
+    if end is None:
+        return -1.0
+    total_days = (end - start).days
+    if total_days <= 0:
+        return 100.0
+    elapsed_days = (today - start).days
+    return max(0.0, min(100.0, elapsed_days / total_days * 100))
+
+
+def _plan_item_progress(item: dict) -> float:
+    """单计划节点进度 0-100；镜像前端 goalLogic.ets:planItemProgress。
+
+    item 为落库 JSON dict（snake_case 字段：kind/weight/start_value/
+    current_value/target_value/freq_per_week/done_this_week/done）。
+    """
+    if not isinstance(item, dict):
+        return 0.0
+    kind = item.get("kind")
+    if kind == "kr":
+        s = item.get("start_value") or 0
+        c = item.get("current_value") or 0
+        t = item.get("target_value")
+        if t is None or t == s:
+            return 100.0 if (c is not None and c >= (t or 0)) else 0.0
+        return max(0.0, min(100.0, (c - s) / (t - s) * 100))
+    if kind == "cadence":
+        freq = item.get("freq_per_week") or 0
+        if freq <= 0:
+            return 0.0
+        done = item.get("done_this_week") or 0
+        return max(0.0, min(100.0, done / freq * 100))
+    # milestone 及其他
+    return 100.0 if item.get("done") else 0.0
+
+
+def _compute_plan_progress(goal) -> float:
+    """目标统一进度 = Σ(权重×节点进度)/Σ权重；无计划树回退 goal.progress。
+
+    镜像前端 goalLogic.ets:computePlanProgress。goal.plan 为落库 JSON list。
+    """
+    items = goal.plan if isinstance(getattr(goal, "plan", None), list) else []
+    if not items:
+        return float(goal.progress if goal.progress is not None else 0)
+    wsum = 0.0
+    acc = 0.0
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        w = it.get("weight") or 1.0
+        if w <= 0:
+            w = 1.0
+        wsum += w
+        acc += w * _plan_item_progress(it)
+    if wsum <= 0:
+        return float(goal.progress if goal.progress is not None else 0)
+    return round(acc / wsum)
 
 
 async def _compute_deviation(ctx: CapabilityContext) -> List[StructuredAction]:
@@ -866,35 +979,53 @@ async def _compute_deviation(ctx: CapabilityContext) -> List[StructuredAction]:
             for g in goals:
                 title = g.title
                 gid = g.id
-                # —— 滞后（lag）：时间过半而进度 < 50% ——
+                # —— 滞后（lag）：实际加权进度 vs 时间脊柱"应到进度" ——
+                actual = _compute_plan_progress(g)
+                expected = _expected_progress(g.start_date, g.end_date, g.due_days, date.today())
                 lag = False
-                if g.type == "short" and g.due_days:
-                    start = _parse_date(g.start_date)
-                    if start:
-                        elapsed = (date.today() - start).days
-                        if elapsed > g.due_days / 2 and g.progress < _LAG_PROGRESS_THRESHOLD:
-                            lag = True
-                elif g.type == "long" and g.end_date:
-                    end = _parse_date(g.end_date)
-                    start = _parse_date(g.start_date)
-                    if end and start and start < end:
-                        total = (end - start).days
-                        remaining = (end - date.today()).days
-                        done_m = sum(1 for m in g.milestones if m.status == "done")
-                        total_m = len(g.milestones) or 1
-                        ms_ratio = done_m / total_m
-                        if remaining < total / 2 and (
-                            g.progress < _LAG_PROGRESS_THRESHOLD and ms_ratio < 0.5
-                        ):
-                            lag = True
+                gap = 0.0
+                if expected >= 0:
+                    # 有时间脊柱：实际比应到进度落后 ≥ 阈值即滞后
+                    gap = expected - actual
+                    if gap >= _LAG_EXPECTED_GAP:
+                        lag = True
+                else:
+                    # 无日期（老数据/缺 start）：回退原"过半程"硬判断，保持兼容
+                    if g.type == "short" and g.due_days and g.start_date:
+                        start = _parse_date(g.start_date)
+                        if start:
+                            elapsed = (date.today() - start).days
+                            if elapsed > g.due_days / 2 and g.progress < _LAG_PROGRESS_THRESHOLD:
+                                lag = True
+                                gap = _LAG_PROGRESS_THRESHOLD - actual
+                    elif g.type == "long" and g.end_date and g.start_date:
+                        start = _parse_date(g.start_date)
+                        end = _parse_date(g.end_date)
+                        if end and start and start < end:
+                            total = (end - start).days
+                            remaining = (end - date.today()).days
+                            done_m = sum(1 for m in g.milestones if m.status == "done")
+                            total_m = len(g.milestones) or 1
+                            ms_ratio = done_m / total_m
+                            if remaining < total / 2 and (
+                                g.progress < _LAG_PROGRESS_THRESHOLD and ms_ratio < 0.5
+                            ):
+                                lag = True
+                                gap = _LAG_PROGRESS_THRESHOLD - actual
                 if lag:
-                    gap = _LAG_PROGRESS_THRESHOLD - g.progress
                     sev = "high" if gap >= 30 else "mid"
+                    if expected >= 0:
+                        message = (f"「{title}」按时间应完成 {expected:.0f}%，"
+                                   f"实际仅 {actual:.0f}%，需加快节奏")
+                    else:
+                        message = f"「{title}」已过半程但进度仅 {actual:.0f}%，需加快节奏"
                     actions.append(DeviationAction(
                         goal_id=gid,
                         deviation_type="lag",
                         severity=sev,
-                        message=f"「{title}」已过半程但进度仅 {g.progress}%，需加快节奏",
+                        message=message,
+                        expected_progress=expected if expected >= 0 else None,
+                        actual_progress=actual,
                     ))
 
                 # —— 停滞/饥饿：基于最近打卡间隔 ——
@@ -906,7 +1037,7 @@ async def _compute_deviation(ctx: CapabilityContext) -> List[StructuredAction]:
                         )
                     )
                 ).scalar()
-                ref = last or start or (g.created_at.date() if g.created_at else date.today())
+                ref = last or _parse_date(g.start_date) or (g.created_at.date() if g.created_at else date.today())
                 days_since = (date.today() - ref).days
                 if g.type == "short" and days_since > _STAGNANT_DAYS_SHORT:
                     sev = "high" if days_since > _STAGNANT_DAYS_SHORT * 2 else "mid"

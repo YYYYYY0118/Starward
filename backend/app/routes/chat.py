@@ -787,6 +787,8 @@ async def get_deviations(current_user: User = Depends(get_current_user)):
             deviation_type=a.deviation_type,
             severity=a.severity,
             message=a.message,
+            expected_progress=a.expected_progress,
+            actual_progress=a.actual_progress,
         )
         for a in actions
     ]
