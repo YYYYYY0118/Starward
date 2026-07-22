@@ -17,12 +17,41 @@ export interface Milestone {
   note?: string;            // 进度说明，如「预计 9 月」「模拟达成」
 }
 
+// 统一计划树节点类型（创建目标时 AI 抽取，详情页渲染、用户可改）
+export type PlanKind = 'kr' | 'milestone' | 'cadence';
+
+// 可量化关键结果：自动算 % = (current-start)/(target-start)，夹到 0-100
+export interface KR {
+  startValue: number;
+  currentValue: number;
+  targetValue: number;
+  unit?: string;            // 如「分」「kg」「篇」
+}
+
+// 节奏类行动：按打卡频次算达成率（freqPerWeek 配合 weekCheckIns 等记录）
+export interface Cadence {
+  freqPerWeek: number;       // 每周目标次数，如 3
+  doneThisWeek: number;      // 本周已完成次数（由打卡记录回填）
+}
+
+// 计划树节点：kind 区分三类，weight 加权求和得 goal 进度
+export interface PlanItem {
+  id: string;
+  kind: PlanKind;
+  title: string;
+  weight: number;            // 0.1-1.0；多节点总和≈1；默认 1.0(等权)
+  kr?: KR;
+  cadence?: Cadence;
+  done?: boolean;            // milestone 类：完成与否
+}
+
 export interface TodayTask {
   title: string;        // 今日任务名，如「单词」
   question: string;     // 问句，如「背了没有？」
   options: string[];     // 快捷选项，默认 ['完成', '做了一部分', '没做...']
   status: TodayStatus;   // 今日打卡状态
   streakDays: number;    // 连续天数（卡片内显示）
+  weekCheckIns?: boolean[]; // 最近 7 天打卡情况（index 0=6 天前, 6=今天）；缺省时今日页整行回退为全灰占位
 }
 
 export interface Goal {
@@ -46,6 +75,7 @@ export interface Goal {
   startDate?: string;      // 开始日期，如 2026-06-01
   endDate?: string;        // 目标日期，如 2026-10
   aiAssessment?: string;   // AI 可行性评估结论
+  plan?: PlanItem[];       // 统一计划树（kr|milestone|cadence + weight）；有则详情页渲染它，无则回退 milestones
 }
 
 // 候航区项（v2 将原「停车场」改名为「候航区」：暂存想法，周检视回收）
@@ -71,6 +101,8 @@ export interface Deviation {
   type: DeviationType;
   severity: DeviationSeverity;
   message: string;
+  expectedProgress?: number;  // 仅 lag 有：时间脊柱"应到"百分比 0-100
+  actualProgress?: number;    // 仅 lag 有：实际加权进度 0-100
 }
 
 // 周报（F9 /api/chat/weekly-report 取最新 与 /api/chat/weekly-review 生成落库；快照语义：截至本周一的目标状态汇总）
@@ -108,6 +140,7 @@ export interface ChatMessage {
   // —— goal_delete 删除确认卡专用（/api/chat/capabilities 返回的 intents 经本地匹配后投影）——
   deleteGoalId?: string;  // 待删目标 id（前端在 this.goals 中按标题匹配得到）
   deleteTitle?: string;   // 待删目标展示标题
+  draft?: GoalDraftCreate;  // 完整抽取草稿（创建时回写，避免 saveGoalDraft 裁剪重建丢 plan/日期）
 }
 
 // 里程碑输入（抽取端点/草稿共用；禁用内联 { title: string } 对象字面量类型，ArkTS 10605040）
@@ -125,6 +158,7 @@ export interface GoalDraftCreate {
   dueDays?: number;
   startDate?: string;
   endDate?: string;
+  plan?: PlanItem[];      // 统一计划树（kr|milestone|cadence + weight）
 }
 
 // 由抽取草稿构造一个前端 Goal（默认值：新建、绿色健康、进度 0）
@@ -149,6 +183,7 @@ export function buildGoalFromDraft(d: GoalDraftCreate): Goal {
     dueDays: d.dueDays,
     startDate: d.startDate,
     endDate: d.endDate,
+    plan: d.plan,
   };
 }
 
@@ -180,7 +215,8 @@ export const goals: Goal[] = [
       question: '背了没有？',
       options: ['完成', '做了一部分', '没做...'],
       status: 'none',
-      streakDays: 12
+      streakDays: 12,
+      weekCheckIns: [true, true, true, true, true, true, true]
     }
   },
   {
@@ -208,7 +244,8 @@ export const goals: Goal[] = [
       question: '今天做了吗？',
       options: ['完成', '做了一部分', '没做...'],
       status: 'none',
-      streakDays: 0
+      streakDays: 0,
+      weekCheckIns: [false, false, false, false, false, false, false]
     }
   },
   // 短期冲刺：行动清单 + 截止 D-day（不设里程碑）
@@ -221,6 +258,7 @@ export const goals: Goal[] = [
     nextAction: '今晚内部评审',
     streakDays: 9,
     dueDays: 14,
+    startDate: '2026-07-14',
     currentActions: ['收集数据来源', '写初稿', '内部评审'],
     stardust: 5,
     badges: ['冲刺按时完成'],
@@ -231,7 +269,8 @@ export const goals: Goal[] = [
       question: '推进了吗？',
       options: ['完成', '做了一部分', '没做...'],
       status: 'none',
-      streakDays: 9
+      streakDays: 9,
+      weekCheckIns: [true, true, true, true, true, true, true]
     }
   },
   {
@@ -243,6 +282,7 @@ export const goals: Goal[] = [
     nextAction: '今天背 20 个词',
     streakDays: 5,
     dueDays: 14,
+    startDate: '2026-07-14',
     currentActions: ['背 20 个单词', '复习昨日错词'],
     endDate: '2026-07-28',
     aiAssessment: '每天约 15 分钟，14 天连续打卡可行 · 风险低',
@@ -251,7 +291,8 @@ export const goals: Goal[] = [
       question: '背完了吗？',
       options: ['完成', '做了一部分', '没做...'],
       status: 'none',
-      streakDays: 5
+      streakDays: 5,
+      weekCheckIns: [true, true, true, true, true, true, false]
     }
   },
   {
@@ -262,6 +303,7 @@ export const goals: Goal[] = [
     health: 'yellow',
     nextAction: '今晚读前 3 章',
     dueDays: 14,
+    startDate: '2026-07-14',
     currentActions: ['读完前 3 章', '做读书笔记', '排定剩余章节计划'],
     endDate: '2026-07-28',
     aiAssessment: '前两周进度偏慢，需每天投入约 45 分钟才能按期读完 · 建议加锁',
@@ -270,7 +312,8 @@ export const goals: Goal[] = [
       question: '动笔了吗？',
       options: ['完成', '做了一部分', '没做...'],
       status: 'none',
-      streakDays: 2
+      streakDays: 2,
+      weekCheckIns: [false, false, false, false, false, true, true]
     }
   }
 ];

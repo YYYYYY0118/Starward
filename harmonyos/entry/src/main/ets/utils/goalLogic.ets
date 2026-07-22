@@ -4,7 +4,7 @@
 // 本文件不依赖 @Component / @ohos 系统 API，可在 Hypium 单元测试中直接调用。
 // 路径：entry/src/main/ets/utils/goalLogic.ets
 
-import { Goal, Health, MilestoneStatus } from '../models';
+import { Goal, Health, MilestoneStatus, PlanItem } from '../models';
 
 // 健康三色唯一真相源（与 resources/base/element/color.json 的
 // health_green / health_yellow / health_red 保持一致；代码用十六进制而非 $r，
@@ -102,3 +102,99 @@ export function milestoneLabel(s: MilestoneStatus): string {
 export const ACCENT_WARN = '#E6A53C';              // 类型标签（长期/短期）、警示橙
 export const SUCCESS_GREEN = '#57A64B';            // AI 可行性评估绿
 export const SUCCESS_BG = 'rgba(87,166,75,0.08)'; // AI 评估块背景
+
+// ===== 统一计划树进度（替代写死 Q12 的 0.6 里程碑 + 0.4 行动硬拆） =====
+
+// 安全解析 'YYYY-MM-DD' → 时间戳毫秒；非法返回 NaN（避开 ArkTS 对 Date.parse 的限制）
+const MS_PER_DAY: number = 86400000;
+
+// 0-100 夹值（进度/百分比统一收口）
+function clampPct(x: number): number {
+  return Math.max(0, Math.min(100, x));
+}
+
+function isoToTime(iso?: string): number {
+  if (!iso || iso.length < 10) {
+    return NaN;
+  }
+  const parts: string[] = iso.split('-');
+  if (parts.length < 3) {
+    return NaN;
+  }
+  const y: number = parseInt(parts[0], 10);
+  const mo: number = parseInt(parts[1], 10) - 1;
+  const d: number = parseInt(parts[2], 10);
+  if (isNaN(y) || isNaN(mo) || isNaN(d)) {
+    return NaN;
+  }
+  return new Date(y, mo, d).getTime();
+}
+
+// 单个计划节点进度 0-100
+export function planItemProgress(item: PlanItem): number {
+  switch (item.kind) {
+    case 'kr': {
+      const k = item.kr;
+      if (!k || k.targetValue === k.startValue) {
+        return k && k.currentValue >= k.targetValue ? 100 : 0;
+      }
+      const p: number = ((k.currentValue - k.startValue) / (k.targetValue - k.startValue)) * 100;
+      return clampPct(p);
+    }
+    case 'cadence': {
+      const c = item.cadence;
+      if (!c || c.freqPerWeek <= 0) {
+        return 0;
+      }
+      const p: number = (c.doneThisWeek / c.freqPerWeek) * 100;
+      return clampPct(p);
+    }
+    case 'milestone':
+    default:
+      return item.done ? 100 : 0;
+  }
+}
+
+// 目标统一进度 = Σ(权重 × 节点进度) / Σ(权重)；无计划树则回退到已存 progress
+export function computePlanProgress(goal: Goal): number {
+  const items: PlanItem[] = goal.plan ?? [];
+  if (items.length === 0) {
+    return goal.progress;
+  }
+  let wsum: number = 0;
+  let acc: number = 0;
+  for (const it of items) {
+    const w: number = it.weight > 0 ? it.weight : 1;
+    wsum += w;
+    acc += w * planItemProgress(it);
+  }
+  return wsum > 0 ? Math.round(acc / wsum) : goal.progress;
+}
+
+// 时间应有的进度（驱动防偏离）：0-100；缺开始/达成日返回 -1（未知）
+// 逐字镜像后端 capabilities.py:_expected_progress：startDate 缺失即视为未知（返 -1）；
+// short 目标若缺 endDate，用 startDate + dueDays 推导 end；与后端语义完全对齐。
+export function expectedProgress(goal: Goal, todayISO: string): number {
+  const s: number = isoToTime(goal.startDate);
+  if (isNaN(s)) {
+    return -1;
+  }
+  let e: number = isoToTime(goal.endDate);
+  if (isNaN(e) && goal.dueDays) {
+    e = s + goal.dueDays * MS_PER_DAY;
+  }
+  if (isNaN(e)) {
+    return -1;
+  }
+  const totalDays: number = (e - s) / MS_PER_DAY;
+  if (totalDays <= 0) {
+    return 100;
+  }
+  const t: number = isoToTime(todayISO);
+  if (isNaN(t)) {
+    return -1;
+  }
+  const elapsedDays: number = (t - s) / MS_PER_DAY;
+  const p: number = (elapsedDays / totalDays) * 100;
+  return clampPct(p);
+}
