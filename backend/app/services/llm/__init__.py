@@ -4,6 +4,7 @@
 密钥缺失时 ``available=False``，调用时抛 ``ProviderUnavailableError``，
 由路由层 try/except 兜底返回友好提示。
 """
+from app.core.config import settings
 from app.services.llm.base import (
     LLMProvider,
     ProviderUnavailableError,
@@ -11,6 +12,7 @@ from app.services.llm.base import (
 from app.services.llm.volcengine import VolcengineProvider
 
 _PROVIDER: "LLMProvider | None" = None
+_LIGHTWEIGHT_PROVIDER: "LLMProvider | None" = None
 
 
 def get_provider() -> LLMProvider:
@@ -25,8 +27,23 @@ def get_provider() -> LLMProvider:
     return _PROVIDER
 
 
+def get_lightweight_provider() -> LLMProvider:
+    """记忆抽取/摘要等旁路任务用的轻量 provider（懒加载单例）。
+
+    指向 ``VOLCENGINE_LIGHTWEIGHT_MODEL``；留空时回退到主模型，
+    行为与 ``get_provider`` 一致（零风险切换）。记忆 Agent 默认使用它降成本。
+    """
+    global _LIGHTWEIGHT_PROVIDER
+    if _LIGHTWEIGHT_PROVIDER is None:
+        _LIGHTWEIGHT_PROVIDER = VolcengineProvider(
+            model=settings.VOLCENGINE_LIGHTWEIGHT_MODEL or None
+        )
+    return _LIGHTWEIGHT_PROVIDER
+
+
 __all__ = [
     "get_provider",
+    "get_lightweight_provider",
     "LLMProvider",
     "VolcengineProvider",
     "ProviderUnavailableError",

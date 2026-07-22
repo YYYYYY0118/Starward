@@ -23,9 +23,9 @@ _TIMEOUT = 30.0
 class VolcengineProvider(LLMProvider):
     """火山方舟 doubao 提供方（OpenAI 兼容协议）。"""
 
-    def __init__(self) -> None:
+    def __init__(self, model: Optional[str] = None) -> None:
         self.name = "volcengine"
-        self.model = settings.VOLCENGINE_MODEL
+        self.model = model or settings.VOLCENGINE_MODEL
         self.api_key = settings.VOLCENGINE_API_KEY
         self.base_url = settings.VOLCENGINE_BASE_URL.rstrip("/")
         self.available = bool(self.api_key)

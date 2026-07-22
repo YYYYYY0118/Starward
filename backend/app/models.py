@@ -91,6 +91,7 @@ class Goal(Base):
     start_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
     end_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
     ai_assessment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    plan: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # PlanItem[]: 统一计划树(kr|milestone|cadence + weight)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
 
@@ -210,6 +211,10 @@ class Conversation(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=_utcnow, onupdate=_utcnow
     )
+    # L2 情景摘要（Q39 压缩的语义补丁）：被滑动窗口砍掉的较早轮次由 LLM 浓缩为此字段，
+    # 后续对话以 [早期对话摘要] 注入 system，避免「只留最近 6 轮」丢前情。
+    # 与 L3 软事实（Memory 表，跨会话长期）区分：本列是「本次会话内」的情景回填，按会话隔离。
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class Message(Base):
@@ -232,3 +237,33 @@ class Message(Base):
     role: Mapped[str] = mapped_column(String(16), default="user")  # user | assistant
     content: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class Memory(Base):
+    """L3 语义记忆写入侧（Q37/Q38 落库半边）：对话中由 LLM 沉淀的长期事实片段。
+
+    - 与结构化表（Goal/Alert/WeeklyReport）互补：后者是「硬事实」，本表收用户随口
+      提及的「软事实」（偏好/习惯/情境/约束），由 STREAM_END 后 LLM 提取、语义去重落库。
+    - 记忆是 user_id 级的，独立于会话生命周期：``source_conversation_id`` 仅溯源、
+      不建外键，避免会话删除级联清掉记忆；对所有会话/多会话天然生效。
+    - ``importance`` 1-3 用于召回排序与预算分配；``last_reinforced_at`` 在重复/冲突更新时
+      刷新，可作陈旧度信号（后续 TTL/归档参考）。
+    """
+
+    __tablename__ = "memories"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    content: Mapped[str] = mapped_column(Text)
+    category: Mapped[str] = mapped_column(
+        String(32), default="context"
+    )  # preference | habit | context | constraint
+    importance: Mapped[int] = mapped_column(Integer, default=2)  # 1-3
+    # 仅溯源，不建外键：记忆独立于会话生命周期（会话删除不级联清记忆）
+    source_conversation_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    last_reinforced_at: Mapped[datetime] = mapped_column(
+        DateTime, default=_utcnow, onupdate=_utcnow
+    )

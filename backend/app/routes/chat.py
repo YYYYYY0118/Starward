@@ -7,6 +7,7 @@ P2.4 能力聚合（A0）：对话流结束后调用 ``/api/chat/capabilities``�
 统一筛 trigger 匹配 + precondition 通过的能力，合并 tool_schema 成一次 Function Calling，
 路由 parse → side_effect → StructuredAction[]，返回 drafts（目标草稿）/ intents（删除意图）。
 """
+import asyncio
 import json
 import logging
 import contextlib
@@ -23,8 +24,9 @@ from sqlalchemy.orm import selectinload
 from app.api.deps import get_current_user
 from app.core.config import settings
 from app.core.db import get_db
-from app.models import Alert, Conversation, Goal, Message, User, WeeklyReport
-from app.services.llm import get_provider
+from app.models import Alert, Conversation, Goal, Memory, Message, User, WeeklyReport
+from app.services.llm import get_provider, get_lightweight_provider
+from app.agents.memory_agent import enqueue_memory
 from app.capabilities import (
     CapabilityOrchestrator,
     CapabilityContext,
@@ -70,8 +72,25 @@ MEMORY_MAX_TOKENS = 500  # 约占 1500 字符；限量避免挤占 history 空�
 _MEMORY_HEADER = "\n\n[用户目标上下文]\n"
 
 
+async def _latest_weekly_report(db: AsyncSession, user_id: int):
+    """查最新一份周报；超 2 周视为陈旧不注入。异常降级为 None。"""
+    try:
+        rep_row = (
+            await db.execute(
+                select(WeeklyReport)
+                .where(WeeklyReport.user_id == user_id)
+                .order_by(WeeklyReport.week_start.desc())
+            )
+        ).scalars().first()
+        if rep_row is not None and (date.today() - rep_row.week_start).days <= 14:
+            return rep_row
+    except Exception:
+        return None
+    return None
+
+
 async def _query_memory_data(db: AsyncSession, user_id: int):
-    """L3 召回：查目标/告警/近期周报三表，返回 ``(goals, alerts, rep)`` 元组。
+    """L3 召回：查目标/告警/近期周报/用户长期记忆四表，返回 ``(goals, alerts, rep, mems)``。
 
     仅做查询与筛选（limit/排序/陈旧过滤），不含格式化；
     与拼装逻辑分离，便于单测与后续扩展（如加索引、换召回策略）。
@@ -95,42 +114,42 @@ async def _query_memory_data(db: AsyncSession, user_id: int):
     alerts = sorted(alert_rows, key=lambda a: health_rank.get(a.level, 3))[:3]
 
     # 3) WeeklyReport：最新一份且距今 ≤2 周。
-    rep = None
-    try:
-        rep_row = (
-            await db.execute(
-                select(WeeklyReport)
-                .where(WeeklyReport.user_id == user_id)
-                .order_by(WeeklyReport.week_start.desc())
-            )
-        ).scalars().first()
-        if rep_row is not None and (date.today() - rep_row.week_start).days <= 14:
-            rep = rep_row
-    except Exception:
-        rep = None
+    rep = await _latest_weekly_report(db, user_id)
 
-    return goals, alerts, rep
+    # 4) Memory：用户长期记忆（软事实），最重要+最近 ≤3 条。
+    mems = (
+        await db.execute(
+            select(Memory)
+            .where(Memory.user_id == user_id)
+            .order_by(Memory.importance.desc(), Memory.last_reinforced_at.desc())
+            .limit(3)
+        )
+    ).scalars().all()
+
+    return goals, alerts, rep, mems
 
 
 async def _build_user_memory_block(db: AsyncSession, user_id: int) -> str:
-    """L3 语义记忆召回：拼出用户真实目标/偏离/周报，作为 system prompt 的事实骨架。
+    """L3 语义记忆召回：拼出用户真实目标/偏离/周报/长期记忆，作为 system prompt 的事实骨架。
 
     - 零额外 LLM 成本（纯查库，user_id 已建 index）。
-    - 按优先级截断至 ``MEMORY_MAX_TOKENS``：goals/alerts 最高，周报摘要次之，周报细节最低。
-    - 同优先级下 goals 先于 alerts 保留（goals 是核心事实骨架）。
+    - 按优先级截断至 ``MEMORY_MAX_TOKENS``：goals/alerts 硬事实最高，memory 软事实次之，
+      周报摘要再次之，周报细节最低。
     - 无数据返回空串，调用方据此决定是否拼 header。
     """
-    goals, alerts, rep = await _query_memory_data(db, user_id)
+    goals, alerts, rep, mems = await _query_memory_data(db, user_id)
 
-    # 组装带优先级的块（index 用于同优先级保序：goals→alerts→weekly）。
+    # 组装带优先级的块（index 用于同优先级保序：goals→alerts→memory→weekly）。
     blocks: List[tuple] = []
     if goals:
         blocks.append((1, 0, _fmt_goals(goals)))
     if alerts:
         blocks.append((1, 1, _fmt_alerts(alerts)))
+    if mems:
+        blocks.append((2, 0, _fmt_memories(mems)))
     if rep is not None:
-        blocks.append((2, 2, _fmt_weekly_summary(rep)))
-        blocks.append((3, 3, _fmt_weekly_detail(rep)))
+        blocks.append((2, 1, _fmt_weekly_summary(rep)))
+        blocks.append((3, 1, _fmt_weekly_detail(rep)))
 
     if not blocks:
         return ""
@@ -184,6 +203,15 @@ def _fmt_alerts(alerts: List[Alert]) -> str:
     return "\n".join(lines)
 
 
+def _fmt_memories(mems: List[Memory]) -> str:
+    cat_cn = {"preference": "偏好", "habit": "习惯", "context": "情境", "constraint": "约束"}
+    lines = ["用户提及的偏好/习惯（长期有效）："]
+    for m in mems:
+        cat = cat_cn.get(m.category, m.category)
+        lines.append(f"· [{cat}] {m.content}")
+    return "\n".join(lines)
+
+
 def _fmt_weekly_summary(rep: WeeklyReport) -> str:
     ws = rep.week_start.isoformat() if rep.week_start else ""
     rate = int(round(rep.completion_rate))
@@ -207,16 +235,111 @@ def _truncate_text(text: str, max_tokens: int) -> str:
     return text[:max_chars].rstrip() + "…"
 
 
+# ——— L2 情景摘要（Q39 压缩的语义补丁）———
+# 当一次对话的 history 超预算、较早轮次被 _compress_messages 砍掉时，不再用空泛的
+# 「已省略」占位，而是由 LLM 把这些较早轮次浓缩进 Conversation.summary，
+# 后续对话以 [早期对话摘要] 注入 system，保留「这次聊了什么」的前情。
+# 与 L3（Memory 表，跨会话长期软事实）互补：L2 是会话内情景回填（按会话隔离）。
+SUMMARY_MAX_TOKENS = 400  # 摘要预算（≈1200 字符）；与 MEMORY_MAX_TOKENS 同级但用途不同
+_SUMMARY_HEADER = "\n\n[早期对话摘要]\n"
+_SUMMARY_PROMPT = """你是会话摘要器。请把用户的早期对话轮次压缩为简短的情景摘要，保留对后续对话有用的关键信息（目标、决定、偏好、未决问题），丢弃闲聊与冗余。
+
+【已有摘要】（若存在，请在其基础上整合新内容，不要简单拼接重复）
+{existing}
+
+【本次需整合的新轮次】
+{new_turns}
+
+输出：一段中文摘要，限制在 {budget} 字以内，简洁连贯。只输出摘要本身，不要任何解释。"""
+
+
+async def _summarize_dropped_turns(
+    provider, dropped_text: str, existing_summary: str
+) -> Optional[str]:
+    """调 LLM 把被砍的早期轮次整合进既有摘要。任何失败返回 None（降级为空摘要）。"""
+    system = _SUMMARY_PROMPT.format(
+        existing=existing_summary or "（无）",
+        new_turns=dropped_text,
+        budget=SUMMARY_MAX_TOKENS * 3,
+    )
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": "请根据以上指示生成整合后的早期对话摘要。"},
+    ]
+    try:
+        raw = await provider.chat(messages)
+    except Exception:
+        logger.warning("L2 summary LLM call failed", exc_info=True)
+        return None
+    return raw.strip() if raw else None
+
+
+def _build_dropped_text(history: list | None) -> Optional[str]:
+    """取被滑动窗口砍掉的较早轮次（history[:-12]）拼成纯文本；无需摘要返回 None。"""
+    if not history or len(history) <= 12:
+        return None
+    dropped = history[:-12]
+    text = "\n".join(f"{h.role}: {h.content}" for h in dropped)
+    return text if text.strip() else None
+
+
+def _merge_short_summary(existing: Optional[str], dropped_text: str) -> str:
+    """短路径：较早内容已在预算内，直接追加并截断，不调 LLM。"""
+    base = (existing or "").strip()
+    merged = (base + "\n" + dropped_text).strip() if base else dropped_text
+    return _truncate_text(merged, SUMMARY_MAX_TOKENS)
+
+
+async def _ensure_conversation_summary(
+    db: AsyncSession,
+    conv: Conversation,
+    history: list | None,
+    provider=None,
+) -> Optional[str]:
+    """L2 情景摘要核心：本次 history 超预算（较早轮次被砍）时，把较早轮次浓缩进 conv.summary。
+
+    - 较早轮次很短（≤预算）：_merge_short_summary 直接截断，不调 LLM（省成本）。
+    - 较早轮次超预算：_summarize_dropped_turns 在既有摘要上增量整合（用轻量模型降成本）。
+    - await 模式（非 fire-and-forget）：保证本次/下次对话即可复用该摘要；
+      用请求 db session 提交（与 L3 写入侧用独立 SessionLocal 不同，L2 需与消息同会话一致）。
+    """
+    dropped_text = _build_dropped_text(history)
+    if dropped_text is None:
+        return conv.summary
+    if _estimate_tokens([{"content": dropped_text}]) <= SUMMARY_MAX_TOKENS:
+        merged = _merge_short_summary(conv.summary, dropped_text)
+    else:
+        # L2 摘要用轻量模型（旁路任务降成本）；未配置则回退主模型。
+        # provider 参数保留以便测试注入假 provider。
+        if provider is None:
+            provider = get_lightweight_provider()
+        merged = await _summarize_dropped_turns(provider, dropped_text, conv.summary or "")
+        if merged:
+            merged = _truncate_text(merged, SUMMARY_MAX_TOKENS)
+    if not merged:
+        return conv.summary
+    conv.summary = merged
+    await db.commit()
+    return conv.summary
+
+
+# L3 语义记忆写入侧（抽取/落库/队列解耦）已迁出 → app/agents/memory_agent（见 MemoryAgent）。
+
+
 def _compress_messages(
     messages: List[Dict[str, str]],
     max_tokens: int,
     keep_recent_turns: int = 6,
+    history_summary: Optional[str] = None,
 ) -> List[Dict[str, str]]:
-    """Q39 上下文压缩（P0，确定性滑动窗口，零额外 LLM 成本）。
+    """Q39 上下文压缩（P0，确定性滑动窗口，零额外 LLM 成本）+ L2 语义补丁。
 
-    当估算 token 超 ``max_tokens``：保留 system + 一条「较早对话已省略」占位摘要
+    当估算 token 超 ``max_tokens``：保留 system + 一条「较早对话」摘要块
     + 最近 ``keep_recent_turns`` 轮（约 keep_recent_turns*2 条 user/assistant）+ 当前用户提问。
     始终保留 system 与最后一条（当前用户问题）。不修改原始存储的消息。
+
+    L2：若 ``history_summary`` 非空（来自 Conversation.summary 的 LLM 浓缩），用真实摘要块
+    替代空泛占位，把被砍掉的较早轮次的语义保留下来，而非彻底丢失前情。
     """
     if _estimate_tokens(messages) <= max_tokens or not messages:
         return messages
@@ -231,21 +354,35 @@ def _compress_messages(
         return system + rest[-(keep + 1):]
     omitted = len(rest) - (keep + 1)
     kept = rest[-(keep + 1):]
-    summary = {
-        "role": "system",
-        "content": (
-            f"[较早的 {omitted} 条对话已省略以控制上下文长度，"
-            f"仅保留最近 {keep_recent_turns} 轮与当前问题]"
-        ),
-    }
+    if history_summary and history_summary.strip():
+        # L2：用真实摘要块替代空泛占位，保留被砍轮次的语义
+        summary = {
+            "role": "system",
+            "content": (
+                f"[较早的 {omitted} 条对话已省略。]{_SUMMARY_HEADER}{history_summary}"
+            ),
+        }
+    else:
+        summary = {
+            "role": "system",
+            "content": (
+                f"[较早的 {omitted} 条对话已省略以控制上下文长度，"
+                f"仅保留最近 {keep_recent_turns} 轮与当前问题]"
+            ),
+        }
     return system + [summary] + kept
 
 
-def _build_messages(body: "ChatRequest", system_prompt: str) -> List[Dict[str, str]]:
+def _build_messages(
+    body: "ChatRequest",
+    system_prompt: str,
+    history_summary: Optional[str] = None,
+) -> List[Dict[str, str]]:
     """组装 OpenAI 兼容消息：system → 历史(ai 映射为 assistant) → 当前用户消息。
 
     chat / chat_stream / capabilities 共用，避免多处重复组装逻辑。
-    末尾按 ``CHAT_CONTEXT_MAX_TOKENS`` 做上下文压缩（Q39），超阈值则滑动窗口截断，
+    末尾按 ``CHAT_CONTEXT_MAX_TOKENS`` 做上下文压缩（Q39）+ L2 摘要注入，
+    超阈值则滑动窗口截断，被砍的较早轮次若有 ``history_summary`` 则以真实摘要块替代占位，
     不影响持久化进 DB 的原始消息。
     """
     messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
@@ -254,7 +391,11 @@ def _build_messages(body: "ChatRequest", system_prompt: str) -> List[Dict[str, s
             role = "assistant" if item.role == "ai" else item.role
             messages.append({"role": role, "content": item.content})
     messages.append({"role": "user", "content": body.content})
-    return _compress_messages(messages, settings.CHAT_CONTEXT_MAX_TOKENS)
+    return _compress_messages(
+        messages,
+        settings.CHAT_CONTEXT_MAX_TOKENS,
+        history_summary=history_summary,
+    )
 
 
 async def _get_or_create_conversation(
@@ -373,7 +514,6 @@ async def chat(
         logger.warning("memory recall failed, fall back to empty", exc_info=True)
         memory_block = ""
     system_prompt = base_prompt + _MEMORY_HEADER + memory_block if memory_block else base_prompt
-    messages = _build_messages(body, system_prompt)
 
     conv = await _get_or_create_conversation(db, current_user.id, body.conversation_id)
     db.add(
@@ -386,6 +526,12 @@ async def chat(
     )
 
     provider = get_provider()
+    # L2 情景摘要（await）：本次 history 超预算则 LLM 浓缩较早轮次进 conv.summary，
+    # 本次对话即可作为 [早期对话摘要] 注入，后续对话复用。
+    history_summary = await _ensure_conversation_summary(
+        db, conv, body.history or []
+    )
+    messages = _build_messages(body, system_prompt, history_summary=history_summary)
     try:
         reply = await provider.chat(messages)
     except Exception as exc:  # 兜底：provider 不可用或调用异常，不抛 500 打断前端
@@ -402,6 +548,7 @@ async def chat(
     )
     _touch_activity(db, current_user, conv)
     await db.commit()
+    enqueue_memory(current_user.id, conv.id, body.content, reply)
     return ChatResponse(content=reply, conversation_id=conv.id)
 
 
@@ -430,7 +577,6 @@ async def chat_stream(
         logger.warning("memory recall failed, fall back to empty", exc_info=True)
         memory_block = ""
     system_prompt = base_prompt + _MEMORY_HEADER + memory_block if memory_block else base_prompt
-    messages = _build_messages(body, system_prompt)
 
     conv = await _get_or_create_conversation(db, current_user.id, body.conversation_id)
     db.add(
@@ -445,6 +591,11 @@ async def chat_stream(
     await db.commit()  # 先落用户发言，流失败也不丢
 
     provider = get_provider()
+    # L2 情景摘要（await，在流式响应返回前算好，本次对话即注入）
+    history_summary = await _ensure_conversation_summary(
+        db, conv, body.history or []
+    )
+    messages = _build_messages(body, system_prompt, history_summary=history_summary)
     accumulated: List[str] = []
 
     async def generate():
@@ -467,6 +618,10 @@ async def chat_stream(
             # 流结束后持久化 assistant 消息（仅有内容时）
             await _persist_assistant_message(
                 db, conv, current_user, "".join(accumulated)
+            )
+            # L3 写入侧：STREAM_END 后投递 Memory Agent 异步沉淀（enqueue 快返回，不阻塞流式响应）
+            enqueue_memory(
+                current_user.id, conv.id, body.content, "".join(accumulated)
             )
 
     return StreamingResponse(

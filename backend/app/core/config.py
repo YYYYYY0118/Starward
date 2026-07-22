@@ -78,6 +78,8 @@ class Settings(BaseSettings):
     # 火山方舟模型/接入点 ID（doubao 系列，或你在方舟开通的 endpoint 如 ep-xxxx）。
     # 注意：不要填其他厂商模型名（如智谱 glm-*），方舟不认会导致调用失败。
     VOLCENGINE_MODEL: str = ""
+    # 轻量模型（记忆抽取/摘要等旁路任务用，降成本）。留空则回退到 VOLCENGINE_MODEL。
+    VOLCENGINE_LIGHTWEIGHT_MODEL: str = ""
 
     # 上下文压缩（Q39，P0）：组装 LLM 上下文时按「估算 token」做确定性滑动窗口截断，
     # 防止长对话超出模型上下文窗口（爆窗 4xx）或无效烧钱。估算 token 超此阈值即压缩：
