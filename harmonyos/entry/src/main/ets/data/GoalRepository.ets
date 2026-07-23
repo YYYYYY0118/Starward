@@ -42,6 +42,8 @@ export interface GoalRepository {
   createGoal(draft: GoalDraftCreate): Promise<void>;
   // —— 变更：删除目标（对话删除意图二次确认后调用）——
   deleteGoal(id: string): Promise<void>;
+  // —— 开发/测试辅助：后端已清空后同步置空前内存缓存（无需重拉，下次 bootstrap 亦为空）——
+  clearLocal(): void;
   getParkItems(): ReadonlyArray<ParkItem>;
   getAlerts(): ReadonlyArray<AlertItem>;
   // —— 防偏离引擎产出（B 引擎 /api/chat/deviations）：今日页预警卡片 / 星图亮度联动(F6) 共用 ——
@@ -334,6 +336,11 @@ class MockGoalRepository implements GoalRepository {
     this.notify();
   }
 
+  clearLocal(): void {
+    this._goals = [];
+    this.notify();
+  }
+
   getParkItems(): ReadonlyArray<ParkItem> {
     return this._parkItems;
   }
@@ -491,6 +498,12 @@ class HttpGoalRepository implements GoalRepository {
     this.notify();
   }
 
+  clearLocal(): void {
+    // 后端已由 /api/dev/clear 清空，前端内存同步置空即可（下次 bootstrap 拉取亦为空）
+    this._goals = [];
+    this.notify();
+  }
+
   getParkItems(): ReadonlyArray<ParkItem> {
     return this._parkItems;
   }
@@ -564,6 +577,7 @@ class BridgeGoalRepository implements GoalRepository {
   getGoalById(id: string): Goal | undefined { return this.active().getGoalById(id); }
   createGoal(draft: GoalDraftCreate): Promise<void> { return this.active().createGoal(draft); }
   deleteGoal(id: string): Promise<void> { return this.active().deleteGoal(id); }
+  clearLocal(): void { this.active().clearLocal(); }
   getParkItems(): ReadonlyArray<ParkItem> { return this.active().getParkItems(); }
   getAlerts(): ReadonlyArray<AlertItem> { return this.active().getAlerts(); }
   getDeviations(): ReadonlyArray<Deviation> { return this.active().getDeviations(); }

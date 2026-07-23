@@ -42,8 +42,8 @@ export function capsuleHealthColor(h: Health): string {
 }
 
 // 截止 D-day 文案；无截止日返回空串（调用方自行决定是否展示）
-export function formatDueDays(dueDays?: number): string {
-  return dueDays !== undefined ? `D-${dueDays}` : '';
+export function formatDueDays(dueDays?: number | null): string {
+  return dueDays != null ? `D-${dueDays}` : '';
 }
 
 // 计划状态轮播文案（精简，避免过长；超长由卡片内跑马灯滚动）

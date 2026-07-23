@@ -11,6 +11,7 @@
     { "name": "countdown_text", "value": "#B25000" },
     { "name": "bg_page", "value": "#FAFAFC" },
     { "name": "card_bg", "value": "#FFFFFF" },
+    { "name": "danger_bg", "value": "#FCEBEB" },
     { "name": "bubble_ai", "value": "#F2F2F7" }
   ]
 }

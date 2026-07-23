@@ -1,5 +1,5 @@
 // 对话页（F1 创建 / F2 打开即达 / F4 纠偏 / 周检视 的统一入口，对齐手机版 2a/2c/2d/2e）
-import { ChatMessage, DraftStep, Goal, GoalDraftCreate, Health, MilestoneInput, TodayStatus, TodayTask, Deviation, DeviationType, DeviationSeverity } from '../models';
+import { ChatMessage, Clarification, DraftStep, Goal, GoalDraftCreate, GoalType, Health, MilestoneInput, PlanItem, TodayStatus, TodayTask, Deviation, DeviationType, DeviationSeverity } from '../models';
 import { themeTokens, uiTokens } from '../theme';
 import { healthColor, capsuleHealthColor, goalStatusText, formatDueDays, SUCCESS_GREEN } from '../utils/goalLogic';
 import { goalRepository, RepoSnapshot, EMPTY_REPO_SNAPSHOT } from '../data/GoalRepository';
@@ -29,6 +29,7 @@ interface ChatHistoryItem {
 interface CapabilitiesResp {
   drafts: GoalDraftCreate[] | null;
   intents: DeleteIntentItem[] | null;
+  clarifications?: Clarification[];  // 草稿缺失槽位澄清清单（驱动可编辑表单标红必填）
 }
 
 // A0：删除意图条目（goalTitle 对齐后端 DeleteIntentOut.goal_title 的 camelCase 序列化）
@@ -803,7 +804,7 @@ export struct ChatPage {
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-            Text(g.type === 'short' && g.dueDays !== undefined ? formatDueDays(g.dueDays) : `${g.progress}%`)
+            Text(g.type === 'short' && g.dueDays != null ? formatDueDays(g.dueDays) : `${g.progress}%`)
               .fontSize(13)
               .fontColor(themeTokens(this.theme).textTertiary)
           }
@@ -874,86 +875,23 @@ export struct ChatPage {
     .alignItems(VerticalAlign.Center)
   }
 
-  // P2.4：目标确认卡（AI 主动提议）。展示抽取到的目标草稿，用户确认后落库。
-  @Builder
-  goalDraftCard(m: ChatMessage) {
-    Column({ space: 10 }) {
-      Text('我注意到你想做这件事，要存成星图目标吗？')
-        .fontSize(13)
-        .fontColor(themeTokens(this.theme).textSecondary)
-        .alignSelf(ItemAlign.Start)
+  // P2.4：目标确认卡（AI 主动提议）。改为可编辑表单——预填抽取内容并供用户直接改，
+  // 缺失槽位（来自后端 clarifications）标红必填。编辑后由 GoalDraftEditor 回调回写并落库。
 
-      // 标题 + 长/短徽章
-      Row({ space: 8 }) {
-        Text(m.draftTitle ?? '')
-          .fontSize(15)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(themeTokens(this.theme).textPrimary)
-          .layoutWeight(1)
-        Text(m.goalType === 'long' ? '长期' : '短期')
-          .fontSize(12)
-          .fontColor($r('app.color.accent_blue'))
-          .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-          .backgroundColor(themeTokens(this.theme).bubbleAi)
-          .borderRadius(12)
-      }
-      .width('100%')
+  // 由编辑器回传的已编辑草稿落库（替换原只读确认卡的 saveGoalDraft 路径）
+  private saveGoalDraftWithDraft(id: string, d: GoalDraftCreate): void {
+    const idx: number = this.messages.findIndex((x: ChatMessage): boolean => x.id === id);
+    if (idx < 0) return;
+    this.messages[idx].draft = d;
+    this.messages = [...this.messages];
+    this.saveGoalDraft(this.messages[idx]);
+  }
 
-      // 北极星内核
-      if (m.polaris !== undefined && m.polaris.length > 0) {
-        Text('★ ' + m.polaris)
-          .fontSize(13)
-          .fontColor(themeTokens(this.theme).textSecondary)
-          .alignSelf(ItemAlign.Start)
-      }
-
-      // 里程碑
-      ForEach(m.steps ?? [], (s: DraftStep) => {
-        Row({ space: 8 }) {
-          Text('○')
-            .fontColor(themeTokens(this.theme).textTertiary)
-          Text(s.text)
-            .fontSize(13)
-            .fontColor(themeTokens(this.theme).textSecondary)
-            .layoutWeight(1)
-        }
-        .width('100%')
-      }, (s: DraftStep) => s.text)
-
-      // short 目标预计天数
-      if (m.goalType === 'short' && m.dueDays !== undefined) {
-        Text(`预计 ${m.dueDays} 天内完成`)
-          .fontSize(12)
-          .fontColor(themeTokens(this.theme).textTertiary)
-          .alignSelf(ItemAlign.Start)
-      }
-
-      // 操作按钮
-      Row({ space: 10 }) {
-        Button('存为目标', { type: ButtonType.Normal })
-          .height(36)
-          .fontSize(13)
-          .fontColor(uiTokens.userBubbleText)
-          .backgroundColor($r('app.color.accent_blue'))
-          .borderRadius(18)
-          .onClick(() => { this.saveGoalDraft(m); })
-        Button('忽略', { type: ButtonType.Normal })
-          .height(36)
-          .fontSize(13)
-          .fontColor(themeTokens(this.theme).textSecondary)
-          .backgroundColor(themeTokens(this.theme).bubbleAi)
-          .borderRadius(18)
-          .onClick(() => { this.dismissGoalDraft(m); })
-      }
-      .width('100%')
-      .justifyContent(FlexAlign.End)
+  private dismissGoalDraftById(id: string): void {
+    const m: ChatMessage | undefined = this.messages.find((x: ChatMessage): boolean => x.id === id);
+    if (m !== undefined) {
+      this.dismissGoalDraft(m);
     }
-    .width('100%')
-    .padding(14)
-    .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
-    .borderRadius(uiTokens.cardRadius)
-    .margin({ left: 16, right: 16 })
-    .alignItems(HorizontalAlign.Start)
   }
 
   // 删除意图二次确认卡（AI 识别删除意图后展示，破坏性操作需用户确认）
@@ -1178,7 +1116,11 @@ export struct ChatPage {
               } else if (m.kind === 'draft') {
                 this.draftCard(m)
               } else if (m.kind === 'goal_draft') {
-                this.goalDraftCard(m)
+                GoalDraftEditor({
+                  message: m,
+                  onSave: (id: string, d: GoalDraftCreate): void => { this.saveGoalDraftWithDraft(id, d); },
+                  onDismiss: (id: string): void => { this.dismissGoalDraftById(id); },
+                })
               } else if (m.kind === 'goal_delete') {
                 this.goalDeleteCard(m)
               } else {
@@ -1432,6 +1374,10 @@ export struct ChatPage {
   }
 
   private sendToAI(userText: string, aiId: string): void {
+    // A0 能力聚合：与下方主对话流式请求并行发起（能力抽取只看用户输入+历史，
+    // 不依赖 AI 回复内容），消除「回复结束后还要等一会才出草稿卡」的割裂感。
+    // 后端在 LLM 不可用时直接返回空结果，无需前端预判断成败。
+    this.maybeRunCapabilities();
     ensureAuthToken().then((token: string): void => {
       this.streamOnce(userText, aiId, token, 0);
     }).catch((_e: Object): void => {
@@ -1561,7 +1507,10 @@ export struct ChatPage {
 
   // 流式结束收尾：把最终累积文本刷进气泡、清理定时器（已弃用，仅防御性清理）、规整占位 id、持久化并尝试抽取目标。
   private finishStream(aiId: string): void {
-    const finalText: string = this.streamingText.length > 0 ? this.streamingText : '(无内容)';
+    // 本轮未拿到任何有效 AI 内容（如 LLM 不可用走兜底）：显示友好文案，而非裸「(无内容)」。
+    const finalText: string = this.streamingText.length > 0
+      ? this.streamingText
+      : '[AI 暂时无法回复] 服务暂时不可用，请稍后再试';
     const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
     if (idx >= 0) {
       this.messages[idx] = { id: aiId, role: 'ai', kind: 'text', text: finalText };
@@ -1579,7 +1528,8 @@ export struct ChatPage {
     // 流式结束：解绑流式字段，气泡改回读取 m.text（已由上方固化为完整内容）
     this.streamingId = '';
     this.streamingText = '';
-    this.maybeRunCapabilities();
+    // 注意：能力聚合（A0）已在 sendToAI 入口与本次流式请求并行发起，
+    // 不再于此处串行触发（避免回复结束后额外等待一次 LLM 往返）。
   }
 
   // P2.3：流式中断后点击重试 → 移除半截回复 + 重试提示条，完整重新生成
@@ -1637,11 +1587,16 @@ export struct ChatPage {
       persona: this.persona,
       trigger: 'STREAM_END'
     };
-    post<CapabilitiesResp>('/api/chat/capabilities', body)
+    // 能力聚合是一次 LLM Function Calling 往返；DeepSeek 推理模型首响应偏慢
+    // （实测 ~12s，偶发 >30s），必须显式放大 readTimeout，否则吃掉 http.ts 默认 10s 会
+    // 在后端回包前触发 operation timeout 并把响应静默丢弃，导致草稿卡永不出现。
+    // 后端 function_call httpx timeout 已调至 120s，前端必须 > 后端（150s）否则前端先断。
+    post<CapabilitiesResp>('/api/chat/capabilities', body, 150000)
       .then((resp: CapabilitiesResp): void => {
         const drafts: GoalDraftCreate[] = resp.drafts ?? [];
+        const clarifs: Clarification[] = resp.clarifications ?? [];
         for (const d of drafts) {
-          this.appendGoalDraft(d);
+          this.appendGoalDraft(d, clarifs);
         }
         const intents: DeleteIntentItem[] = resp.intents ?? [];
         for (const it of intents) {
@@ -1660,8 +1615,8 @@ export struct ChatPage {
       });
   }
 
-  // P2.4：把抽取草稿渲染为确认卡消息
-  private appendGoalDraft(draft: GoalDraftCreate): void {
+  // P2.4：把抽取草稿渲染为确认卡消息（带澄清清单，供可编辑表单标红必填）
+  private appendGoalDraft(draft: GoalDraftCreate, clarifs: Clarification[]): void {
     const steps: DraftStep[] = (draft.milestones ?? []).map(
       (mm: MilestoneInput): DraftStep => ({ text: mm.title, done: false })
     );
@@ -1675,6 +1630,7 @@ export struct ChatPage {
       dueDays: draft.dueDays,
       steps: steps,
       draft: draft,
+      clarifications: clarifs,
     };
     this.messages.push(card);
     this.messages = [...this.messages];
@@ -1808,5 +1764,156 @@ struct VoiceWave {
       clearInterval(this.timer);
       this.timer = -1;
     }
+  }
+}
+
+// P2.4：目标草稿可编辑表单组件。
+// 预填后端抽取的草稿字段供用户直接修改（纠正 LLM 理解偏差），并将后端 clarifications
+// 标记的缺失槽位以标红 + 必填提示呈现；一处改完回传 buildDraft() 由 ChatPage 落库。
+@Component
+struct GoalDraftEditor {
+  @StorageLink('theme') theme: string = 'liquid';        // 与 ChatPage 同源，保证主题色一致
+  message: ChatMessage = { id: '', role: 'ai', kind: 'goal_draft' };  // 确认卡消息（含 draft + clarifications）
+  onSave: (id: string, d: GoalDraftCreate) => void = () => {};
+  onDismiss: (id: string) => void = () => {};
+
+  @State title: string = '';
+  @State goalType: GoalType = 'short';
+  @State polaris: string = '';
+  @State dueDays: string = '';
+  @State endDate: string = '';
+  @State planText: string = '';          // short 行动清单（每行一个）
+  @State milestonesText: string = '';    // long 里程碑（每行一个）
+
+  aboutToAppear(): void {
+    const d: GoalDraftCreate | undefined = this.message.draft;
+    if (!d) return;
+    this.title = d.title ?? '';
+    this.goalType = d.type ?? 'short';
+    this.polaris = d.polaris ?? '';
+    // ⚠️ 后端 due_days 是 Optional[int]=None，long 类型序列化为 "dueDays": null。
+    // 用 !== undefined 只防 undefined 不防 null → null.toString() 闪退。
+    // 改用 != null 同时排除 null 和 undefined。
+    this.dueDays = d.dueDays != null ? d.dueDays.toString() : '';
+    this.endDate = d.endDate ?? '';
+    this.planText = (d.plan ?? []).map((p: PlanItem): string => p.title).join('\n');
+    this.milestonesText = (d.milestones ?? []).map((m: MilestoneInput): string => m.title).join('\n');
+  }
+
+  // 该字段是否在本草稿的缺失清单中（决定标红 + 必填提示）
+  private isMissing(field: string): boolean {
+    return (this.message.clarifications ?? []).some((c: Clarification): boolean => c.field === field);
+  }
+
+  // 取缺失字段的提问文案作为占位提示
+  private hintFor(field: string): string {
+    const c: Clarification | undefined = (this.message.clarifications ?? []).find(
+      (x: Clarification): boolean => x.field === field
+    );
+    return c ? (c.question ?? field) : '';
+  }
+
+  // 由表单状态组装成后端 GoalCreate 结构
+  private buildDraft(): GoalDraftCreate {
+    const d: GoalDraftCreate = { title: this.title, type: this.goalType, polaris: this.polaris };
+    if (this.goalType === 'short') {
+      const n: number = parseInt(this.dueDays, 10);
+      if (!isNaN(n)) { d.dueDays = n; }
+      const acts: string[] = this.planText.split('\n').map((s: string): string => s.trim()).filter((s: string): boolean => s.length > 0);
+      d.plan = acts.map((t: string, i: number): PlanItem => ({ id: 'p' + i.toString(), kind: 'milestone', title: t, weight: 1.0 }));
+    } else {
+      if (this.endDate.length > 0) { d.endDate = this.endDate; }
+      const ms: string[] = this.milestonesText.split('\n').map((s: string): string => s.trim()).filter((s: string): boolean => s.length > 0);
+      d.milestones = ms.map((t: string): MilestoneInput => ({ title: t }));
+    }
+    return d;
+  }
+
+  build() {
+    Column({ space: 10 }) {
+      Text('我注意到你想做这件事，可以直接修改下面的内容，补完后存成星图目标：')
+        .fontSize(13)
+        .fontColor(themeTokens(this.theme).textSecondary)
+        .alignSelf(ItemAlign.Start)
+
+      // 标题（预填可改）
+      TextInput({ text: this.title, placeholder: '目标标题' })
+        .width('100%')
+        .backgroundColor($r('app.color.card_bg'))
+        .onChange((v: string): void => { this.title = v; })
+
+      // 长/短类型切换（可改）
+      Row({ space: 8 }) {
+        Button('短期', { type: ButtonType.Normal })
+          .height(32).fontSize(13)
+          .fontColor(this.goalType === 'short' ? uiTokens.userBubbleText : themeTokens(this.theme).textSecondary)
+          .backgroundColor(this.goalType === 'short' ? $r('app.color.accent_blue') : themeTokens(this.theme).bubbleAi)
+          .borderRadius(16)
+          .onClick((): void => { this.goalType = 'short'; })
+        Button('长期', { type: ButtonType.Normal })
+          .height(32).fontSize(13)
+          .fontColor(this.goalType === 'long' ? uiTokens.userBubbleText : themeTokens(this.theme).textSecondary)
+          .backgroundColor(this.goalType === 'long' ? $r('app.color.accent_blue') : themeTokens(this.theme).bubbleAi)
+          .borderRadius(16)
+          .onClick((): void => { this.goalType = 'long'; })
+      }
+      .width('100%')
+
+      // 北极星内核（预填可改，缺失则标红必填）
+      TextArea({ text: this.polaris, placeholder: this.isMissing('polaris') ? this.hintFor('polaris') : '北极星内核：为什么重要' })
+        .width('100%')
+        .height(56)
+        .backgroundColor(this.isMissing('polaris') ? $r('app.color.danger_bg') : $r('app.color.card_bg'))
+        .onChange((v: string): void => { this.polaris = v; })
+
+      if (this.goalType === 'short') {
+        // 短期：预计天数（数字）+ 行动清单（每行一个）
+        TextInput({ text: this.dueDays, placeholder: this.isMissing('due_days') ? this.hintFor('due_days') : '预计天数' })
+          .width('100%')
+          .type(InputType.Number)
+          .backgroundColor(this.isMissing('due_days') ? $r('app.color.danger_bg') : $r('app.color.card_bg'))
+          .onChange((v: string): void => { this.dueDays = v; })
+        TextArea({ text: this.planText, placeholder: this.isMissing('plan') ? this.hintFor('plan') : '行动清单（每行一个）' })
+          .width('100%')
+          .height(80)
+          .backgroundColor(this.isMissing('plan') ? $r('app.color.danger_bg') : $r('app.color.card_bg'))
+          .onChange((v: string): void => { this.planText = v; })
+      } else {
+        // 长期：截止日 + 里程碑（每行一个）
+        TextInput({ text: this.endDate, placeholder: this.isMissing('end_date') ? this.hintFor('end_date') : '截止日 YYYY-MM-DD' })
+          .width('100%')
+          .backgroundColor(this.isMissing('end_date') ? $r('app.color.danger_bg') : $r('app.color.card_bg'))
+          .onChange((v: string): void => { this.endDate = v; })
+        TextArea({ text: this.milestonesText, placeholder: this.isMissing('milestones') ? this.hintFor('milestones') : '里程碑（每行一个）' })
+          .width('100%')
+          .height(80)
+          .backgroundColor(this.isMissing('milestones') ? $r('app.color.danger_bg') : $r('app.color.card_bg'))
+          .onChange((v: string): void => { this.milestonesText = v; })
+      }
+
+      // 操作按钮
+      Row({ space: 10 }) {
+        Button('存为目标', { type: ButtonType.Normal })
+          .height(36).fontSize(13)
+          .fontColor(uiTokens.userBubbleText)
+          .backgroundColor($r('app.color.accent_blue'))
+          .borderRadius(18)
+          .onClick((): void => { this.onSave(this.message.id, this.buildDraft()); })
+        Button('忽略', { type: ButtonType.Normal })
+          .height(36).fontSize(13)
+          .fontColor(themeTokens(this.theme).textSecondary)
+          .backgroundColor(themeTokens(this.theme).bubbleAi)
+          .borderRadius(18)
+          .onClick((): void => { this.onDismiss(this.message.id); })
+      }
+      .width('100%')
+      .justifyContent(FlexAlign.End)
+    }
+    .width('100%')
+    .padding(14)
+    .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
+    .borderRadius(uiTokens.cardRadius)
+    .margin({ left: 16, right: 16 })
+    .alignItems(HorizontalAlign.Start)
   }
 }

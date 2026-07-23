@@ -9,6 +9,7 @@ import { Goal } from '../models';
 import { AppCard } from '../components/AppCard';
 import { EntryRow } from '../components/EntryRow';
 import { logout } from '../data/auth';
+import { post } from '../data/http';
 import { promptAction, window } from '@kit.ArkUI';
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
@@ -54,6 +55,8 @@ export struct SettingsPage {
   }
 
   // 清空所有会话记录和目标（开发/测试辅助，二次确认后执行）
+  // 改为调用后端 /api/dev/clear 真正删除持久化数据（会话+目标+记忆/周报/聊天日志，
+  // 保留 park/alert/witness 等产品数据），成功后同步清前端内存缓存与本地聊天记录。
   clearAllData(): void {
     promptAction.showDialog({
       title: '清空所有数据',
@@ -64,24 +67,24 @@ export struct SettingsPage {
       ]
     }).then((result: promptAction.ShowDialogSuccessResponse) => {
       if (result.index !== 1) return;
-      // 并行删除所有目标
-      const goals: ReadonlyArray<Goal> = goalRepository.getGoals();
-      const tasks: Promise<void>[] = [];
-      for (let i = 0; i < goals.length; i++) {
-        tasks.push(goalRepository.deleteGoal(goals[i].id));
-      }
-      Promise.all(tasks).then(() => {
-        // 清空聊天记录
-        const ctx: common.Context = getContext(this) as common.Context;
-        return preferences.getPreferences(ctx, 'starward');
-      }).then((pref: preferences.Preferences) => {
-        pref.put('chat_messages', '[]');
-        return pref.flush();
-      }).then(() => {
-        promptAction.showToast({ message: '已清空所有数据' });
-      }).catch(() => {
-        promptAction.showToast({ message: '清空失败，请重试' });
-      });
+      post<object>('/api/dev/clear', { scope: 'conversations_goals_memories' })
+        .then(() => {
+          // 后端已清空：同步置空前内存缓存（目标卡消失）
+          goalRepository.clearLocal();
+          // 清空本地聊天记录（preferences 持久化的会话气泡）
+          const ctx: common.Context = getContext(this) as common.Context;
+          return preferences.getPreferences(ctx, 'starward');
+        })
+        .then((pref: preferences.Preferences) => {
+          pref.put('chat_messages', '[]');
+          return pref.flush();
+        })
+        .then(() => {
+          promptAction.showToast({ message: '已清空所有数据' });
+        })
+        .catch(() => {
+          promptAction.showToast({ message: '清空失败，请重试' });
+        });
     });
   }
 

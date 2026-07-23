@@ -81,6 +81,8 @@ struct Index {
   // 收尾：隐藏入口页并持久化"已看过引导"，下次冷启动不再弹（三种登录方式共用）
   private finishOnboarding(): void {
     this.showOnboarding = false;
+    // 退出后再次登录：强制回到「今日」Tab（索引 0），对齐「重新登录默认加载今日页面」
+    this.currentTab = 0;
     // 复位退出标志，便于下次退出 again 触发重弹（避免 AppStorage 值不变导致 watch 不触发）
     AppStorage.setOrCreate('needOnboarding', false);
     preferences.getPreferences(getContext(this), 'starward').then((pref: preferences.Preferences) => {
@@ -299,7 +301,8 @@ struct Index {
       this.gateView();
     } else {
       // 打开即达：默认进入今日 Tab（对齐 v2 设计：今日/星图/我的）
-      Tabs({ barPosition: BarPosition.End }) {
+      // index 作为构造函数参数与 currentTab 双向绑定：finishOnboarding 置 0 即回到今日页
+      Tabs({ index: this.currentTab, barPosition: BarPosition.End }) {
         TabContent() {
           ChatPage()
         }.tabBar(this.tabBar('今日', $r('sys.symbol.checkmark_circle'), $r('sys.symbol.checkmark_circle_fill'), 0, true))

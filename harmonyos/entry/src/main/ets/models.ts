@@ -125,6 +125,14 @@ export interface DraftStep {
   done: boolean;
 }
 
+// 目标草稿缺失信息的澄清请求（对齐后端 Clarification；驱动可编辑表单标红必填）
+export interface Clarification {
+  field: string;        // 缺失字段名：polaris|due_days|plan|end_date|milestones
+  question: string;     // 向用户提出的具体问题
+  reason?: string;      // 为什么需要该信息（可选）
+  input_type?: string;  // 渲染控件提示：text|number|date|select|textarea
+}
+
 export interface ChatMessage {
   id: string;
   role: 'ai' | 'user';
@@ -141,6 +149,7 @@ export interface ChatMessage {
   deleteGoalId?: string;  // 待删目标 id（前端在 this.goals 中按标题匹配得到）
   deleteTitle?: string;   // 待删目标展示标题
   draft?: GoalDraftCreate;  // 完整抽取草稿（创建时回写，避免 saveGoalDraft 裁剪重建丢 plan/日期）
+  clarifications?: Clarification[];  // 该草稿缺失槽位澄清清单（驱动可编辑表单标红必填）
 }
 
 // 里程碑输入（抽取端点/草稿共用；禁用内联 { title: string } 对象字面量类型，ArkTS 10605040）

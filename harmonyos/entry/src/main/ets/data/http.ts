@@ -13,7 +13,7 @@ import { getToken } from './tokenStore';
 // 后端基础地址。
 //  模拟器访问宿主机通常用 10.0.2.2；真机调试请改为电脑局域网 IP（如 http://192.168.x.x:8000）。
 // 也可在运行时调用 setApiBaseUrl() 覆盖（例如来自设置页/调试入口）。
-let API_BASE_URL: string = 'http://192.168.1.80:8000';
+let API_BASE_URL: string = 'http://192.168.1.67:8000';
 
 export function setApiBaseUrl(url: string): void {
   API_BASE_URL = url;
