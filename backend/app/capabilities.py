@@ -19,15 +19,156 @@ StructuredAction[] → 组装为 ``CapabilityResult``（drafts / intents）。
 import asyncio
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
+import httpx
 from pydantic import BaseModel, ValidationError
 
 from app.schemas import BaseSchema
 from app.schemas.goal import GoalCreate
+from app.services.llm.tracing import span
 
 logger = logging.getLogger(__name__)
+
+
+# —— LLM tool_call arguments 容错解析 ——
+# 模型生成长 JSON 时极易出现截断（字符串未闭合）、多余括号、尾逗号等
+# 瑕疵；此前用严格 json.loads，任何错误都静默 return None 导致草稿被丢弃、
+# 目标卡永不出现且无日志。这里改为「尽力修复 + 打 warning」，把可恢复的
+# 畸形输入转成合法 dict，救回大部分本应产出的草稿。
+def _extract_first_balanced(s: str) -> Optional[str]:
+    """切出文本里第一个配平的大括号对象（处理多余括号/尾部残余）。
+
+    从首个 '{' 起按括号深度走到 depth 归零，返回该子串；找不到配平对象返回 None。
+    字符串内的括号/转义均会被正确忽略。
+    """
+    start = s.find('{')
+    if start < 0:
+        return None
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(s)):
+        c = s[i]
+        if esc:
+            esc = False
+            continue
+        if c == '\\' and in_str:
+            esc = True
+            continue
+        if c == '"':
+            in_str = not in_str
+            continue
+        if in_str:
+            continue
+        if c == '{':
+            depth += 1
+        elif c == '}':
+            depth -= 1
+            if depth == 0:
+                return s[start:i + 1]
+    return None
+
+
+def _close_brackets(s: str) -> str:
+    """逆序闭合未闭合括号，并补闭合可能被截断的字符串、去掉尾逗号。"""
+    s = re.sub(r',\s*$', '', s.strip())
+    stack: List[str] = []
+    in_str = False
+    esc = False
+    for c in s:
+        if esc:
+            esc = False
+            continue
+        if c == '\\' and in_str:
+            esc = True
+            continue
+        if c == '"':
+            in_str = not in_str
+            continue
+        if in_str:
+            continue
+        if c in '[{':
+            stack.append(c)
+        elif c in ']}':
+            if stack:
+                stack.pop()
+    closing = ''
+    if in_str:
+        closing += '"'
+    closing += ''.join(']' if b == '[' else '}' for b in reversed(stack))
+    return s + closing
+
+
+def _recover_truncated(s: str) -> Optional[str]:
+    """尽力修复被截断的 JSON 文本（模型输出被 max_tokens/推理截断）。
+
+    1) 仅缺闭合括号：直接逆序补上；
+    2) 截断发生在某嵌套字段值中间：从右到左逐层在逗号处丢弃尾部，
+       取首个能解析出合法 JSON 的片段——避免“只切一刀”漏掉更外层结构，
+       导致内层字段残缺（如 plan 节点丢了 title 触发校验失败）；
+    3) 退路：取首个配平对象。
+    """
+    s = s.strip()
+    s = re.sub(r',\s*$', '', s)
+    # 1) 仅缺闭合括号
+    candidate = _close_brackets(s)
+    try:
+        json.loads(candidate)
+        return candidate
+    except json.JSONDecodeError:
+        pass
+    # 2) 截断发生在嵌套字段值中间：从右到左逐逗号尝试
+    comma_positions = [m.start() for m in re.finditer(r',', s)]
+    for pos in reversed(comma_positions):
+        cand = _close_brackets(s[:pos])
+        try:
+            json.loads(cand)
+            return cand
+        except json.JSONDecodeError:
+            continue
+    # 3) 退路：首个配平对象
+    return _extract_first_balanced(s)
+
+
+def _safe_json_loads(raw: object) -> Optional[Dict]:
+    """容错解析 tool_call arguments：严格 → 配平提取 → 截断修复。
+
+    返回解析后的 dict；全失败返回 None（但会打 warning，不再静默）。
+    raw 已是 dict 则原样返回；非字符串/空串返回 None。
+    """
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or raw.strip() == '':
+        return None
+    s = raw.strip()
+    # 1) 严格解析
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        pass
+    # 2) 配平提取（处理多余括号 / 尾部残余）
+    balanced = _extract_first_balanced(s)
+    if balanced is not None and balanced != s:
+        try:
+            return json.loads(balanced)
+        except json.JSONDecodeError:
+            pass
+    # 3) 截断修复（处理模型输出被截断）
+    recovered = _recover_truncated(s)
+    if recovered is not None:
+        logger.warning(
+            "能力抽取 arguments 经容错修复后解析成功（原 JSON 非法，可能模型输出截断）：%s",
+            raw[:160],
+        )
+        return json.loads(recovered)
+    logger.warning(
+        "能力抽取 arguments JSON 解析失败，草稿被丢弃：%s", raw[:160]
+    )
+    return None
+
 
 # 共享输出风格约束（A 方案：软约束，禁用 emoji）。
 # 在 Orchestrator.run() 拼装 system 指令时统一注入，所有 LLM 能力一次覆盖。
@@ -52,9 +193,23 @@ class StructuredAction(BaseModel):
     kind: str  # 'goal_draft' | 'delete_intent'
 
 
+class Clarification(BaseSchema):
+    """目标草稿缺失信息的一次澄清请求，供前端反问补全。
+
+    与 SRS / 方向 A 对齐：按目标 type 校验必填槽位，缺什么问什么，
+    避免 LLM 一次性脑补出不准的目标。
+    """
+
+    field: str  # 缺失字段名，如 'polaris' / 'due_days' / 'plan' / 'end_date'
+    question: str  # 向用户提出的具体问题
+    reason: str = ""  # 为什么需要该信息（可选，前端可展示）
+    input_type: str = "text"  # 前端渲染控件提示：text|number|date|select|textarea
+
+
 class GoalDraftAction(StructuredAction):
     kind: str = "goal_draft"
     goal: GoalCreate
+    clarifications: List[Clarification] = []
 
 
 class DeleteIntentAction(StructuredAction):
@@ -158,14 +313,17 @@ _EXTRACT_SYSTEM_PROMPT = (
     "2. type 归类：若目标是长期习惯 / 持续追求 / 无明确终点的志向 → 'long'；"
     "若是能在近期内（约 30 天内）完成的具体任务 → 'short'。\n"
     "3. polaris：用一句话提炼这个目标的『北极星』内核（它为什么重要）。\n"
-    "4. milestones：拆 2-4 个可执行的子步骤。\n"
+    "4. milestones：仅【long】长期目标拆 2-4 个可执行的子步骤里程碑；"
+    "【short】短期目标不要产出 milestones（用行动清单 today_task + due_days 倒计时即可）。\n"
     "5. 时间：start_date 用 ISO(YYYY-MM-DD)，用户没说开始就填今天；end_date 是目标达成日（long/short 都要尽量给，如『10 月前』→ 2026-10-31）。short 仍可给 due_days(剩余天数) 便于展示。\n"
     "6. plan：统一计划树，2-4 个节点，每个含 kind(title 必填)：\n"
     "   - kr：可量化关键结果，给 start_value/current_value(默认 0)/target_value/unit(如 '分'/'kg')，如『雅思总分 7.0(现 6.5)』。\n"
     "   - milestone：不可量化节点(如『报名考试』)，done 与否。\n"
     "   - cadence：节奏类行动，给 freq_per_week(如每周 3 次)。\n"
     "   weight 建议 0.1-1.0，多个节点总和≈1；不确定就留默认 1.0(前端等权)。\n"
-    "7. 没有清晰目标时，不要调用工具，正常简短回应即可。"
+    "7. 没有清晰目标时，不要调用工具，正常简短回应即可。\n"
+    "8. 若某些关键信息用户尚未说明（如北极星内核、截止日、具体行动），"
+    "不要凭空编造，先填已知项、未知项留空或省略；缺失项会在确认环节被反问补全。"
 )
 
 _CREATE_GOAL_TOOL: Dict = {
@@ -243,20 +401,89 @@ def _parse_extract_goal(result: Dict) -> Optional[Dict]:
         if fn.get("name") != "create_goal":
             continue
         raw_args = fn.get("arguments") or "{}"
-        try:
-            return json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-        except json.JSONDecodeError:
-            return None
+        return _safe_json_loads(raw_args)
     return None
 
 
+def _validate_goal_slots(goal: GoalCreate) -> List[Clarification]:
+    """按 type 校验目标草稿必填槽位，返回缺失信息澄清清单。
+
+    规则与 SRS / 方向 A 对齐：
+    - 所有目标必须有 polaris（北极星内核：为什么重要）。
+    - short：需要时间边界（due_days 或 end_date）+ 可执行行动（plan）；
+             不要求 milestones（SRS 定义短期无里程碑，已剥离）。
+    - long：需要达成日（end_date）+ 执行骨架（plan 或 milestones 至少一个）。
+    """
+    missing: List[Clarification] = []
+
+    if not (goal.polaris and goal.polaris.strip()):
+        missing.append(Clarification(
+            field="polaris",
+            question="这个目标对你来说为什么重要？用一句话说说它的内核。",
+            reason="北极星内核是后续防偏离守护的锚点。",
+            input_type="textarea",
+        ))
+
+    if goal.type == "short":
+        if goal.due_days is None and not goal.end_date:
+            missing.append(Clarification(
+                field="due_days",
+                question="这个短期目标大概多久能完成？给我一个剩余天数或截止日。",
+                input_type="number",
+            ))
+        if not goal.plan:
+            missing.append(Clarification(
+                field="plan",
+                question="为了达成它，你打算具体做哪些事？列出 2-4 个行动。",
+                input_type="textarea",
+            ))
+    else:  # long
+        if not goal.end_date:
+            missing.append(Clarification(
+                field="end_date",
+                question="这个长期目标大概什么时候算达成？给个大致的截止日。",
+                input_type="date",
+            ))
+        if not goal.plan and not goal.milestones:
+            missing.append(Clarification(
+                field="milestones",
+                question="可以把它拆成哪几个关键步骤或里程碑？2-4 个就行。",
+                input_type="textarea",
+            ))
+
+    return missing
+
+
 def _side_effect_extract_goal(args: Dict, ctx: CapabilityContext) -> List[StructuredAction]:
-    """解析结果校验为 GoalCreate，产出目标草稿动作；校验失败静默丢弃。"""
+    """解析结果校验为 GoalCreate，产出目标草稿动作；校验失败静默丢弃。
+
+    短期目标（short）按 SRS 定义不含里程碑，仅以行动清单 + due_days 倒计时
+    表达，因此草稿阶段即剥离其 milestones，避免后续落库为死数据。
+    产出草稿时附上槽位校验澄清清单（clarifications），供前端反问补全缺失信息。
+    """
     try:
         goal = GoalCreate(**args)
     except ValidationError:
-        return []
-    return [GoalDraftAction(goal=goal)]
+        # 兜底：截断常发生在 plan/milestones 等嵌套结构，逐层剥离重试，
+        # 避免单个残缺子项导致整条目标草稿被静默丢弃。
+        salvaged = dict(args)
+        recovered = False
+        for drop_key in ("plan", "milestones", "current_actions"):
+            if drop_key in salvaged:
+                cand = {k: v for k, v in salvaged.items() if k != drop_key}
+                try:
+                    goal = GoalCreate(**cand)
+                    recovered = True
+                    break
+                except ValidationError:
+                    continue
+        if not recovered:
+            logger.warning("extract_goal 解析结果校验失败，已丢弃草稿: %s", str(args)[:200])
+            return []
+    if goal.type == "short":
+        goal.milestones = []
+    clarifications = _validate_goal_slots(goal)
+    return [GoalDraftAction(goal=goal, clarifications=clarifications)]
 
 
 register(
@@ -332,7 +559,7 @@ def _parse_delete_goal(result: Dict) -> Optional[Dict]:
             continue
         raw_args = fn.get("arguments") or "{}"
         try:
-            return json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            return _safe_json_loads(raw_args)
         except json.JSONDecodeError:
             return None
     return None
@@ -414,7 +641,7 @@ def _parse_daily_review(result: Dict) -> Optional[Dict]:
             continue
         raw_args = fn.get("arguments") or "{}"
         try:
-            return json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            return _safe_json_loads(raw_args)
         except json.JSONDecodeError:
             return None
     return None
@@ -519,7 +746,7 @@ def _parse_progress_quant(result: Dict) -> Optional[Dict]:
             continue
         raw_args = fn.get("arguments") or "{}"
         try:
-            return json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            return _safe_json_loads(raw_args)
         except json.JSONDecodeError:
             return None
     return None
@@ -634,7 +861,7 @@ def _parse_weekly_review(result: Dict) -> Optional[Dict]:
             continue
         raw_args = fn.get("arguments") or "{}"
         try:
-            return json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            return _safe_json_loads(raw_args)
         except json.JSONDecodeError:
             return None
     return None
@@ -746,6 +973,7 @@ class CapabilityResult(BaseSchema):
     reviews: List[DailyReviewOut] = []
     progress_suggestions: List[ProgressSuggestionOut] = []
     weekly_reports: List[WeeklyReportOut] = []
+    clarifications: List[Clarification] = []
 
 
 class CapabilityOrchestrator:
@@ -779,11 +1007,34 @@ class CapabilityOrchestrator:
 
         tools = [c.tool_schema for c in eligible]
         # 懒导入避免潜在的模块级循环依赖（get_provider 处于导入回环中）
-        from app.services.llm import get_provider
+        from app.services.llm import get_provider, ProviderUnavailableError
         provider = get_provider()
+        cap_names = ",".join(c.name for c in eligible)
         try:
-            result = await provider.function_call(messages, tools)
-        except Exception as exc:  # provider 不可用 / 调用异常：静默返回空，不打断前端
+            async with span(
+                name=f"capability:{cap_names}",
+                kind="capability",
+                user_id=ctx.user_id,
+                model=provider.model,
+            ) as s:
+                s.set_input(messages=messages, tools=tools)
+                result = await provider.function_call(messages, tools)
+                s.set_output(raw=result)
+                s.set_metrics(usage=result.get("usage"))
+        except ProviderUnavailableError as exc:
+            # LLM 不可用（key 未配置 / 鉴权失败）：预期内降级，warning 不打 traceback
+            logger.warning("LLM 不可用，能力聚合走空结果兜底：%s", exc)
+            return CapabilityResult()
+        except httpx.HTTPError as exc:
+            # 网络/传输层或 HTTP 状态错误（限流、超时、服务端 5xx、读中断等）：
+            # 外部服务调用失败属预期范畴，warning 即可，不打 traceback 噪声
+            logger.warning(
+                "能力聚合调用外部 LLM 失败（网络/HTTP 层），走空结果兜底：%s: %s",
+                type(exc).__name__, exc,
+            )
+            return CapabilityResult()
+        except Exception as exc:
+            # 其它未预期调用异常：保留完整堆栈便于排查，仍返回空结果
             logger.exception("capability orchestration failed")
             return CapabilityResult()
 
@@ -792,13 +1043,27 @@ class CapabilityOrchestrator:
         reviews: List[DailyReviewOut] = []
         progress_suggestions: List[ProgressSuggestionOut] = []
         weekly_reports: List[WeeklyReportOut] = []
+        clarifications: List[Clarification] = []
         for cap in eligible:
             args = cap.parse(result)
             if args is None:
                 continue
-            for action in cap.side_effect(args, ctx):
+            try:
+                actions = cap.side_effect(args, ctx)
+            except ValidationError as exc:
+                # 单条能力 side_effect 因（容错修复后的）参数结构异常而校验失败：
+                # 记 warning 并跳过该能力，避免整条路由 500，其余能力不受影响。
+                logger.warning(
+                    "能力 %s 的 side_effect 校验失败，跳过：%s", cap.name, exc
+                )
+                continue
+            except Exception as exc:  # 其它未预期异常：保留堆栈，仍只跳过该能力
+                logger.exception("能力 %s 的 side_effect 执行失败，跳过", cap.name)
+                continue
+            for action in actions:
                 if isinstance(action, GoalDraftAction):
                     drafts.append(action.goal)
+                    clarifications.extend(action.clarifications)
                 elif isinstance(action, DeleteIntentAction):
                     intents.append(DeleteIntentOut(goal_title=action.goal_title))
                 elif isinstance(action, DailyReviewAction):
@@ -826,6 +1091,7 @@ class CapabilityOrchestrator:
             reviews=reviews,
             progress_suggestions=progress_suggestions,
             weekly_reports=weekly_reports,
+            clarifications=clarifications,
         )
 
     async def run_compute(self, trigger: str, ctx: CapabilityContext) -> List[StructuredAction]:

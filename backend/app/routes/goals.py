@@ -67,10 +67,12 @@ async def create_goal(
         today_task=payload.today_task.model_dump() if payload.today_task else None,
         plan=[{**p.model_dump(), "id": p.id or f"p{i}"} for i, p in enumerate(payload.plan)],
     )
-    for m in payload.milestones:
-        goal.milestones.append(
-            Milestone(title=m.title, status=m.status, note=m.note, order_index=m.order_index)
-        )
+    # 仅长期目标落里程碑：短期目标按 SRS 定义不含 milestones，忽略越界输入
+    if payload.type != "short":
+        for m in payload.milestones:
+            goal.milestones.append(
+                Milestone(title=m.title, status=m.status, note=m.note, order_index=m.order_index)
+            )
     db.add(goal)
     await db.commit()
     await db.refresh(goal, attribute_names=["milestones"])
