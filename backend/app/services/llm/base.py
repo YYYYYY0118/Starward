@@ -8,11 +8,19 @@
 - ``function_call``   Function Calling，返回模型选择的工具调用（F1/F2/F3 编排用）
 """
 from abc import ABC, abstractmethod
-from typing import AsyncGenerator, Dict, List
+from typing import AsyncGenerator, Dict, List, Optional
 
 
 class ProviderUnavailableError(RuntimeError):
-    """Provider 未就绪（如缺失 API Key）时由具体实现抛出。"""
+    """Provider 未就绪（如缺失 API Key / 鉴权失败）时由具体实现抛出。
+
+    ``status_code`` 可选携带上游 HTTP 状态码（如 401/403/429/500），
+    便于路由层把错误码透传给前端展示。
+    """
+
+    def __init__(self, message: str, status_code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class LLMProvider(ABC):

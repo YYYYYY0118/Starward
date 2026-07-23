@@ -4,6 +4,7 @@
 双库支持：DATABASE_URL 默认 sqlite（开发/沙箱兜底），配置为
 postgresql+asyncpg://... 时自动切换为 PostgreSQL（asyncpg 驱动）。
 """
+import os
 from functools import lru_cache
 from typing import List
 
@@ -17,10 +18,16 @@ _DEV_CORS_DEFAULT = ["http://localhost:8000", "http://127.0.0.1:8000"]
 # 上下文压缩（Q39）默认 token 预算；生产可通过 .env 的 CHAT_CONTEXT_MAX_TOKENS 覆盖
 _DEFAULT_CHAT_CONTEXT_MAX_TOKENS = 3000
 
+# backend 根目录（.env 所在）：用 __file__ 推导，避免 pydantic-settings 的
+# env_file 相对「进程启动 cwd」解析导致跨目录启动读不到 .env 的问题。
+_BACKEND_ROOT = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=os.path.join(_BACKEND_ROOT, ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
@@ -80,6 +87,19 @@ class Settings(BaseSettings):
     VOLCENGINE_MODEL: str = ""
     # 轻量模型（记忆抽取/摘要等旁路任务用，降成本）。留空则回退到 VOLCENGINE_MODEL。
     VOLCENGINE_LIGHTWEIGHT_MODEL: str = ""
+
+    # LLM 厂商选择：volcengine（火山方舟，默认）/ deepseek（官方 API 直连）。
+    # llm/__init__.py 的工厂按此值装配对应 Provider（见 get_provider）。
+    LLM_PROVIDER: str = "volcengine"
+    # DeepSeek 官方 API（直连，可选）。启用：LLM_PROVIDER=deepseek 并填入下方 key。
+    # 主模型建议 deepseek-chat（V3，支持 Function Calling）；
+    # deepseek-reasoner（R1）为推理模型，tool-use 可靠性弱于 V3、延迟高，
+    # 且其 reasoning_content 流前端暂未渲染，不建议作主对话模型。
+    DEEPSEEK_API_KEY: str = ""
+    DEEPSEEK_BASE_URL: str = "https://api.deepseek.com"
+    DEEPSEEK_MODEL: str = ""
+    # 轻量模型（记忆抽取/摘要等旁路任务用，降成本）。留空则回退到 DEEPSEEK_MODEL。
+    DEEPSEEK_LIGHTWEIGHT_MODEL: str = ""
 
     # 上下文压缩（Q39，P0）：组装 LLM 上下文时按「估算 token」做确定性滑动窗口截断，
     # 防止长对话超出模型上下文窗口（爆窗 4xx）或无效烧钱。估算 token 超此阈值即压缩：

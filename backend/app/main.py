@@ -13,12 +13,15 @@ from app.api import api_router
 from app.core.config import settings
 from app.core.db import engine, init_db
 from app.agents.memory_agent import get_memory_agent
+from app.services.llm import warmup_providers
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # 启动时连库并建表（失败会直接暴露，便于提前发现问题）
     await init_db()
+    # 启动期 LLM 鉴权探测：失效 key 直接标记不可用，后续请求走友好兜底
+    await warmup_providers()
     # 启动 Memory Agent 消费者：进程内队列后台消费记忆沉淀任务，不阻塞主请求
     get_memory_agent().start_consumer()
     yield

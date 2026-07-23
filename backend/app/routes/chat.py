@@ -25,7 +25,12 @@ from app.api.deps import get_current_user
 from app.core.config import settings
 from app.core.db import get_db
 from app.models import Alert, Conversation, Goal, Memory, Message, User, WeeklyReport
-from app.services.llm import get_provider, get_lightweight_provider
+from app.services.llm import (
+    get_provider,
+    get_lightweight_provider,
+    ProviderUnavailableError,
+)
+from app.services.llm.tracing import span
 from app.agents.memory_agent import enqueue_memory
 from app.capabilities import (
     CapabilityOrchestrator,
@@ -499,6 +504,44 @@ class ChatResponse(BaseModel):
     conversation_id: Optional[int] = None
 
 
+def _extract_error_code(exc: Exception) -> Optional[int]:
+    """从 LLM 异常中提取上游 HTTP 状态码（如有）。
+
+    覆盖两类：
+    - ``ProviderUnavailableError``：构造时显式传入的 ``status_code``（如 401/403）。
+    - ``httpx.HTTPStatusError``：``exc.response.status_code``（如 429 限流 / 500 服务端）。
+    其它异常（网络超时等）无状态码，返回 ``None``。
+    """
+    code = getattr(exc, "status_code", None)
+    if code is not None:
+        return code
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        return getattr(resp, "status_code", None)
+    return None
+
+
+def _friendly_fallback(exc: Exception) -> str:
+    """构造带错误信息的友好兜底文案，供前端气泡直接展示。
+
+    优先级：
+    1. 异常携带 HTTP 状态码（ProviderUnavailableError.status_code / httpx.HTTPStatusError.response.status_code）
+       → 展示 ``(错误码：{code})``。
+    2. 否则若为 ProviderUnavailableError（其 message 是设计好的安全文案，如「VOLCENGINE_API_KEY 未配置」）
+       → 直接透出 message，让用户看到具体原因。
+    3. 其它未知异常 → 笼统文案，避免泄露内部细节（异常字符串可能含 url / host）。
+    """
+    code = _extract_error_code(exc)
+    if code is not None:
+        return f"[AI 暂时无法回复] 服务暂时不可用（错误码：{code}）"
+    if isinstance(exc, ProviderUnavailableError):
+        # ProviderUnavailableError 的消息是设计好的友好文案（如「VOLCENGINE_API_KEY 未配置」），可安全透出
+        msg = str(exc).strip()
+        if msg:
+            return f"[AI 暂时无法回复] {msg}"
+    return "[AI 暂时无法回复] 服务暂时不可用，请稍后再试"
+
+
 @router.post("", response_model=ChatResponse)
 async def chat(
     body: ChatRequest,
@@ -533,10 +576,16 @@ async def chat(
     )
     messages = _build_messages(body, system_prompt, history_summary=history_summary)
     try:
-        reply = await provider.chat(messages)
-    except Exception as exc:  # 兜底：provider 不可用或调用异常，不抛 500 打断前端
+        async with span(name="chat", kind="chat", user_id=current_user.id, model=provider.model) as s:
+            s.set_input(messages=messages)
+            reply = await provider.chat(messages)
+            s.set_output(content=reply[:500] if reply else "")
+    except ProviderUnavailableError as exc:  # 友好兜底：key 失效/未配置，不抛 500 不打断前端
+        logger.warning("LLM 不可用，走友好兜底：%s", exc)
+        reply = _friendly_fallback(exc)
+    except Exception as exc:  # 兜底：其它调用异常，不抛 500 打断前端
         logger.exception("LLM chat failed")
-        reply = "[AI 暂时无法回复] " + str(exc)
+        reply = _friendly_fallback(exc)
 
     db.add(
         Message(
@@ -600,21 +649,37 @@ async def chat_stream(
 
     async def generate():
         try:
-            async for delta in provider.stream_chat(messages):
-                accumulated.append(delta)
-                chunk = json.dumps(
-                    {"choices": [{"delta": {"content": delta}}]},
-                    ensure_ascii=False,
-                )
-                yield f"data: {chunk}\n\n"
-            yield "data: [DONE]\n\n"
+            async with span(name="chat_stream", kind="chat", user_id=current_user.id, model=provider.model) as s:
+                s.set_input(messages=messages)
+                async for delta in provider.stream_chat(messages):
+                    accumulated.append(delta)
+                    chunk = json.dumps(
+                        {"choices": [{"delta": {"content": delta}}]},
+                        ensure_ascii=False,
+                    )
+                    yield f"data: {chunk}\n\n"
+                s.set_output(content="".join(accumulated)[:500])
+        except ProviderUnavailableError as exc:
+            # 友好兜底：key 失效/未配置，推正常 delta 文案（前端按普通回复追加），而非 error chunk
+            logger.warning("LLM 不可用，走友好兜底：%s", exc)
+            friendly = _friendly_fallback(exc)
+            chunk = json.dumps(
+                {"choices": [{"delta": {"content": friendly}}]},
+                ensure_ascii=False,
+            )
+            yield f"data: {chunk}\n\n"
         except Exception as exc:
             logger.exception("LLM stream chat failed")
-            err_chunk = json.dumps(
-                {"error": str(exc)}, ensure_ascii=False
+            # 透传上游错误码（若异常携带 HTTP 状态码），避免裸 (无内容)
+            friendly = _friendly_fallback(exc)
+            chunk = json.dumps(
+                {"choices": [{"delta": {"content": friendly}}]},
+                ensure_ascii=False,
             )
-            yield f"data: {err_chunk}\n\n"
+            yield f"data: {chunk}\n\n"
         finally:
+            # 始终补 [DONE]，保证前端 SSE 读取正常结束（无论正常/异常分支）
+            yield "data: [DONE]\n\n"
             # 流结束后持久化 assistant 消息（仅有内容时）
             await _persist_assistant_message(
                 db, conv, current_user, "".join(accumulated)
@@ -721,6 +786,12 @@ async def run_capabilities(
 
     ctx = CapabilityContext(user_id=current_user.id, goal_titles=goal_titles)
     history = [{"role": h.role, "content": h.content} for h in (body.history or [])]
+    # LLM 不可用时（key 未配置 / 鉴权失败）直接返回空结果，
+    # 省去必败的 function_call 请求；动态 revoke 由 orchestrator.run 内部兜底
+    provider = get_provider()
+    if not provider.available:
+        logger.warning("LLM 不可用，能力聚合走空结果兜底")
+        return CapabilityResult()
     orchestrator = CapabilityOrchestrator()
     return await orchestrator.run(
         trigger=body.trigger,
