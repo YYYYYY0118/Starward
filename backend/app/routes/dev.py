@@ -18,7 +18,6 @@ from app.models import (
     Goal,
     Memory,
     Message,
-    Milestone,
     ParkItem,
     User,
     WeeklyReport,
@@ -70,9 +69,8 @@ async def clear_data(
     await db.execute(delete(Message).where(Message.user_id == current_user.id))
     await db.execute(delete(Conversation).where(Conversation.user_id == current_user.id))
 
-    # 2) 目标 + 级联 milestones / checkins
+    # 2) 目标 + 级联 checkins
     if goal_ids:
-        await db.execute(delete(Milestone).where(Milestone.goal_id.in_(goal_ids)))
         await db.execute(delete(Checkin).where(Checkin.goal_id.in_(goal_ids)))
     await db.execute(delete(Checkin).where(Checkin.user_id == current_user.id))
     await db.execute(delete(Goal).where(Goal.user_id == current_user.id))

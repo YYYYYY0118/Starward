@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.memory_agent.prompts import MEMORY_EXTRACTION_PROMPT
 from app.models import Memory
+from app.services.llm.tracing import span
 
 logger = logging.getLogger("starward.memory_agent")
 
@@ -138,6 +139,8 @@ async def extract_memories(
     user_text: str,
     assistant_text: str,
     existing: List[Memory],
+    user_id: Optional[int] = None,
+    conversation_id: Optional[int] = None,
 ) -> List[Dict]:
     """抽取本轮记忆：先规则硬事实（零 LLM 成本），再 LLM 软事实，合并去重。
 
@@ -157,7 +160,10 @@ async def extract_memories(
         {"role": "user", "content": f"用户：{user_text}\n助手：{assistant_text}"},
     ]
     try:
-        raw = await provider.chat(messages)
+        async with span(name="memory_extract", kind="memory", user_id=user_id, model=provider.model, conversation_id=conversation_id) as s:
+            s.set_input(messages=messages)
+            raw = await provider.chat(messages)
+            s.set_output(content=raw[:500] if raw else "")
     except Exception:
         logger.warning("memory extraction LLM call failed", exc_info=True)
         raw = "[]"

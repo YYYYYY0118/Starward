@@ -202,10 +202,15 @@ def test_compress_without_summary_keeps_placeholder():
 def test_endpoint_long_history_injects_summary(
     client, auth_headers, capture_provider
 ):
+    # 注意：内容须「长且多样」——若全为相同短串（刷屏），会被 _sanitize_history 去重折叠，
+    # 压缩不触发、也就不注入摘要块；若过短则总 token 不超预算同样不触发。这里带下标保证各异
+    # 且每条足够长，验证真实长历史的 L2 摘要注入（去刷屏不影响正常长历史的压缩路径）。
+    seg_u = "我正在详细记录本次目标执行的进度与复盘反思内容"
+    seg_a = "收到，已记录你的进展并保持追踪"
     long_history = []
-    for _ in range(30):
-        long_history.append({"role": "user", "content": "目标执行细节记录" * 60})
-        long_history.append({"role": "assistant", "content": "收到，已记录你的进展" * 60})
+    for i in range(30):
+        long_history.append({"role": "user", "content": seg_u * 8 + f"第{i}次更新"})
+        long_history.append({"role": "assistant", "content": seg_a * 8 + f"第{i}次确认"})
     resp = client.post(
         "/api/chat",
         json={"content": "现在呢", "history": long_history},

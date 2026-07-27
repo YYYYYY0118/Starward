@@ -1,26 +1,66 @@
-"""目标域 DTO：镜像前端 Goal / Milestone / TodayTask / ParkItem / AlertItem。
+"""目标域 DTO：镜像前端 Goal / KRItem / ActionItem。
 
 约定：字段名用 snake_case，由 BaseSchema 的 alias_generator 自动生成 camelCase 别名。
 - 序列化（response）：输出 camelCase，对齐鸿蒙端 GoalRepository，HttpGoalRepository 零改。
 - from_attributes：按 snake_case 字段名从 ORM 读取属性（与 models.py 列名一致）。
 - 请求体：前端发 camelCase JSON，靠别名 + populate_by_name 接受。
 
-P0.5 新增：GoalCreate / GoalUpdate / MilestoneCreate / ParkItemCreate /
-CheckinRequest / ReminderOptionsUpdate 等请求模型。
+目标结构（2026-07-24 重构）：
+- 长目标 Goal → krs[]（关键结果），每个 KR 含 kr 量化取值 + 其下 milestones[]（关键步骤）。
+- 短目标 Goal → actions[]（简单行动清单，done 可勾选）。
+- KR 进度完全由 kr{current/target} 推导，不引入 weight / 手动进度字段。
 """
 from __future__ import annotations
 
 from typing import List, Optional
 
+from pydantic import model_validator
+
 from app.schemas import BaseSchema
 
 
-class MilestoneSchema(BaseSchema):
-    id: int
+class KRValues(BaseSchema):
+    """KR 的量化取值：进度 = (current - start) / (target - start)。"""
+
+    start_value: Optional[float] = None
+    current_value: Optional[float] = None
+    target_value: Optional[float] = None
+    unit: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _normalize_nulls(self) -> "KRValues":
+        """LLM 抽取可能给出部分 null（如 {"targetValue": 7, 其余 null}）。
+        一旦 kr 对象存在，数值字段就必须是安全数字——前端按 number 渲染，
+        null 会导致 null.toString() 闪退（2026-07-24 真机事故）。
+        归一化规则：start 缺省 0；current 缺省跟随 start；target 缺省 1。
+        """
+        if self.start_value is None:
+            self.start_value = 0.0
+        if self.current_value is None:
+            self.current_value = self.start_value
+        if self.target_value is None:
+            self.target_value = 1.0
+        return self
+
+
+class KRMilestoneCreate(BaseSchema):
+    """KR 下的关键步骤（里程碑）。status 仅用于 UI 勾选，不计入 KR 进度。"""
+
     title: str
-    status: str  # done | active | paused | todo
+    status: str = "todo"  # todo | active | paused | done
     note: Optional[str] = None
     order_index: int = 0
+
+
+class KRItemCreate(BaseSchema):
+    title: str
+    kr: Optional[KRValues] = None
+    milestones: List[KRMilestoneCreate] = []
+
+
+class ActionItemCreate(BaseSchema):
+    title: str
+    done: bool = False
 
 
 class TodayTaskSchema(BaseSchema):
@@ -35,14 +75,11 @@ class GoalSchema(BaseSchema):
     id: int
     title: str
     type: str  # long | short
-    progress: int = 0  # 0-100
+    progress: int = 0  # 0-100（可由 krs/actions 推导回填，亦可前端直传）
     health: str = "green"  # green | yellow | red
     next_action: str = ""
     streak_days: int = 0
-    # —— v2 星图扩展 ——
     polaris: Optional[str] = None
-    milestones: List[MilestoneSchema] = []
-    current_actions: Optional[List[str]] = None
     due_days: Optional[int] = None
     stardust: int = 0
     badges: Optional[List[str]] = None
@@ -51,7 +88,9 @@ class GoalSchema(BaseSchema):
     start_date: Optional[str] = None
     end_date: Optional[str] = None
     ai_assessment: Optional[str] = None
-    plan: List[PlanItemCreate] = []
+    # —— 新结构（2026-07-24）——
+    krs: List[KRItemCreate] = []  # long：关键结果 + 其下关键步骤
+    actions: List[ActionItemCreate] = []  # short：行动清单
 
 
 class ParkItemSchema(BaseSchema):
@@ -77,51 +116,19 @@ class GoalBoardSchema(BaseSchema):
     reminder_options: List[str] = []
 
 
-# ——— 请求模型（P0.5）———
-
-
-class MilestoneCreate(BaseSchema):
-    title: str
-    status: str = "todo"
-    note: Optional[str] = None
-    order_index: int = 0
-
-
-class PlanItemCreate(BaseSchema):
-    """统一计划树节点：kind 区分可量化(KR)/里程碑/节奏类。
-
-    - kr: 可量化关键结果，start/current/target + unit 自动算 %。
-    - milestone: 不可量化节点，done 与否（二值）。
-    - cadence: 节奏类行动，freq_per_week 配合打卡记录算达成率。
-    weight 默认 1.0；多个节点时建议总和≈1（前端可改）。
-    """
-
-    kind: str  # kr | milestone | cadence
-    title: str
-    id: Optional[str] = None  # 落库时路由补；LLM 抽取通常不提供
-    weight: float = 1.0
-    done: bool = False  # milestone 类：完成与否（二值），对齐前端 PlanItem.done
-    # —— kr ——
-    start_value: Optional[float] = None
-    current_value: Optional[float] = None
-    target_value: Optional[float] = None
-    unit: Optional[str] = None
-    # —— cadence ——
-    freq_per_week: Optional[int] = None
-    done_this_week: int = 0  # 本周已完成次数；cadence 进度 = done/freq，对齐前端 Cadence.doneThisWeek
+# ——— 请求模型 ———
 
 
 class GoalCreate(BaseSchema):
     title: str
     type: str = "long"  # long | short
     polaris: Optional[str] = None
-    milestones: List[MilestoneCreate] = []
-    current_actions: Optional[List[str]] = None
     due_days: Optional[int] = None
     start_date: Optional[str] = None
     end_date: Optional[str] = None
     today_task: Optional[TodayTaskSchema] = None
-    plan: List[PlanItemCreate] = []
+    krs: List[KRItemCreate] = []  # long
+    actions: List[ActionItemCreate] = []  # short
 
 
 class GoalUpdate(BaseSchema):
@@ -131,7 +138,6 @@ class GoalUpdate(BaseSchema):
     health: Optional[str] = None
     next_action: Optional[str] = None
     polaris: Optional[str] = None
-    current_actions: Optional[List[str]] = None
     due_days: Optional[int] = None
     stardust: Optional[int] = None
     badges: Optional[List[str]] = None
@@ -140,7 +146,8 @@ class GoalUpdate(BaseSchema):
     start_date: Optional[str] = None
     end_date: Optional[str] = None
     ai_assessment: Optional[str] = None
-    plan: Optional[List[PlanItemCreate]] = None
+    krs: Optional[List[KRItemCreate]] = None
+    actions: Optional[List[ActionItemCreate]] = None
 
 
 class ParkItemCreate(BaseSchema):

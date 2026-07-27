@@ -22,6 +22,7 @@ from typing import AsyncGenerator, Dict, List, Optional
 import httpx
 
 from app.services.llm.base import LLMProvider, ProviderUnavailableError
+from app.services.llm.tracing import set_last_usage
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +79,10 @@ class OpenAICompatibleProvider(LLMProvider):
                 self._endpoint(), headers=self._headers(), json=payload
             )
             self._check_resp(resp)
-            return resp.json()["choices"][0]["message"]["content"]
+            data = resp.json()
+            # 记录 token 用量供 tracer 自动采集（per-task contextvar，无并发问题）
+            set_last_usage(data.get("usage"))
+            return data["choices"][0]["message"]["content"]
 
     async def stream_chat(
         self, messages: List[Dict[str, str]], **kwargs
@@ -94,6 +98,7 @@ class OpenAICompatibleProvider(LLMProvider):
                 json=payload,
             ) as resp:
                 self._check_resp(resp)
+                usage = None
                 async for line in resp.aiter_lines():
                     if not line or not line.startswith("data:"):
                         continue
@@ -108,6 +113,12 @@ class OpenAICompatibleProvider(LLMProvider):
                     # 前端当前未做 reasoning 渲染；主模型建议用 V3（deepseek-chat）。
                     if delta.get("content"):
                         yield delta["content"]
+                    # 部分 server 在最后一块附带 usage（需请求带 stream_options），
+                    # 尽力采集；缺失则为 None，tracer 不记录 usage。
+                    if delta.get("usage"):
+                        usage = delta["usage"]
+                # 流式消费结束后再写入用量，确保 span 退出时能采到
+                set_last_usage(usage)
 
     async def function_call(
         self,
@@ -120,12 +131,20 @@ class OpenAICompatibleProvider(LLMProvider):
         # tool_choice 默认 auto；抽取类场景可传
         # {"type": "function", "function": {"name": "create_goal"}} 强制模型调用指定工具。
         tool_choice = kwargs.get("tool_choice", "auto")
+        # 目标抽取的 arguments 是嵌套 JSON（long 目标 = 多 KR × 多 milestones），
+        # 不显式设上限时依赖平台默认（常偏小；thinking 模型 reasoning 还会挤占输出预算），
+        # 极易在最后一个 milestone 的 title 中途被截断 → 下游 _recover_truncated 补引号
+        # 把半截标题"救活"，表现为关键步骤内容被截断。
+        # 4096 在 thinking 模型上仍不够（实测 milestone 仍被截），提到 8192 给足空间；
+        # 调用方可用 kwargs 覆盖；若仍截断再调大（多数模型上限 ≥ 16384）。
+        max_tokens = kwargs.get("max_tokens", 8192)
         payload = {
             "model": self.model,
             "messages": messages,
             "tools": tools,
             "tool_choice": tool_choice,
             "stream": False,
+            "max_tokens": max_tokens,
         }
         async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
             resp = await client.post(
@@ -133,7 +152,19 @@ class OpenAICompatibleProvider(LLMProvider):
             )
             self._check_resp(resp)
             data = resp.json()
-            msg = data["choices"][0]["message"]
+            choice = data["choices"][0]
+            msg = choice["message"]
+            # 截断可观测：finish_reason=length 说明输出被 max_tokens 截断，
+            # arguments 可能残缺（关键步骤等靠后的长字段最易丢），需调大 max_tokens。
+            if choice.get("finish_reason") == "length":
+                logger.warning(
+                    "%s function_call 输出被 max_tokens(%s) 截断，arguments 可能残缺；"
+                    "如目标关键步骤内容缺失，请调大 max_tokens。",
+                    self.name,
+                    max_tokens,
+                )
+            # 记录 token 用量供 tracer 自动采集（per-task contextvar，无并发问题）
+            set_last_usage(data.get("usage"))
             return {
                 "content": msg.get("content"),
                 "tool_calls": msg.get("tool_calls", []),

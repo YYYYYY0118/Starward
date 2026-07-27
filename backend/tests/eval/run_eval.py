@@ -12,7 +12,7 @@
 - type   匹配（默认 long）
 - due_days 精确匹配（含 None vs int）
 - polaris 存在且非空（软指标，expected 无则不计入）
-- milestones 标题集合匹配（归一后）
+- krs 关键结果标题集合匹配（归一后），含其下 milestones 标题集合
 
 用法：
     python tests/eval/run_eval.py            # replay 模式
@@ -44,10 +44,19 @@ def score_case(parsed: Optional[Dict], expected: Optional[Dict]) -> Dict:
     fields["due_days"] = parsed.get("due_days") == expected.get("due_days")
     if expected.get("polaris"):
         fields["polaris"] = bool(_norm(parsed.get("polaris")))
-    exp_ms = {_norm(m.get("title")) for m in expected.get("milestones", [])}
-    got_ms = {_norm(m.get("title")) for m in (parsed.get("milestones") or [])}
-    if exp_ms:
-        fields["milestones"] = exp_ms == got_ms
+
+    def _kr_titles(krs):
+        titles = set()
+        for kr in (krs or []):
+            titles.add(_norm(kr.get("title")))
+            for m in (kr.get("milestones") or []):
+                titles.add(_norm(m.get("title")))
+        return titles
+
+    exp_kr = _kr_titles(expected.get("krs"))
+    got_kr = _kr_titles(parsed.get("krs"))
+    if exp_kr:
+        fields["krs"] = exp_kr == got_kr
     return {"ok": all(fields.values()), "fields": fields}
 
 

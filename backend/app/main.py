@@ -15,6 +15,9 @@ from app.core.db import engine, init_db
 from app.agents.memory_agent import get_memory_agent
 from app.services.llm import warmup_providers
 
+# [CAP] 调试横幅：重启 uvicorn 时若看到此行，说明已加载带 timing 探针的新代码（调试期可删）。
+print(">>> Starward backend loaded — [CAP] timing probes ACTIVE", flush=True)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):

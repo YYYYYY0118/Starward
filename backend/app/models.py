@@ -2,8 +2,7 @@
 
 表清单：
 - User      最小用户（设备绑定），P0.4 鉴权使用
-- Goal      长期/短期目标（北极星/里程碑/行动/星尘等）
-- Milestone 目标的里程碑（长期目标的进度骨架）
+- Goal      长期/短期目标（北极星/KR 树/行动清单/星尘等）
 - ParkItem  候航区暂存项
 - Alert     预警项
 - Witness   见证人
@@ -80,9 +79,8 @@ class Goal(Base):
     health: Mapped[str] = mapped_column(String(16), default="green")  # green | yellow | red
     next_action: Mapped[str] = mapped_column(String(512), default="")
     streak_days: Mapped[int] = mapped_column(Integer, default=0)
-    # v2 星图扩展
+    # 目标结构（2026-07-24 重构）：长目标 krs（KR+关键步骤），短目标 actions（行动清单）
     polaris: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    current_actions: Mapped[list | None] = mapped_column(JSON, nullable=True)  # string[]
     due_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
     stardust: Mapped[int] = mapped_column(Integer, default=0)
     badges: Mapped[list | None] = mapped_column(JSON, nullable=True)  # string[]
@@ -91,26 +89,10 @@ class Goal(Base):
     start_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
     end_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
     ai_assessment: Mapped[str | None] = mapped_column(Text, nullable=True)
-    plan: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # PlanItem[]: 统一计划树(kr|milestone|cadence + weight)
+    krs: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # KRItem[]：长目标关键结果+其下关键步骤
+    actions: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # ActionItem[]：短目标行动清单(done 可勾选)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
-
-    milestones: Mapped[list["Milestone"]] = relationship(
-        back_populates="goal", cascade="all, delete-orphan"
-    )
-
-
-class Milestone(Base):
-    __tablename__ = "milestones"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    goal_id: Mapped[int] = mapped_column(ForeignKey("goals.id", ondelete="CASCADE"), index=True)
-    title: Mapped[str] = mapped_column(String(255))
-    status: Mapped[str] = mapped_column(String(16), default="todo")  # done|active|paused|todo
-    note: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    order_index: Mapped[int] = mapped_column(Integer, default=0)
-
-    goal: Mapped["Goal"] = relationship(back_populates="milestones")
 
 
 class ParkItem(Base):

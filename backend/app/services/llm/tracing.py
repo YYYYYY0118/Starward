@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -27,6 +28,11 @@ logger = logging.getLogger(__name__)
 
 # 请求级 trace_id：同一请求内多次 LLM 调用（未来多步流水线）共享。
 _TRACE_CTX: ContextVar[Optional[str]] = ContextVar("goalkeeper_trace_id", default=None)
+# 父子层级：当前「父 span」的 id，子 span 据此记录 parent_id 形成调用树。
+_PARENT_SPAN_CTX: ContextVar[Optional[str]] = ContextVar("goalkeeper_parent_span", default=None)
+# 最近一次 LLM 调用的 token 用量：provider 在调用完成后写入（per-task 隔离，
+# 因 get_provider 是模块级单例，不能存实例属性，否则并发请求互相覆盖）。
+_USAGE_CTX: ContextVar[Optional[Dict]] = ContextVar("goalkeeper_last_usage", default=None)
 
 _LOGS_DIR = Path(__file__).resolve().parents[3] / "logs"
 _JSONL_PATH = _LOGS_DIR / "traces.jsonl"
@@ -42,11 +48,13 @@ class Span:
     """一次 LLM 调用的结构化记录。字段与 tracing 设计文档一致。"""
 
     name: str
-    kind: str = "capability"  # 'capability' | 'chat'
+    kind: str = "capability"  # 'capability' | 'chat' | 'memory' | 'summary'
     user_id: Optional[int] = None
     model: str = ""
     trace_id: str = field(default_factory=lambda: _TRACE_CTX.get() or str(uuid.uuid4()))
     span_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    parent_id: Optional[str] = None
+    conversation_id: Optional[int] = None
     ts_start: str = field(default_factory=lambda: time.strftime("%Y-%m-%dT%H:%M:%S%z"))
     duration_ms: Optional[float] = None
     input: Dict[str, Any] = field(default_factory=dict)
@@ -116,6 +124,7 @@ class LangfuseTracer(Tracer):
             self.client.generation(
                 trace_id=span.trace_id,
                 id=span.span_id,
+                parent_observation_id=span.parent_id,
                 name=span.name,
                 model=span.model,
                 input=span.input,
@@ -161,6 +170,49 @@ def redact(span: Span) -> None:
                 parsed[k] = v[:_REDACT_LEN] + "…[redacted]"
 
 
+def set_last_usage(usage: Optional[Dict]) -> None:
+    """由 provider 在 LLM 调用完成后写入最近一次 token 用量；span 退出时自动采集。
+
+    走 contextvar 而非 provider 实例属性：``get_provider`` 是模块级单例，并发请求
+    共享同一实例，实例属性会被互相覆盖；contextvar 按 asyncio task 隔离，安全。
+    """
+    _USAGE_CTX.set(usage)
+
+
+def get_last_usage() -> Optional[Dict]:
+    return _USAGE_CTX.get()
+
+
+@asynccontextmanager
+async def request_trace(trace_id: Optional[str] = None):
+    """请求级 trace 串联：令其内所有 span 共享同一 trace_id。
+
+    在 FastAPI endpoint 上用 ``@traced`` 装饰即可；或显式包裹一段逻辑：
+        async with request_trace("conv-123"):
+            ...
+    内部的 span 会复用此处设置的 trace_id（span 仅在 ``_TRACE_CTX`` 为 None 时
+    才新建，故不会各自生成独立 id）。
+    """
+    token = _TRACE_CTX.set(trace_id or str(uuid.uuid4()))
+    try:
+        yield
+    finally:
+        _TRACE_CTX.reset(token)
+
+
+def traced(handler):
+    """装饰 FastAPI endpoint：自动套一层 ``request_trace`` 串联请求内 span。
+
+    用 ``functools.wraps`` 保留原函数签名，FastAPI 依赖注入（``Depends`` 等）
+    完全不受影响。
+    """
+    @functools.wraps(handler)
+    async def wrapper(*args, **kwargs):
+        async with request_trace():
+            return await handler(*args, **kwargs)
+    return wrapper
+
+
 _tracer: Optional[Tracer] = None
 
 
@@ -187,8 +239,9 @@ async def span(
     kind: str = "capability",
     user_id: Optional[int] = None,
     model: str = "",
+    conversation_id: Optional[int] = None,
 ):
-    """包裹一次 LLM 调用，退出时自动记录 span。
+    """包裹一次 LLM 调用（或一段编排），退出时自动记录 span。
 
     用法：
         async with span("extract_goal", user_id=u.id, model=provider.model) as s:
@@ -198,13 +251,20 @@ async def span(
             args = cap.parse(result)
             s.set_parsed(args)
 
-    异常会标记 status=error 并原样上抛；同请求内的子 span 通过
-    contextvar 共享 trace_id（未来多步流水线串联）。
+    层级与串联：
+    - 父层级：进入时把当前 span_id 写入 ``_PARENT_SPAN_CTX``，子 span 据此记录
+      ``parent_id``，形成父子调用树（如 orchestrator 编排 span 下挂具体能力 FC span）。
+    - trace_id：沿用 ``request_trace`` 设置的请求级 id；若未设置则自动新建，
+      保证同一次请求内的多个 span 共享同一 trace_id（便于聚合分析）。
+    - usage：退出时自动从 ``_USAGE_CTX`` 采集最近一次 LLM 调用的 token 用量
+      （provider 在调用期间写入），消费后清空，避免父 span 误采子调用用量。
     """
     ctx_token = None
     if _TRACE_CTX.get() is None:
         ctx_token = _TRACE_CTX.set(str(uuid.uuid4()))
-    s = Span(name=name, kind=kind, user_id=user_id, model=model)
+    s = Span(name=name, kind=kind, user_id=user_id, model=model, conversation_id=conversation_id)
+    s.parent_id = _PARENT_SPAN_CTX.get()
+    parent_token = _PARENT_SPAN_CTX.set(s.span_id)
     start = time.monotonic()
     try:
         yield s
@@ -216,7 +276,12 @@ async def span(
         s.duration_ms = round((time.monotonic() - start) * 1000, 2)
         if ctx_token is not None:
             _TRACE_CTX.reset(ctx_token)
+        _PARENT_SPAN_CTX.reset(parent_token)
         try:
+            usage = get_last_usage()
+            if usage is not None:
+                s.set_metrics(usage=usage)
+                _USAGE_CTX.set(None)  # 消费后清空，避免父 span 误采子调用用量
             get_tracer().record(s)
         except Exception:  # 观测失败绝不影响主流程
             logger.exception("tracer.record failed")

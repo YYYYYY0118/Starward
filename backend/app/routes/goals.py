@@ -1,19 +1,17 @@
 """目标域路由（P0.5）：goals 完整 CRUD + 日检视打卡。
 
 对齐前端 GoalRepository.goals 的数据形态；HttpGoalRepository 未来按此接口对接，页面零改。
-注意：Goal.milestones 是关系属性，异步会话下必须 selectinload 预加载，否则 Pydantic
-序列化时触发 lazy load 报 MissingGreenlet。create/update/checkin 返回前也需显式 refresh。
+长目标用 krs（KR+关键步骤），短目标用 actions（行动清单），均为 JSON 列，无需关系预加载。
 """
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.api.deps import get_current_user
 from app.core.db import get_db
-from app.models import Checkin, Goal, Milestone, User
+from app.models import Checkin, Goal, User
 from app.schemas.goal import CheckinRequest, GoalCreate, GoalSchema, GoalUpdate
 
 router = APIRouter(prefix="/goals", tags=["goals"])
@@ -26,7 +24,6 @@ async def _get_owned_goal(goal_id: int, user: User, db: AsyncSession) -> Goal:
         await db.execute(
             select(Goal)
             .where(Goal.id == goal_id, Goal.user_id == user.id)
-            .options(selectinload(Goal.milestones))
         )
     ).scalars().first()
     if goal is None:
@@ -43,7 +40,6 @@ async def list_goals(
     result = await db.execute(
         select(Goal)
         .where(Goal.user_id == current_user.id, Goal.archived.is_(False))
-        .options(selectinload(Goal.milestones))
         .order_by(Goal.id)
     )
     return result.scalars().all()
@@ -60,22 +56,16 @@ async def create_goal(
         title=payload.title,
         type=payload.type,
         polaris=payload.polaris,
-        current_actions=payload.current_actions,
         due_days=payload.due_days,
         start_date=payload.start_date,
         end_date=payload.end_date,
         today_task=payload.today_task.model_dump() if payload.today_task else None,
-        plan=[{**p.model_dump(), "id": p.id or f"p{i}"} for i, p in enumerate(payload.plan)],
+        krs=[k.model_dump() for k in payload.krs],
+        actions=[a.model_dump() for a in payload.actions],
     )
-    # 仅长期目标落里程碑：短期目标按 SRS 定义不含 milestones，忽略越界输入
-    if payload.type != "short":
-        for m in payload.milestones:
-            goal.milestones.append(
-                Milestone(title=m.title, status=m.status, note=m.note, order_index=m.order_index)
-            )
     db.add(goal)
     await db.commit()
-    await db.refresh(goal, attribute_names=["milestones"])
+    await db.refresh(goal)
     return goal
 
 
@@ -100,11 +90,13 @@ async def update_goal(
     for field, value in data.items():
         if field == "today_task" and payload.today_task is not None:
             value = payload.today_task.model_dump()
-        if field == "plan" and payload.plan is not None:
-            value = [{**p.model_dump(), "id": p.id or f"p{i}"} for i, p in enumerate(payload.plan)]
+        if field == "krs" and payload.krs is not None:
+            value = [k.model_dump() for k in payload.krs]
+        if field == "actions" and payload.actions is not None:
+            value = [a.model_dump() for a in payload.actions]
         setattr(goal, field, value)
     await db.commit()
-    await db.refresh(goal, attribute_names=["milestones"])
+    await db.refresh(goal)
     return goal
 
 
@@ -151,5 +143,5 @@ async def checkin_goal(
         )
     )
     await db.commit()
-    await db.refresh(goal, attribute_names=["milestones"])
+    await db.refresh(goal)
     return goal

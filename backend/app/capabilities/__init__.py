@@ -58,7 +58,7 @@ from .outputs import (
 from .orchestrator import CapabilityOrchestrator
 
 # —— 各能力模块：import 即触发 register() 注册进 CAPABILITIES ——
-from .extract_goal import _side_effect_extract_goal, _validate_goal_slots
+from .extract_goal import _side_effect_extract_goal
 from . import delete_goal  # noqa: F401
 from . import daily_review  # noqa: F401
 from . import progress_quant  # noqa: F401
@@ -67,8 +67,8 @@ from .deviation import (
     _compute_deviation,
     _compute_plan_progress,
     _expected_progress,
+    _kr_progress,
     _parse_date,
-    _plan_item_progress,
 )
 
 __all__ = [
@@ -97,8 +97,8 @@ __all__ = [
     # 编排器
     "CapabilityOrchestrator",
     # 测试/脚本引用的私有名
+    "_default_plan_items",
     "_side_effect_extract_goal",
-    "_validate_goal_slots",
     "_compute_deviation",
     "_compute_plan_progress",
     "_expected_progress",

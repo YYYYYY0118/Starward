@@ -31,6 +31,7 @@ class CapabilityContext:
 
     user_id: int = 0
     goal_titles: List[str] = field(default_factory=list)
+    last_assistant: str = ""  # 上一条 AI 回复（流结束后）：用于判定主 LLM 是否仍在追问
 
 
 class StructuredAction(BaseModel):

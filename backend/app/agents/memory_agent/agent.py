@@ -103,7 +103,8 @@ class MemoryAgent:
                     )
                 ).scalars().all()
                 parsed = await extract_memories(
-                    provider, job.user_text, job.assistant_text, existing
+                    provider, job.user_text, job.assistant_text, existing, job.user_id,
+                    conversation_id=job.conversation_id,
                 )
                 if not parsed:
                     return

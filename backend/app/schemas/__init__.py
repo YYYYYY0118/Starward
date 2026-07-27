@@ -19,7 +19,7 @@ class BaseSchema(BaseModel):
 
     @field_serializer("id", when_used="json", check_fields=False)
     def _serialize_id_as_str(self, value):
-        # 前端 Goal/Milestone/ParkItem/AlertItem 的 id 均为 string，
+        # 前端 Goal/KRItem/ActionItem/ParkItem/AlertItem 的 id 均为 string，
         # 后端 ORM 主键是 int。统一输出字符串，避免 ArkTS 严格类型报错，
         # 也规避大数精度问题。仅 JSON 序列化时转换，不影响 Python 对象态。
         return str(value) if value is not None else value

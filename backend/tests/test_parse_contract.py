@@ -79,13 +79,14 @@ def test_extract_parse_satisfies_goalcreate():
         "title": "每天读书半小时",
         "type": "long",
         "polaris": "提升自我成长",
-        "milestones": [{"title": "选书"}, {"title": "固定时段"}],
+        "krs": [{"title": "选书并固定时段", "milestones": [{"title": "选书"}, {"title": "固定时段"}]}],
     }
     parsed = cap.parse(_result([_tc("create_goal", json.dumps(args, ensure_ascii=False))]))
     goal = GoalCreate(**parsed)  # 不应抛异常
     assert goal.title == "每天读书半小时"
     assert goal.type == "long"
-    assert len(goal.milestones) == 2
+    assert len(goal.krs) == 1
+    assert len(goal.krs[0].milestones) == 2
 
 
 # ——— delete_goal ———

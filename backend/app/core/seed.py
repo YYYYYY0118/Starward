@@ -4,12 +4,12 @@
 """
 from sqlalchemy import select
 
-from app.models import Alert, Goal, Milestone, ParkItem
+from app.models import Alert, Goal, ParkItem
 
 
 def _demo_long_goal(user) -> Goal:
-    """长期目标示例：雅思 7.0（北极星 + 里程碑 + 当前行动 + 今日任务）。"""
-    goal = Goal(
+    """长期目标示例：雅思 7.0（北极星 + KR 树 + 关键步骤 + 今日任务）。"""
+    return Goal(
         user_id=user.id,
         type="long",
         title="雅思总分 7.0",
@@ -18,7 +18,6 @@ def _demo_long_goal(user) -> Goal:
         health="green",
         next_action="今晚完成 1 套听力 Section 3",
         streak_days=5,
-        current_actions=["背核心词汇 30 个", "精听 1 段 TPO", "写作 Task2 提纲 1 篇"],
         stardust=120,
         badges=["早起鸟"],
         today_task={
@@ -30,13 +29,18 @@ def _demo_long_goal(user) -> Goal:
         },
         start_date="2026-07-01",
         end_date="2026-12-20",
+        krs=[
+            {
+                "title": "总分 7.0",
+                "kr": {"startValue": 6.5, "currentValue": 6.7, "targetValue": 7.0, "unit": "分"},
+                "milestones": [
+                    {"title": "词汇量 8000+", "status": "done", "orderIndex": 0},
+                    {"title": "听力 6.5→7.5", "status": "active", "orderIndex": 1},
+                    {"title": "写作 6.0→6.5", "status": "todo", "orderIndex": 2},
+                ],
+            }
+        ],
     )
-    goal.milestones = [
-        Milestone(title="词汇量 8000+", status="done", order_index=0),
-        Milestone(title="听力 6.5→7.5", status="active", order_index=1),
-        Milestone(title="写作 6.0→6.5", status="todo", order_index=2),
-    ]
-    return goal
 
 
 def _demo_short_goal(user) -> Goal:
@@ -49,9 +53,12 @@ def _demo_short_goal(user) -> Goal:
         health="yellow",
         next_action="今晚读《设计数据密集型应用》第 4 章",
         streak_days=2,
-        current_actions=["《DDIA》第 4 章", "《重构》第 2 章"],
         due_days=45,
         badges=[],
+        actions=[
+            {"title": "《DDIA》第 4 章", "done": True},
+            {"title": "《重构》第 2 章", "done": False},
+        ],
         today_task={
             "title": "阅读",
             "question": "今天阅读目标达成了吗？",

@@ -10,6 +10,9 @@ P2.4 能力聚合（A0）：对话流结束后调用 ``/api/chat/capabilities``�
 import asyncio
 import json
 import logging
+import re
+import sys
+import time
 import contextlib
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional
@@ -19,7 +22,6 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.api.deps import get_current_user
 from app.core.config import settings
@@ -30,7 +32,7 @@ from app.services.llm import (
     get_lightweight_provider,
     ProviderUnavailableError,
 )
-from app.services.llm.tracing import span
+from app.services.llm.tracing import span, traced
 from app.agents.memory_agent import enqueue_memory
 from app.capabilities import (
     CapabilityOrchestrator,
@@ -42,7 +44,65 @@ from app.capabilities import (
 
 logger = logging.getLogger(__name__)
 
+# [CAP] 调试探针：uvicorn 默认 LOGGING_CONFIG 不给 app.* logger 配 root handler，
+# 导致 logger.info 被静默吞掉。挂载 stdout handler 保证 timing 日志一定可见（调试期可删）。
+if not logger.handlers:
+    _cap_h = logging.StreamHandler(sys.stdout)
+    _cap_h.setLevel(logging.INFO)
+    logger.addHandler(_cap_h)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
 router = APIRouter(prefix="/chat", tags=["chat"])
+
+# 创建目标意图追问：把「要素不全时先问清楚」的责任交还给主对话 LLM（流式、连续、自然），
+# 不再由结构化抽取通道返回澄清问题（避免前端拼接造成 SSE 断开感）。
+# 关键：文案必须「强指令 + 正反示例」，否则温和人设的模型会把薄弱意图直接当成鼓励对象、跳过追问。
+_GOAL_INTENT_GUIDANCE = (
+    "\n\n【创建目标时的追问规则（必须遵守）】"
+    "当用户表达一个想达成的事（例如「想学钢琴」「想健身」「想考雅思」），"
+    "但还没说清以下两点时，你必须先追问、绝不能直接鼓励或替他假设："
+    "① 这是长期习惯/爱好，还是短期冲刺任务？"
+    "② 希望用多久达成（如「3 个月」「半年」「两周」）？"
+    "反面示例——用户说「想学钢琴」，你只回「学钢琴很棒，加油～」是错误的。"
+    "正面示例——用户说「想学钢琴」，你应回："
+    "「想学钢琴很赞～是想作为长期爱好慢慢练，还是短期冲个目标？大概想用多久学会？」"
+    "只有当用户已说明长期/短期且有大致时间，才自然鼓励，目标卡片会由系统在信息齐全时自动生成。"
+    "额外约束：一旦用户已说明长期/短期且有大致时间（要素已齐），就不要再追问，直接自然收束；"
+    "不要反问『还需要补充什么』『想用多久』之类——目标卡片会由系统在信息齐全时自动生成。"
+)
+
+# 确定性兜底：判断「上一条 AI 回复是否仍在追问」。
+# 用于 run_capabilities：若主 LLM 还在提问，则强制不出卡，避免「问句 + 卡片」并陈。
+# 偏精确（误判追问会压住该出的卡，代价更高），只认高置信疑问信号，剔除「呢/需要/你想」等常见非疑问用法。
+def _looks_like_question(text: Optional[str]) -> bool:
+    """判断上一条 AI 回复是否仍在追问（用于抑制「边问边出卡」的矛盾）。
+
+    偏精确（precision）设计：误判为追问的代价是「该出的卡被压住」，
+    故只认高置信疑问信号，剔除「呢 / 需要 / 你想」等常见非疑问用法，避免误伤。
+    """
+    t = (text or "").strip()
+    if not t:
+        return False
+    # 1) 以问号结尾：最高置信
+    if t[-1] in ("？", "?"):
+        return True
+    # 2) 句末疑问语气词「吗」（仅句末，避免「呢」作缓和语气词误判）
+    if t.endswith("吗"):
+        return True
+    # 3) 疑问代词 / 副词：高置信；但豁免修辞性完成态「哪X了」
+    #    （如「练到哪儿了」「去哪了」），这类出现在无问号的温暖收尾 / 邀请里，
+    #    并非阻塞式提问，误判会压住本该出的卡。带问号的真追问由第 1 条兜底，不受影响。
+    t2 = t
+    if re.search(r"哪[里儿边]?了", t2):
+        t2 = re.sub(r"哪[里儿边]?了", "", t2)
+    for w in ("多少", "什么时候", "多久", "是否", "为何", "为什么",
+              "怎么", "怎样", "如何", "哪些", "哪", "啥", "要不要", "什么"):
+        if w in t2:
+            if w == "什么" and "没什么" in t2:
+                continue
+            return True
+    return False
 
 # 人设 → system prompt 映射（gentle 温和陪伴 / strict 严格教练）
 _PERSONA_PROMPTS: Dict[str, str] = {
@@ -100,11 +160,10 @@ async def _query_memory_data(db: AsyncSession, user_id: int):
     仅做查询与筛选（limit/排序/陈旧过滤），不含格式化；
     与拼装逻辑分离，便于单测与后续扩展（如加索引、换召回策略）。
     """
-    # 1) Goal：活跃未归档，long 优先、health 红→黄→绿，≤5 条；一并加载里程碑。
+    # 1) Goal：活跃未归档，long 优先、health 红→黄→绿，≤5 条。
     goal_rows = (
         await db.execute(
             select(Goal)
-            .options(selectinload(Goal.milestones))
             .where(Goal.user_id == user_id, Goal.archived.is_(False))
         )
     ).scalars().all()
@@ -188,12 +247,23 @@ def _fmt_goals(goals: List[Goal]) -> str:
         if g.due_days is not None:
             head += f"；还剩{g.due_days}天"
         lines.append(head)
-        if g.milestones:
-            ms = " / ".join(
-                f"{m.title}({'✓' if m.status == 'done' else '✗'})"
-                for m in sorted(g.milestones, key=lambda x: x.order_index)
-            )
-            lines.append(f"   里程碑：{ms}")
+        krs = g.krs if isinstance(getattr(g, "krs", None), list) else []
+        if krs:
+            kr_lines = []
+            for kr in krs:
+                kr = kr if isinstance(kr, dict) else {}
+                title = kr.get("title", "")
+                mss = " / ".join(
+                    f"{m.get('title', '')}({'✓' if m.get('status') == 'done' else '✗'})"
+                    for m in (kr.get("milestones") or [])
+                )
+                kr_lines.append(f"{title}: {mss}" if mss else title)
+            if kr_lines:
+                lines.append("   关键结果：" + " / ".join(kr_lines))
+        actions = g.actions if isinstance(getattr(g, "actions", None), list) else []
+        if actions:
+            done = sum(1 for a in actions if isinstance(a, dict) and a.get("done"))
+            lines.append(f"   行动清单：{done}/{len(actions)} 项已完成")
     return "\n".join(lines)
 
 
@@ -259,7 +329,8 @@ _SUMMARY_PROMPT = """你是会话摘要器。请把用户的早期对话轮次�
 
 
 async def _summarize_dropped_turns(
-    provider, dropped_text: str, existing_summary: str
+    provider, dropped_text: str, existing_summary: str, user_id: Optional[int] = None,
+    conversation_id: Optional[int] = None,
 ) -> Optional[str]:
     """调 LLM 把被砍的早期轮次整合进既有摘要。任何失败返回 None（降级为空摘要）。"""
     system = _SUMMARY_PROMPT.format(
@@ -272,7 +343,10 @@ async def _summarize_dropped_turns(
         {"role": "user", "content": "请根据以上指示生成整合后的早期对话摘要。"},
     ]
     try:
-        raw = await provider.chat(messages)
+        async with span(name="l2_summary", kind="summary", user_id=user_id, model=provider.model, conversation_id=conversation_id) as s:
+            s.set_input(messages=messages)
+            raw = await provider.chat(messages)
+            s.set_output(content=raw[:500] if raw else "")
     except Exception:
         logger.warning("L2 summary LLM call failed", exc_info=True)
         return None
@@ -318,7 +392,7 @@ async def _ensure_conversation_summary(
         # provider 参数保留以便测试注入假 provider。
         if provider is None:
             provider = get_lightweight_provider()
-        merged = await _summarize_dropped_turns(provider, dropped_text, conv.summary or "")
+        merged = await _summarize_dropped_turns(provider, dropped_text, conv.summary or "", conv.user_id, conv.id)
         if merged:
             merged = _truncate_text(merged, SUMMARY_MAX_TOKENS)
     if not merged:
@@ -329,6 +403,107 @@ async def _ensure_conversation_summary(
 
 
 # L3 语义记忆写入侧（抽取/落库/队列解耦）已迁出 → app/agents/memory_agent（见 MemoryAgent）。
+
+
+# —— 历史去刷屏（防御性净化，零 LLM 成本）——
+# 用户侧可能刷屏（同一句重复 N 次 / 连续多轮发相同内容），若原样送入上下文会：
+#   1) 撑爆 token 预算；2) 让模型陷入「回声」循环（如反复回「收到，已记录你的进展」）。
+# 在 _compress_messages 之前先净化：单条内重复折叠 + 连续相同对话轮折叠 + 单条长度上限。
+
+_MAX_SINGLE_MSG_CHARS = 1200  # 单条消息硬上限（防御非重复但异常长的消息）
+
+
+def _collapse_intra_repetition(text: str) -> str:
+    """若整条消息是某短串的精确整除重复（>=3 次），压成「X（重复 N 次）」。
+
+    仅对「整条完全由同一短串重复构成」生效，不会误伤正常多句文本。
+    """
+    t = (text or "").strip()
+    n = len(t)
+    if n < 6:
+        return t
+    # 候选重复单元长度：1 ~ n//3
+    for unit_len in range(1, n // 3 + 1):
+        if n % unit_len != 0:
+            continue
+        unit = t[:unit_len]
+        if not unit.strip():
+            continue
+        if t == unit * (n // unit_len):
+            repeat = n // unit_len
+            if repeat >= 3:
+                return f"{unit}（重复 {repeat} 次）"
+    return t
+
+
+def _truncate_single_msg(text: str) -> str:
+    if len(text) <= _MAX_SINGLE_MSG_CHARS:
+        return text
+    return text[:_MAX_SINGLE_MSG_CHARS].rstrip() + "…[内容过长已截断]"
+
+
+def _collapse_repeated_pairs(messages: List[Dict[str, str]], min_repeat: int = 3) -> List[Dict[str, str]]:
+    """折叠连续相同的 (user, assistant) 对话轮。
+
+    例如用户刷屏 + 助手回同样的话，形成 (U,A),(U,A),(U,A)... 时，
+    折叠为一轮并标注「[用户重复发送相同内容 N 次]」，打破模型回声循环。
+    仅当连续相同轮数 >= min_repeat 才折叠（保守，避免误伤正常短对话）。
+    """
+    if len(messages) < 2:
+        return messages
+    out: List[Dict[str, str]] = []
+    i = 0
+    n = len(messages)
+    while i < n:
+        if i + 1 < n:
+            pair0 = (messages[i]["role"], messages[i]["content"])
+            pair1 = (messages[i + 1]["role"], messages[i + 1]["content"])
+            j = i
+            count = 0
+            while (
+                j + 1 < n
+                and (messages[j]["role"], messages[j]["content"]) == pair0
+                and (messages[j + 1]["role"], messages[j + 1]["content"]) == pair1
+            ):
+                count += 1
+                j += 2
+            if count >= min_repeat:
+                out.append({"role": pair0[0], "content": f"[用户重复发送相同内容 {count} 次] {pair0[1]}"})
+                out.append({"role": pair1[0], "content": pair1[1]})
+                i = j
+                continue
+        out.append(messages[i])
+        i += 1
+    return out
+
+
+def _sanitize_history(messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    """送 LLM 前的防御性净化：单条内重复折叠 + 单条长度上限 + 连续相同轮折叠。
+
+    system 消息与最后一条（当前用户问题）不参与轮次折叠，单独保留；
+    当前问题仍做单条内重复折叠与长度上限（精确重复判定安全，不会误伤真实提问）。
+    """
+    if len(messages) <= 1:
+        return messages
+    system = [messages[0]] if messages[0].get("role") == "system" else []
+    rest = messages[1:]
+    current = rest[-1] if rest else None
+    body = rest[:-1] if current is not None else rest
+
+    cleaned = []
+    for m in body:
+        content = _truncate_single_msg(_collapse_intra_repetition(m.get("content", "")))
+        cleaned.append({"role": m["role"], "content": content})
+
+    cleaned = _collapse_repeated_pairs(cleaned, min_repeat=3)
+
+    result = list(system) + cleaned
+    if current is not None:
+        result.append({
+            "role": current["role"],
+            "content": _truncate_single_msg(_collapse_intra_repetition(current.get("content", ""))),
+        })
+    return result
 
 
 def _compress_messages(
@@ -396,6 +571,8 @@ def _build_messages(
             role = "assistant" if item.role == "ai" else item.role
             messages.append({"role": role, "content": item.content})
     messages.append({"role": "user", "content": body.content})
+    # 去刷屏净化（零 LLM 成本）：折叠单条内重复 / 连续相同对话轮 / 单条长度上限
+    messages = _sanitize_history(messages)
     return _compress_messages(
         messages,
         settings.CHAT_CONTEXT_MAX_TOKENS,
@@ -543,6 +720,7 @@ def _friendly_fallback(exc: Exception) -> str:
 
 
 @router.post("", response_model=ChatResponse)
+@traced
 async def chat(
     body: ChatRequest,
     current_user: User = Depends(get_current_user),
@@ -556,7 +734,9 @@ async def chat(
         # 记忆召回失败不应阻断主对话流，降级为空（用户无目标上下文仍可对话）
         logger.warning("memory recall failed, fall back to empty", exc_info=True)
         memory_block = ""
-    system_prompt = base_prompt + _MEMORY_HEADER + memory_block if memory_block else base_prompt
+    system_prompt = base_prompt + _GOAL_INTENT_GUIDANCE
+    if memory_block:
+        system_prompt += _MEMORY_HEADER + memory_block
 
     conv = await _get_or_create_conversation(db, current_user.id, body.conversation_id)
     db.add(
@@ -598,10 +778,12 @@ async def chat(
     _touch_activity(db, current_user, conv)
     await db.commit()
     enqueue_memory(current_user.id, conv.id, body.content, reply)
+    logger.info("[CHAT][ai-reply] %.1000s", reply or "")
     return ChatResponse(content=reply, conversation_id=conv.id)
 
 
 @router.post("/stream")
+@traced
 async def chat_stream(
     body: ChatRequest,
     current_user: User = Depends(get_current_user),
@@ -625,7 +807,9 @@ async def chat_stream(
         # 记忆召回失败不应阻断主对话流，降级为空（用户无目标上下文仍可对话）
         logger.warning("memory recall failed, fall back to empty", exc_info=True)
         memory_block = ""
-    system_prompt = base_prompt + _MEMORY_HEADER + memory_block if memory_block else base_prompt
+    system_prompt = base_prompt + _GOAL_INTENT_GUIDANCE
+    if memory_block:
+        system_prompt += _MEMORY_HEADER + memory_block
 
     conv = await _get_or_create_conversation(db, current_user.id, body.conversation_id)
     db.add(
@@ -688,6 +872,7 @@ async def chat_stream(
             enqueue_memory(
                 current_user.id, conv.id, body.content, "".join(accumulated)
             )
+            logger.info("[CHAT][ai-reply] %.1000s", "".join(accumulated))
 
     return StreamingResponse(
         generate(),
@@ -745,9 +930,11 @@ class RunCapabilitiesRequest(BaseModel):
     history: Optional[List[ChatHistoryItem]] = None
     persona: Optional[str] = None  # 预留：后续 USER_INITIATED 能力可用
     trigger: str = "STREAM_END"
+    last_assistant: Optional[str] = None  # 上一条 AI 回复（流结束后），用于判定是否仍在追问
 
 
 @router.post("/capabilities", response_model=CapabilityResult)
+@traced
 async def run_capabilities(
     body: RunCapabilitiesRequest,
     current_user: User = Depends(get_current_user),
@@ -759,6 +946,10 @@ async def run_capabilities(
     StructuredAction[]，最终返回 drafts（目标草稿）/ intents（删除意图）。
     前端只发这一个事件，后续加能力零改动。
     """
+    t0 = time.monotonic()
+    logger.info("[CAP][timing] run_capabilities 入口")
+    logger.info("[CAP][diag] 上一条AI回复(last_assistant)=%.1000s", (body.last_assistant or "").strip())
+
     # 惰性拉取当前用户目标标题（供删除能力 precondition / system prompt 使用）。
     # 惰性导入 db / 模型并手动管理 session 生命周期，避免模块级循环依赖。
     goal_titles: List[str] = []
@@ -783,22 +974,52 @@ async def run_capabilities(
                 await db_gen.aclose()
     except Exception:  # 拉取标题失败不影响聚合，仅失去删除 hint
         goal_titles = []
+    logger.info(
+        "[CAP][timing] 拉取目标标题完成 count=%d 耗时=%.2fs",
+        len(goal_titles), time.monotonic() - t0,
+    )
 
-    ctx = CapabilityContext(user_id=current_user.id, goal_titles=goal_titles)
+    ctx = CapabilityContext(
+        user_id=current_user.id,
+        goal_titles=goal_titles,
+        last_assistant=body.last_assistant or "",
+    )
     history = [{"role": h.role, "content": h.content} for h in (body.history or [])]
     # LLM 不可用时（key 未配置 / 鉴权失败）直接返回空结果，
     # 省去必败的 function_call 请求；动态 revoke 由 orchestrator.run 内部兜底
     provider = get_provider()
+    logger.info(
+        "[CAP][timing] provider 就绪 available=%s 耗时=%.2fs",
+        provider.available, time.monotonic() - t0,
+    )
     if not provider.available:
         logger.warning("LLM 不可用，能力聚合走空结果兜底")
         return CapabilityResult()
     orchestrator = CapabilityOrchestrator()
-    return await orchestrator.run(
+    logger.info("[CAP][timing] 即将进入 orchestrator.run 耗时=%.2fs", time.monotonic() - t0)
+    result = await orchestrator.run(
         trigger=body.trigger,
         content=body.content,
         history=history,
         ctx=ctx,
+        t_start=t0,
     )
+    logger.info("[CAP][timing] orchestrator.run 返回 总耗时=%.2fs", time.monotonic() - t0)
+    logger.info("[CAP][diag] orchestrator 返回 drafts=%d intents=%d", len(result.drafts), len(result.intents))
+    # 确定性兜底：若上一条 AI 回复仍在追问，强制抑制出卡，避免「问句 + 卡片」并陈。
+    is_q = _looks_like_question(body.last_assistant)
+    logger.info("[CAP][diag] 硬门判定 last_assistant 是否追问=%s", is_q)
+    if result.drafts and is_q:
+        logger.info(
+            "[CAP] 上一条 AI 回复仍含追问，强制抑制出卡（drafts=%d）",
+            len(result.drafts),
+        )
+        result.drafts = []
+    elif result.drafts:
+        logger.info("[CAP][diag] 放行出卡（drafts=%d）", len(result.drafts))
+    else:
+        logger.info("[CAP][diag] 无 drafts（LLM 判定信息不全 / 未调 create_goal）")
+    return result
 
 
 @router.get("/deviations", response_model=List[DeviationOut])
@@ -866,6 +1087,7 @@ async def get_deviations(current_user: User = Depends(get_current_user)):
 
 
 @router.post("/weekly-review", response_model=WeeklyReportResponse)
+@traced
 async def generate_weekly_report(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),

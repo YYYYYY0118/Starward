@@ -30,6 +30,9 @@ from app.routes import chat as chat_route
 
 
 class _FakeProvider:
+    # 符合 LLMProvider 契约：span() 会读取 provider.model 作为 trace 元数据。
+    model = "fake-test"
+
     def __init__(self, return_value: str):
         self.return_value = return_value
 

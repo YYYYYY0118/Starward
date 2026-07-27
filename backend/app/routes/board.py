@@ -7,7 +7,6 @@ P0.4 阶段数据为空，仅验证受保护路由 + DTO 驼峰链路；P0.5 起
 from fastapi import APIRouter, Depends
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.api.deps import get_current_user
 from app.core.db import get_db
@@ -26,7 +25,6 @@ async def get_board(
         await db.execute(
             select(Goal)
             .where(Goal.user_id == current_user.id, Goal.archived.is_(False))
-            .options(selectinload(Goal.milestones))
             .order_by(Goal.id)
         )
     ).scalars().all()

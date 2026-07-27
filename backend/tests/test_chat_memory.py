@@ -2,7 +2,7 @@
 
 直接驱动 ``_build_user_memory_block``（吃 db session），覆盖：
 - 无数据返回空串（无目标时不拼 header）
-- 目标 + 里程碑注入（标题/进度/健康度/下一步/剩余天数/里程碑勾叉）
+- 目标 + KR 注入（标题/进度/健康度/下一步/剩余天数/KR 关键步骤勾叉）
 - 告警 + 近期周报注入；陈旧周报（>2 周）被过滤
 - 已归档目标排除、多用户隔离（user_id 强过滤）
 - 目标上限 ≤5，且整体不爆预算
@@ -12,7 +12,7 @@ from datetime import date, timedelta
 
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.models import Alert, Goal, Milestone, WeeklyReport
+from app.models import Alert, Goal, WeeklyReport
 from app.routes.chat import MEMORY_MAX_TOKENS, _build_user_memory_block
 
 
@@ -26,7 +26,7 @@ def test_no_data_returns_empty(db_engine):
     asyncio.run(_run())
 
 
-def test_goal_and_milestone_injection(db_engine):
+def test_goal_and_kr_injection(db_engine):
     async def _run():
         Session = async_sessionmaker(db_engine, expire_on_commit=False)
         async with Session() as s:
@@ -38,11 +38,16 @@ def test_goal_and_milestone_injection(db_engine):
                 health="yellow",
                 next_action="周三游泳",
                 due_days=12,
+                krs=[{
+                    "title": "体测达标",
+                    "kr": None,
+                    "milestones": [
+                        {"title": "体测", "status": "done", "orderIndex": 0},
+                        {"title": "连续2周", "status": "todo", "orderIndex": 1},
+                    ],
+                }],
             )
             s.add(g)
-            await s.commit()
-            s.add(Milestone(goal_id=g.id, title="体测", status="done", order_index=0))
-            s.add(Milestone(goal_id=g.id, title="连续2周", status="todo", order_index=1))
             await s.commit()
 
             block = await _build_user_memory_block(s, 1)

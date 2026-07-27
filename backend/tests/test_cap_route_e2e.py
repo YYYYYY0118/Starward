@@ -31,28 +31,28 @@ class FakeProvider:
 
 VALID_ARGS = (
     '{"title": "学习钢琴", "type": "long", "polaris": "掌握一门乐器", '
-    '"start_date": "2025-07-18", "plan": [{"kind": "cadence", '
-    '"title": "每日练习30分钟", "weight": 0.3, "freq_per_week": 5}]}'
+    '"start_date": "2025-07-18", "end_date": "2026-12-31", "krs": [{"title": "每日练习", '
+    '"milestones": [{"title": "每日练习30分钟"}]}]}'
 )
 
 # 用户真实踩到的场景：DeepSeek 推理模型输出被截断，arguments 以
 # 未闭合字符串结尾（"s…），严格 json.loads 会直接失败。
 TRUNCATED_ARGS = (
-    '{"title": "学钢琴", "type": "long", '
+    '{"title": "学钢琴", "type": "long", "end_date": "2026-12-31", '
     '"polaris": "用音乐表达自我，培养一项可以陪伴终身的艺术技能", '
-    '"milestones": [{"title": "选定乐器"}, {"title": "找到老师"}, '
+    '"krs": [{"title": "选定乐器"}, {"title": "找到老师"}, '
     '{"title": "掌握指法"}, {"title": "弹奏第一曲"}], "s'
 )
 
-# 用户 2026-07-23 真实复现：plan 节点 title 本身被截断
+# 用户 2026-07-23 真实复现：krs 节点 title 本身被截断
 # （"找到合适的琴或练 后缺失闭合引号）。旧容错只切最后 1 个逗号，
-# 得到 {"kind":"milestone"} 缺 title → GoalCreate 校验失败 → 静默丢草稿。
-# 修复：从右到左逐逗号尝试截断，切到 kind/title 之间即可保住 title。
+# 得到 {"title":...} 缺值 → GoalCreate 校验失败 → 静默丢草稿。
+# 修复：从右到左逐逗号尝试截断，切到 title 之间即可保住前面内容。
 TRUNCATED_PLAN_ARGS = (
-    '{"title": "学习弹钢琴", "type": "long", '
-    '"milestones": [{"title": "准备乐器与学习资源"}, {"title": "掌握基础识谱与指法"}, '
+    '{"title": "学习弹钢琴", "type": "long", "end_date": "2026-12-31", '
+    '"krs": [{"title": "准备乐器与学习资源"}, {"title": "掌握基础识谱与指法"}, '
     '{"title": "完成第一首完整曲目"}], "start_date": "2025-07-10", '
-    '"plan": [{"kind": "milestone", "title": "找到合适的琴或练'
+    '"krs_extra": [{"title": "找到合适的琴或练'
 )
 
 

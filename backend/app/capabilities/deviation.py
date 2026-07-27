@@ -65,53 +65,40 @@ def _expected_progress(start_date, end_date, due_days, today) -> float:
     return max(0.0, min(100.0, elapsed_days / total_days * 100))
 
 
-def _plan_item_progress(item: dict) -> float:
-    """单计划节点进度 0-100；镜像前端 goalLogic.ets:planItemProgress。
-
-    item 为落库 JSON dict（snake_case 字段：kind/weight/start_value/
-    current_value/target_value/freq_per_week/done_this_week/done）。
-    """
-    if not isinstance(item, dict):
+def _kr_progress(kr) -> float:
+    """单个 KR 进度 = (current-start)/(target-start)，缺值返回 0；镜像前端 goalLogic.ets。"""
+    if not isinstance(kr, dict):
         return 0.0
-    kind = item.get("kind")
-    if kind == "kr":
-        s = item.get("start_value") or 0
-        c = item.get("current_value") or 0
-        t = item.get("target_value")
-        if t is None or t == s:
-            return 100.0 if (c is not None and c >= (t or 0)) else 0.0
-        return max(0.0, min(100.0, (c - s) / (t - s) * 100))
-    if kind == "cadence":
-        freq = item.get("freq_per_week") or 0
-        if freq <= 0:
-            return 0.0
-        done = item.get("done_this_week") or 0
-        return max(0.0, min(100.0, done / freq * 100))
-    # milestone 及其他
-    return 100.0 if item.get("done") else 0.0
+    s = kr.get("start_value") or 0
+    c = kr.get("current_value")
+    t = kr.get("target_value")
+    if c is None or t is None:
+        return 0.0
+    if t == s:
+        return 100.0 if c >= t else 0.0
+    return max(0.0, min(100.0, (c - s) / (t - s) * 100))
 
 
 def _compute_plan_progress(goal) -> float:
-    """目标统一进度 = Σ(权重×节点进度)/Σ权重；无计划树回退 goal.progress。
+    """目标统一进度：long=各 KR 进度的简单平均（纯由 kr 推导，无 weight）；
+    short=已完成行动数/总行动数；无骨架回退 goal.progress。
 
-    镜像前端 goalLogic.ets:computePlanProgress。goal.plan 为落库 JSON list。
+    镜像前端 goalLogic.ets:computePlanProgress。
     """
-    items = goal.plan if isinstance(getattr(goal, "plan", None), list) else []
-    if not items:
+    gtype = getattr(goal, "type", "long")
+    if gtype == "short":
+        actions = goal.actions if isinstance(getattr(goal, "actions", None), list) else []
+        if not actions:
+            return float(goal.progress if goal.progress is not None else 0)
+        done = sum(1 for a in actions if isinstance(a, dict) and a.get("done"))
+        return round(done / len(actions) * 100)
+    krs = goal.krs if isinstance(getattr(goal, "krs", None), list) else []
+    if not krs:
         return float(goal.progress if goal.progress is not None else 0)
-    wsum = 0.0
-    acc = 0.0
-    for it in items:
-        if not isinstance(it, dict):
-            continue
-        w = it.get("weight") or 1.0
-        if w <= 0:
-            w = 1.0
-        wsum += w
-        acc += w * _plan_item_progress(it)
-    if wsum <= 0:
-        return float(goal.progress if goal.progress is not None else 0)
-    return round(acc / wsum)
+    progs = [
+        _kr_progress(k.get("kr")) if isinstance(k, dict) else 0.0 for k in krs
+    ]
+    return round(sum(progs) / len(progs))
 
 
 async def _compute_deviation(ctx: CapabilityContext) -> List[StructuredAction]:
@@ -123,7 +110,6 @@ async def _compute_deviation(ctx: CapabilityContext) -> List[StructuredAction]:
     from app.core.db import get_db
     from app.models import Goal as GoalModel, Checkin
     from sqlalchemy import select, func
-    from sqlalchemy.orm import selectinload
     from datetime import date
 
     actions: List[StructuredAction] = []
@@ -134,7 +120,6 @@ async def _compute_deviation(ctx: CapabilityContext) -> List[StructuredAction]:
             goals = (
                 await db.execute(
                     select(GoalModel)
-                    .options(selectinload(GoalModel.milestones))
                     .where(
                         GoalModel.user_id == ctx.user_id,
                         GoalModel.archived.is_(False),
@@ -164,20 +149,7 @@ async def _compute_deviation(ctx: CapabilityContext) -> List[StructuredAction]:
                             if elapsed > g.due_days / 2 and g.progress < _LAG_PROGRESS_THRESHOLD:
                                 lag = True
                                 gap = _LAG_PROGRESS_THRESHOLD - actual
-                    elif g.type == "long" and g.end_date and g.start_date:
-                        start = _parse_date(g.start_date)
-                        end = _parse_date(g.end_date)
-                        if end and start and start < end:
-                            total = (end - start).days
-                            remaining = (end - date.today()).days
-                            done_m = sum(1 for m in g.milestones if m.status == "done")
-                            total_m = len(g.milestones) or 1
-                            ms_ratio = done_m / total_m
-                            if remaining < total / 2 and (
-                                g.progress < _LAG_PROGRESS_THRESHOLD and ms_ratio < 0.5
-                            ):
-                                lag = True
-                                gap = _LAG_PROGRESS_THRESHOLD - actual
+                    # 长目标默认带 end_date，走上面时间脊柱分支；无日期时不判 lag。
                 if lag:
                     sev = "high" if gap >= 30 else "mid"
                     if expected >= 0:
