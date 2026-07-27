@@ -4,7 +4,7 @@
 // 本文件不依赖 @Component / @ohos 系统 API，可在 Hypium 单元测试中直接调用。
 // 路径：entry/src/main/ets/utils/goalLogic.ets
 
-import { Goal, Health, MilestoneStatus, PlanItem } from '../models';
+import { Goal, Health, KRMilestoneStatus, KRItem, ActionItem, KRValues } from '../models';
 
 // 健康三色唯一真相源（与 resources/base/element/color.json 的
 // health_green / health_yellow / health_red 保持一致；代码用十六进制而非 $r，
@@ -62,38 +62,32 @@ export function goalStatusText(g: Goal): string {
 
 // ===== 里程碑状态（详情 Sheet 内使用，集中防漂移） =====
 
-// 里程碑状态点颜色唯一真相源
+// 关键步骤状态点颜色唯一真相源（对齐后端 KRMilestone.status，不含 paused）
 export interface MilestoneColors {
   done: string;
   active: string;
-  paused: string;
   todo: string;
 }
 export const MILESTONE_COLORS: MilestoneColors = {
   done: '#57A64B',
   active: '#2F6FE4',
-  paused: '#E0443E',
   todo: '#C7C7CC'
 };
 
-// 里程碑状态点颜色：返回十六进制（兜底灰，防御未知枚举值）
-export function milestoneColor(s: MilestoneStatus): string {
+// 关键步骤状态点颜色：返回十六进制（兜底灰，防御未知枚举值）
+export function milestoneColor(s: KRMilestoneStatus): string {
   switch (s) {
     case 'done': return MILESTONE_COLORS.done;
     case 'active': return MILESTONE_COLORS.active;
-    case 'paused': return MILESTONE_COLORS.paused;
-    case 'todo': return MILESTONE_COLORS.todo;
     default: return MILESTONE_COLORS.todo;
   }
 }
 
-// 里程碑状态文案
-export function milestoneLabel(s: MilestoneStatus): string {
+// 关键步骤状态文案
+export function milestoneLabel(s: KRMilestoneStatus): string {
   switch (s) {
     case 'done': return '已完成';
     case 'active': return '进行中';
-    case 'paused': return '已停滞';
-    case 'todo': return '未开始';
     default: return '未开始';
   }
 }
@@ -130,45 +124,36 @@ function isoToTime(iso?: string): number {
   return new Date(y, mo, d).getTime();
 }
 
-// 单个计划节点进度 0-100
-export function planItemProgress(item: PlanItem): number {
-  switch (item.kind) {
-    case 'kr': {
-      const k = item.kr;
-      if (!k || k.targetValue === k.startValue) {
-        return k && k.currentValue >= k.targetValue ? 100 : 0;
-      }
-      const p: number = ((k.currentValue - k.startValue) / (k.targetValue - k.startValue)) * 100;
-      return clampPct(p);
-    }
-    case 'cadence': {
-      const c = item.cadence;
-      if (!c || c.freqPerWeek <= 0) {
-        return 0;
-      }
-      const p: number = (c.doneThisWeek / c.freqPerWeek) * 100;
-      return clampPct(p);
-    }
-    case 'milestone':
-    default:
-      return item.done ? 100 : 0;
+// 单个 KR 进度 0-100：纯由 (current-start)/(target-start) 推导，夹到 0-100
+export function krProgress(kr: KRValues | undefined): number {
+  if (!kr || kr.targetValue === kr.startValue) {
+    return kr && kr.currentValue >= kr.targetValue ? 100 : 0;
   }
+  const p: number = ((kr.currentValue - kr.startValue) / (kr.targetValue - kr.startValue)) * 100;
+  return clampPct(p);
 }
 
-// 目标统一进度 = Σ(权重 × 节点进度) / Σ(权重)；无计划树则回退到已存 progress
+// 目标统一进度（替代旧权重计划树）：
+// 短期 = 已完成行动数 / 行动总数；长期 = 各 KR 进度均值（无权重，纯 kr 推导）；
+// 两者都无数据则回退到已存 progress。
 export function computePlanProgress(goal: Goal): number {
-  const items: PlanItem[] = goal.plan ?? [];
-  if (items.length === 0) {
+  if (goal.type === 'short') {
+    const actions: ActionItem[] = goal.actions ?? [];
+    if (actions.length === 0) {
+      return goal.progress;
+    }
+    const done: number = actions.filter((a: ActionItem): boolean => a.done).length;
+    return Math.round((done / actions.length) * 100);
+  }
+  const krs: KRItem[] = goal.krs ?? [];
+  if (krs.length === 0) {
     return goal.progress;
   }
-  let wsum: number = 0;
   let acc: number = 0;
-  for (const it of items) {
-    const w: number = it.weight > 0 ? it.weight : 1;
-    wsum += w;
-    acc += w * planItemProgress(it);
+  for (const kr of krs) {
+    acc += krProgress(kr.kr);
   }
-  return wsum > 0 ? Math.round(acc / wsum) : goal.progress;
+  return Math.round(acc / krs.length);
 }
 
 // 时间应有的进度（驱动防偏离）：0-100；缺开始/达成日返回 -1（未知）

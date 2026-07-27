@@ -102,10 +102,6 @@ export default function goalLogicTest() {
     it('milestoneColor_active_returns_blue', DEFAULT, () => {
       expect(milestoneColor('active')).assertEqual('#2F6FE4');
     });
-    // 已停滞 → 红
-    it('milestoneColor_paused_returns_red', DEFAULT, () => {
-      expect(milestoneColor('paused')).assertEqual('#E0443E');
-    });
     // 未开始 → 灰
     it('milestoneColor_todo_returns_gray', DEFAULT, () => {
       expect(milestoneColor('todo')).assertEqual('#C7C7CC');
@@ -118,9 +114,6 @@ export default function goalLogicTest() {
     });
     it('milestoneLabel_active', DEFAULT, () => {
       expect(milestoneLabel('active')).assertEqual('进行中');
-    });
-    it('milestoneLabel_paused', DEFAULT, () => {
-      expect(milestoneLabel('paused')).assertEqual('已停滞');
     });
     it('milestoneLabel_todo', DEFAULT, () => {
       expect(milestoneLabel('todo')).assertEqual('未开始');

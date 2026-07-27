@@ -14,6 +14,9 @@ export struct KeyboardAware {
   // 键盘可见状态回传（可选）：父组件据此决定是否隐藏全屏居中的空状态插画，
   // 避免键盘弹起后底部输入区上移到屏幕中部与居中插画视觉重叠被遮挡。
   onKeyboardActiveChange?: (active: boolean) => void;
+  // 键盘抬升高度回传（可选，vp）：输入区被顶起的实际高度；父组件据此给消息列表
+  // 加等量底部内边距，使焦点输入框滚到键盘上方时不被遮挡。
+  onKeyboardHeightChange?: (h: number) => void;
   @BuilderParam content: () => void;
 
   private win: window.Window | null = null;
@@ -26,6 +29,10 @@ export struct KeyboardAware {
     // 键盘可见即回传 active（height>0），供父组件隐藏全屏居中空状态插画（立即回传，不等避让动画）
     if (this.onKeyboardActiveChange !== undefined) {
       this.onKeyboardActiveChange(height > 0);
+    }
+    // 抬升高度回传（vp）：键盘收起传 0，弹起传输入区被顶起的实际高度，供消息区加等量底部内边距
+    if (this.onKeyboardHeightChange !== undefined) {
+      this.onKeyboardHeightChange(height > 0 ? target : 0);
     }
     // 平滑过渡，避免直接赋值造成的跳动
     this.getUIContext().animateTo({ duration: 250, curve: Curve.EaseOut }, () => {

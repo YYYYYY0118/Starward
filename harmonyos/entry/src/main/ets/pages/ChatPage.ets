@@ -1,7 +1,7 @@
 // 对话页（F1 创建 / F2 打开即达 / F4 纠偏 / 周检视 的统一入口，对齐手机版 2a/2c/2d/2e）
-import { ChatMessage, Clarification, DraftStep, Goal, GoalDraftCreate, GoalType, Health, MilestoneInput, PlanItem, TodayStatus, TodayTask, Deviation, DeviationType, DeviationSeverity } from '../models';
+import { ChatMessage, Clarification, DraftStep, Goal, GoalDraftCreate, Health, KRItem, ActionItem, KRMilestone, KRMilestoneStatus, TodayStatus, TodayTask } from '../models';
 import { themeTokens, uiTokens } from '../theme';
-import { healthColor, capsuleHealthColor, goalStatusText, formatDueDays, SUCCESS_GREEN } from '../utils/goalLogic';
+import { healthColor, capsuleHealthColor, goalStatusText, formatDueDays, SUCCESS_GREEN, milestoneColor } from '../utils/goalLogic';
 import { goalRepository, RepoSnapshot, EMPTY_REPO_SNAPSHOT } from '../data/GoalRepository';
 import { getApiBaseUrl, post } from '../data/http';
 import { ensureAuthToken, onSessionExpired } from '../data/auth';
@@ -43,6 +43,7 @@ interface CapabilitiesReq {
   history: ChatHistoryItem[];
   persona: string;
   trigger: string;
+  last_assistant?: string;   // 上一条 AI 回复（流结束后）：供后端判断主 LLM 是否仍在追问
 }
 
 // 语音识别 extraParams：禁用 Record<string,Object> 字面量（触发 10605038），用显式 interface 承接字面量；
@@ -93,16 +94,27 @@ export struct ChatPage {
   @State voiceInputBuffer: string = ''; // 语音识别实时结果缓冲：回调里逐步覆盖输入框文案
   private dateTimer: number = -1;
   private statusTimer: number = -1;
+  @State isGoalGenerating: boolean = false; // 目标卡片生成中：顶部三点 loading + 禁言输入
+  @State gd0: number = 0;                 // loading 三点 translateY 偏移（0=落，负=跳起）
+  @State gd1: number = 0;
+  @State gd2: number = 0;
+  @State genPhase: number = 0;            // 跳动相位（0/1/2 循环）
+  private genTimer: number = -1;          // loading 定时器句柄，aboutToDisappear 清理
+  @State skeletonOn: boolean = false;     // 骨架屏呼吸 shimmer 相位
+  @State showSkeleton: boolean = false;   // 是否渲染骨架屏：仅「确认要出卡」时为真（闲聊/澄清不出卡不渲染）
+  private skeletonTimer: number = -1;     // 骨架屏 shimmer 定时器句柄
   private messageScroller: Scroller = new Scroller(); // 消息列表滚动控制器：发送消息 / AI 流式回复后滚到底部
   @State showJumpBtn: boolean = false;   // 上滑超过一屏时显示「回到底部」悬浮按钮
   @State scrollViewportH: number = 0;   // 消息区可视高度(vp)，用于判定「离底是否超过一屏」
   private maxScrollY: number = 0;       // 已观测到的最大滚动偏移（贴底位置），用于计算离底距离
   private firstScrollSettled: boolean = false; // 首次进入的自动滚底是否完成；完成前强制隐藏回底按钮，避免加载/滚底过程闪现箭头
   @State streamingId: string = '';        // 当前正在流式渲染的 AI 消息 id；气泡据此绑定 streamingText（简单 @State 在 dataReceive 回调里已验证可实时刷 UI，绕开“数组元素替换在异步回调不刷”的坑）
+  @StorageLink('chatClearedSignal') @Watch('onChatCleared') chatClearedSignal: number = 0; // 跨页信号：SettingsPage 清空会话后同步重置本页内存 messages
   @State streamingText: string = '';      // 流式增量实时累积文本（@State string，dataReceive 里直接 += 即可逐字刷 UI）
   private inputController: TextInputController = new TextInputController(); // 输入框控制器：发送后 stopEditing 收起键盘
   @State statusBarH: number = 0;     // 顶部状态栏高度(vp)；全屏沉浸下用于把顶部 pill 下移到状态栏正下方（由 KeyboardAware @Link 回传）
   @State keyboardActive: boolean = false; // 键盘是否弹起（由 KeyboardAware 回传）：弹起时隐藏全屏居中空状态插画，避免与上移的输入区重叠遮挡
+  @State @Watch('onKbHeightChange') keyboardH: number = 0; // 键盘抬升高度(vp，由 KeyboardAware 回传)：给消息列表加等量底部内边距，使焦点输入框不被键盘遮挡
   private chatPref: preferences.Preferences | undefined = undefined; // P2.1：消息持久化（preferences 落盘）
   private suppressCollapse: boolean = false; // 点击用户消息气泡时设 true，阻止冒泡到 Scroll 的 collapseKeyboard（ArkUI ClickEvent 无 stopPropagation）
   private asrEngine: speechRecognizer.SpeechRecognitionEngine | undefined = undefined;
@@ -127,12 +139,13 @@ export struct ChatPage {
         this.chatPref = pref;
         const raw: string = pref.getSync('chat_messages', '[]') as string;
         if (raw.length > 2) {
-          const parsed: ChatMessage[] = JSON.parse(raw) as ChatMessage[];
-          if (parsed.length > 0) {
-            this.messages = parsed;
-            // 首次加载历史消息后滚到底部（延迟一帧等 Scroll layout 完成）
-            setTimeout(() => { this.scrollToBottom(); }, 50);
-          }
+        const parsed: ChatMessage[] = JSON.parse(raw) as ChatMessage[];
+        const cleaned: ChatMessage[] = parsed;
+        if (cleaned.length > 0) {
+          this.messages = cleaned;
+          // 首次加载历史消息后滚到底部（延迟一帧等 Scroll layout 完成）
+          setTimeout(() => { this.scrollToBottom(); }, 50);
+        }
         }
       })
       .catch(() => {
@@ -149,8 +162,16 @@ export struct ChatPage {
         this.maxScrollY = this.messageScroller.currentOffset().yOffset;
         this.showJumpBtn = false;
       }, 800);
-      // B 引擎：进入今日页主动拉取最新偏离（/api/chat/deviations），刷新预警卡片与星图亮度
-      goalRepository.fetchDeviations();
+  }
+
+  // SettingsPage.clearAllData 清空本地偏好(chat_messages='[]')后，经 AppStorage 信号触发本回调，
+  // 把内存 messages 同步置空。否则 Tab 常驻、aboutToAppear 不重跑，本页 messages 仍残留旧记录，
+  // 下次发消息会把旧内容当 history 发给后端（与「清空」预期不符）。流式进行中不打断。
+  onChatCleared(): void {
+    if (this.streamingId !== '') {
+      return;
+    }
+    this.messages = [];
   }
 
   aboutToDisappear(): void {
@@ -161,6 +182,14 @@ export struct ChatPage {
     if (this.statusTimer !== -1) {
       clearInterval(this.statusTimer);
       this.statusTimer = -1;
+    }
+    if (this.genTimer !== -1) {
+      clearInterval(this.genTimer);
+      this.genTimer = -1;
+    }
+    if (this.skeletonTimer !== -1) {
+      clearInterval(this.skeletonTimer);
+      this.skeletonTimer = -1;
     }
     this.stopVoiceInput(false);
     this.releaseVoiceResources();
@@ -248,136 +277,6 @@ export struct ChatPage {
   // 是否存在多个目标（日检视卡片需上下切换时才显示切换控件）
   hasMultiGoals(): boolean {
     return this.snapshot.goals.length > 1;
-  }
-
-  // —— B 引擎：防偏离预警卡片（消费 snapshot.deviations）——
-  deviationTypeLabel(t: DeviationType): string {
-    switch (t) {
-      case 'lag': return '滞后';
-      case 'stagnant': return '停滞';
-      case 'starving': return '饥饿';
-      case 'silent': return '失联';
-      default: return '偏离';
-    }
-  }
-
-  deviationSeverityColor(sev: DeviationSeverity): string {
-    if (sev === 'high') { return uiTokens.dangerColor; }
-    if (sev === 'mid') { return uiTokens.accentGold; }
-    return SUCCESS_GREEN;
-  }
-
-  deviationGoalTitle(gid: string): string {
-    const g: Goal | undefined = this.snapshot.goals.find((it: Goal): boolean => it.id === gid);
-    return g ? g.title : '目标';
-  }
-
-  // 偏离预警列表：严重度竖条 + 类型标签 + 目标名 + 系统消息
-  @Builder
-  deviationCards() {
-    Column({ space: 10 }) {
-      Row({ space: 6 }) {
-        Text('纠偏提醒')
-          .fontSize(12)
-          .fontColor(uiTokens.accentGold)
-        Text(`· ${this.snapshot.deviations.length}`)
-          .fontSize(12)
-          .fontColor(themeTokens(this.theme).textTertiary)
-      }
-      .width('100%')
-      .padding({ left: 2, top: 2, bottom: 2 })
-
-      ForEach(this.snapshot.deviations.slice(), (d: Deviation) => {
-        Row({ space: 10 }) {
-          Column()
-            .width(3)
-            .height(36)
-            .borderRadius(2)
-            .backgroundColor(this.deviationSeverityColor(d.severity))
-          Column({ space: 4 }) {
-            Row({ space: 6 }) {
-              Text(this.deviationTypeLabel(d.type))
-                .fontSize(12)
-                .fontColor(this.deviationSeverityColor(d.severity))
-                .fontWeight(FontWeight.Medium)
-              Text(this.deviationGoalTitle(d.goalId))
-                .fontSize(13)
-                .fontColor(themeTokens(this.theme).textPrimary)
-                .fontWeight(FontWeight.Medium)
-                .layoutWeight(1)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-            }
-            .width('100%')
-            Text(d.message)
-              .fontSize(12)
-              .fontColor(themeTokens(this.theme).textSecondary)
-              .width('100%')
-            // lag 专项：应到 vs 实际 双进度条（仅 lag 有结构化进度）
-            if (d.type === 'lag' && d.expectedProgress !== undefined && d.actualProgress !== undefined) {
-              Column({ space: 4 }) {
-                Row({ space: 6 }) {
-                  Text('应到')
-                    .fontSize(11)
-                    .fontColor(themeTokens(this.theme).textTertiary)
-                    .width(32)
-                  Row() {
-                    Row()
-                      .width(`${(d.expectedProgress ?? 0).toFixed(0)}%`)
-                      .height(6)
-                      .backgroundColor(uiTokens.accentGold)
-                      .borderRadius(uiTokens.pillRadius)
-                  }
-                  .width('100%')
-                  .height(6)
-                  .backgroundColor(themeTokens(this.theme).bubbleAi)
-                  .borderRadius(uiTokens.pillRadius)
-                  Text(`${(d.expectedProgress ?? 0).toFixed(0)}%`)
-                    .fontSize(11)
-                    .fontColor(themeTokens(this.theme).textTertiary)
-                    .width(34)
-                    .textAlign(TextAlign.End)
-                }
-                .width('100%')
-                Row({ space: 6 }) {
-                  Text('实际')
-                    .fontSize(11)
-                    .fontColor(this.deviationSeverityColor(d.severity))
-                    .width(32)
-                  Row() {
-                    Row()
-                      .width(`${(d.actualProgress ?? 0).toFixed(0)}%`)
-                      .height(6)
-                      .backgroundColor(this.deviationSeverityColor(d.severity))
-                      .borderRadius(uiTokens.pillRadius)
-                  }
-                  .width('100%')
-                  .height(6)
-                  .backgroundColor(themeTokens(this.theme).bubbleAi)
-                  .borderRadius(uiTokens.pillRadius)
-                  Text(`${(d.actualProgress ?? 0).toFixed(0)}%`)
-                    .fontSize(11)
-                    .fontColor(this.deviationSeverityColor(d.severity))
-                    .width(34)
-                    .textAlign(TextAlign.End)
-                }
-                .width('100%')
-              }
-              .width('100%')
-              .padding({ top: 2 })
-            }
-          }
-          .layoutWeight(1)
-          .alignItems(HorizontalAlign.Start)
-        }
-        .width('100%')
-        .padding(12)
-        .backgroundColor(themeTokens(this.theme).bubbleAi)
-        .borderRadius(uiTokens.cardRadius)
-        .alignItems(VerticalAlign.Center)
-      }, (d: Deviation) => d.goalId + d.type)
-    }
-    .width('100%')
   }
 
   // 当前打卡计划的今日任务
@@ -854,27 +753,6 @@ export struct ChatPage {
     .alignItems(HorizontalAlign.Start)
   }
 
-  // 预警纠偏三出口（2d）
-  @Builder
-  branchesCard(m: ChatMessage) {
-    Row({ space: 8 }) {
-      ForEach(m.branches ?? [], (b: string) => {
-        Button(b)
-          .height(36)
-          .fontSize(13)
-          .fontColor($r('app.color.accent_blue'))
-          .backgroundColor(themeTokens(this.theme).bubbleAi)
-          .borderRadius(18)
-          .onClick(() => {
-            this.messages.push({ id: 'u' + Date.now().toString(), role: 'user', kind: 'text', text: b });
-          })
-      }, (b: string) => b)
-    }
-    .width('100%')
-    .padding({ left: 16, right: 16 })
-    .alignItems(VerticalAlign.Center)
-  }
-
   // P2.4：目标确认卡（AI 主动提议）。改为可编辑表单——预填抽取内容并供用户直接改，
   // 缺失槽位（来自后端 clarifications）标红必填。编辑后由 GoalDraftEditor 回调回写并落库。
 
@@ -1065,15 +943,6 @@ export struct ChatPage {
         .margin({ top: 12 })
         .padding({ left: 16, right: 16 })
 
-        // 防偏离引擎预警卡片（B 引擎 /api/chat/deviations）：进入今日页已拉取最新偏离
-        if (this.snapshot.deviations.length > 0) {
-          Row() {
-            this.deviationCards()
-          }
-          .width('100%')
-          .margin({ top: 12 })
-          .padding({ left: 16, right: 16 })
-        }
 
         // 所有计划进度条：横向滑动查看全部计划（滚动区铺满宽度，两侧无外间距，pill 可滑到贴边）
         Row() {
@@ -1085,46 +954,31 @@ export struct ChatPage {
 
       // 消息区 + 底部输入区：包在同一 Stack，消息可滚到输入区下方，由输入区实色底自然遮挡（不做渐变遮罩）。
       Stack({ alignContent: Alignment.Bottom }) {
-        Scroll(this.messageScroller) {
-          Column({ space: 12 }) {
-            ForEach(this.messages, (m: ChatMessage) => {
-              if (m.role === 'user') {
-                Row() {
-                  Blank()
-                  Text(m.text ?? '')
-                    .fontSize(15)
-                    .fontColor(themeTokens(this.theme).textPrimary)
-                    .padding(12)
-                    .backgroundColor(themeTokens(this.theme).userBubbleBg)
-                    .borderRadius(12)
-                    .constraintSize({ maxWidth: '78%' })
-                    .copyOption(CopyOptions.InApp)
-                    .onClick(() => { this.suppressCollapse = true; })
+    Scroll(this.messageScroller) {
+      Column({ space: 12 }) {
+        ForEach(this.messages, (m: ChatMessage, idx: number) => {
+              if (idx === this.lastAiIndex()) {
+                if (this.showSkeleton) {
+                  // 确认要出卡：骨架屏（仿确认卡结构 + shimmer）在上方；
+                  // 最后那条 AI 文本（可能是追问）照常显示——不隐藏，由真实卡片自然取代
+                  Column() {
+                    this.goalSkeleton()
+                    this.renderMsg(m)
+                  }
+                } else if (this.isGoalGenerating) {
+                  // 判断等待期（已发消息、尚未确认出卡）：仅三点跳动，不渲染骨架屏——
+                  // 避免闲聊/澄清时骨架屏一闪而过又消失
+                  Row() {
+                    this.loadingDots()
+                  }
+                  .alignSelf(ItemAlign.Start)
+                  .padding({ left: 16, top: 4, bottom: 2 })
+                  this.renderMsg(m)
+                } else {
+                  this.renderMsg(m)
                 }
-                .width('100%')
-              } else if (m.kind === 'text') {
-                Column() {
-                  Text((m.id === this.streamingId && this.streamingText.length > 0) ? this.streamingText : (m.text ?? ''))
-                    .fontSize(15)
-                    .fontColor(themeTokens(this.theme).textPrimary)
-                    .lineHeight(24)
-                    .width('100%')
-                    .copyOption(CopyOptions.InApp)
-                }
-                .width('100%')
-                .padding({ left: 10, right: 4 })
-              } else if (m.kind === 'draft') {
-                this.draftCard(m)
-              } else if (m.kind === 'goal_draft') {
-                GoalDraftEditor({
-                  message: m,
-                  onSave: (id: string, d: GoalDraftCreate): void => { this.saveGoalDraftWithDraft(id, d); },
-                  onDismiss: (id: string): void => { this.dismissGoalDraftById(id); },
-                })
-              } else if (m.kind === 'goal_delete') {
-                this.goalDeleteCard(m)
               } else {
-                this.branchesCard(m)
+                this.renderMsg(m)
               }
             }, (m: ChatMessage) => m.id)
 
@@ -1143,7 +997,7 @@ export struct ChatPage {
               .padding({ left: 0 })
             }
           }
-          .padding({ left: 16, right: 16, top: 16, bottom: uiTokens.chatScrollBottomPad })
+          .padding({ left: 16, right: 16, top: 16, bottom: uiTokens.chatScrollBottomPad + this.keyboardH })
         }
         .width('100%')
         .height('100%')
@@ -1217,7 +1071,11 @@ export struct ChatPage {
           .hitTestBehavior(HitTestMode.Transparent)
         }
         // 键盘避让由 KeyboardAware 封装；@Link statusBarH 回传顶部状态栏高度供上方 pill 避让。
-        KeyboardAware({ statusBarH: $statusBarH, onKeyboardActiveChange: (active: boolean): void => { this.keyboardActive = active; } }) {
+        KeyboardAware({
+          statusBarH: $statusBarH,
+          onKeyboardActiveChange: (active: boolean): void => { this.keyboardActive = active; },
+          onKeyboardHeightChange: (h: number): void => { this.keyboardH = h; },
+        }) {
           Column() {
             Row({ space: 8 }) {
               Button() {
@@ -1294,19 +1152,11 @@ export struct ChatPage {
                     if (this.isVoiceRecording) {
                       this.stopVoiceInput(true);
                     }
-                    const userText: string = text;
-                    this.messages.push({ id: 'u' + Date.now().toString(), role: 'user', kind: 'text', text: userText });
-                    this.input = '';
-                    this.collapseKeyboard();
-                    const aiId: string = 'a' + Date.now().toString();
-                    this.messages.push({ id: aiId, role: 'ai', kind: 'text', text: '正在思考…' });
-                    this.streamingId = aiId;
-                    this.streamingText = '';
-                    this.scrollToBottom();
-                    this.saveMessages();
-                    this.sendToAI(userText, aiId);
+                    this.dispatchUserText(text);
                   }
                 })
+                .enabled(!this.isGoalGenerating)
+                .opacity(this.isGoalGenerating ? 0.45 : 1)
           }
           .padding({ left: 8, right: 8, top: 6, bottom: 6 })
           .margin({ left: 16, right: 16 })
@@ -1373,11 +1223,40 @@ export struct ChatPage {
     this.showJumpBtn = false;
   }
 
+  // 键盘抬升高度变化（由 KeyboardAware 回传）触发：消息区底部内边距已随 keyboardH 增大，
+  // 把列表滚到底，使焦点输入框（目标确认卡）落在键盘上方而非被遮挡。
+  private onKbHeightChange(): void {
+    // 仅在确实弹起后重滚；收起时也滚底恢复常态阅读位置
+    this.messageScroller.scrollEdge(Edge.Bottom);
+  }
+
+  // 统一发送入口：推送 user 消息 + 「正在思考…」占位 + 触发流式与能力聚合。
+  // 澄清答案也复用此入口，使下一轮 /api/chat/capabilities 带着答案重抽。
+  private dispatchUserText(rawText: string): void {
+    const text: string = rawText.trim();
+    if (!text) return;
+    this.messages.push({ id: 'u' + Date.now().toString(), role: 'user', kind: 'text', text: text });
+    this.input = '';
+    this.collapseKeyboard();
+    const aiId: string = 'a' + Date.now().toString();
+    // 占位 AI 消息不写文字（文字会在首 token 到达后由 streamingText 逐字填充）；
+    // 等待期用独立的「三点跳动 loading」表示，不再叠加「正在思考…」文字。
+    this.messages.push({ id: aiId, role: 'ai', kind: 'text', text: '' });
+    this.streamingId = aiId;
+    this.streamingText = '';
+    this.scrollToBottom();
+    this.saveMessages();
+    // 发消息即进入「AI 工作中」三点 loading，覆盖等待首响应 + 流式 + 判断期，
+    // 避免三点晚于流式文字出现；首 token 到达后由 appendToken 交棒给文字。
+    this.startGoalLoading();
+    this.sendToAI(text, aiId);
+  }
+
   private sendToAI(userText: string, aiId: string): void {
-    // A0 能力聚合：与下方主对话流式请求并行发起（能力抽取只看用户输入+历史，
-    // 不依赖 AI 回复内容），消除「回复结束后还要等一会才出草稿卡」的割裂感。
+    // A0 能力聚合（maybeRunCapabilities）不再在这里并行触发——并行时本轮 AI 回复尚未生成，
+    // last_assistant 只能取到「上一条」回复，会把旧追问误判成「本轮仍在追问」压住该出的卡。
+    // 改为在 finishStream（流式收尾、本周回复已固化进 messages）后串行触发，见该函数末尾。
     // 后端在 LLM 不可用时直接返回空结果，无需前端预判断成败。
-    this.maybeRunCapabilities();
     ensureAuthToken().then((token: string): void => {
       this.streamOnce(userText, aiId, token, 0);
     }).catch((_e: Object): void => {
@@ -1393,27 +1272,34 @@ export struct ChatPage {
       }
       this.streamingId = '';
       this.streamingText = '';
+      this.stopGoalLoading();
       this.saveMessages();
     });
   }
 
   // P2.3：核心流式请求，支持 token 刷新重试。
   // attempt=0 首次，attempt=1 token 刷新后的一次重试。
-  private streamOnce(userText: string, aiId: string, token: string, attempt: number): void {
+  // historyOverride 用于「AI 继续总结」等不污染真实对话历史的场景（合成 prompt 不作为用户消息落库）。
+  private streamOnce(userText: string, aiId: string, token: string, attempt: number, historyOverride?: ChatHistoryItem[], skipCaps: boolean = false): void {
     // 重置流式累积缓冲（重试场景下清残留）
     this.streamingText = '';
     this.streamingId = aiId;
-    // 组装多轮上下文（同 P2.1 非流式逻辑）
-    const history: ChatHistoryItem[] = [];
-    for (let i = 0; i < this.messages.length; i++) {
-      const m: ChatMessage = this.messages[i];
-      if (m.id === aiId) break;
-      if (m.kind !== 'text') continue;
-      if (!m.text) continue;
-      const text: string = m.text;
-      if (text.startsWith('[AI 暂时无法回复]')) continue;
-      if (text === '正在思考…') continue;
-      history.push({ role: m.role, content: text });
+    // 组装多轮上下文（同 P2.1 非流式逻辑）；historyOverride 优先
+    let history: ChatHistoryItem[];
+    if (historyOverride !== undefined) {
+      history = historyOverride;
+    } else {
+      history = [];
+      for (let i = 0; i < this.messages.length; i++) {
+        const m: ChatMessage = this.messages[i];
+        if (m.id === aiId) break;
+        if (m.kind !== 'text') continue;
+        if (!m.text) continue;
+        const text: string = m.text;
+        if (text.startsWith('[AI 暂时无法回复]')) continue;
+        if (text === '正在思考…') continue;
+        history.push({ role: m.role, content: text });
+      }
     }
 
     const url: string = getApiBaseUrl() + '/api/chat/stream';
@@ -1429,6 +1315,11 @@ export struct ChatPage {
         const delta: Record<string, Object> = choices[0].delta as Record<string, Object>;
         const text: string = (delta.content as string) ?? '';
         if (text.length === 0) return;
+        // 首响应到达：三点 loading 交棒给文字（首 token 前已由 startGoalLoading 显示三点），
+        // 避免三点与文字长时间并存；判断期由 maybeRunCapabilities 再次点亮三点。
+        if (this.isGoalGenerating) {
+          this.stopGoalLoading();
+        }
         // 直接累积到 @State 简单字段 streamingText，dataReceive 回调里改简单类型 @State 能实时驱动 UI 逐字刷新。
         // 不能改写 messages 数组元素——数组元素替换式更新在 dataReceive 异步回调里不触发 ForEach 重渲染。
         this.streamingText += text;
@@ -1450,8 +1341,8 @@ export struct ChatPage {
       for (const evt of tail) {
         appendToken(evt.data);
       }
-      // 收尾：最终刷文本 + 规整 id + 抽取
-      this.finishStream(aiId);
+      // 收尾：最终刷文本 + 规整 id + 抽取；skipCaps 时（如目标总结流）不触发能力聚合/硬门
+      this.finishStream(aiId, skipCaps);
       httpRequest.destroy();
     });
 
@@ -1506,7 +1397,7 @@ export struct ChatPage {
   }
 
   // 流式结束收尾：把最终累积文本刷进气泡、清理定时器（已弃用，仅防御性清理）、规整占位 id、持久化并尝试抽取目标。
-  private finishStream(aiId: string): void {
+  private finishStream(aiId: string, skipCaps: boolean = false): void {
     // 本轮未拿到任何有效 AI 内容（如 LLM 不可用走兜底）：显示友好文案，而非裸「(无内容)」。
     const finalText: string = this.streamingText.length > 0
       ? this.streamingText
@@ -1528,8 +1419,15 @@ export struct ChatPage {
     // 流式结束：解绑流式字段，气泡改回读取 m.text（已由上方固化为完整内容）
     this.streamingId = '';
     this.streamingText = '';
-    // 注意：能力聚合（A0）已在 sendToAI 入口与本次流式请求并行发起，
-    // 不再于此处串行触发（避免回复结束后额外等待一次 LLM 往返）。
+    // A0 能力聚合：流式收尾后串行触发。此时本周 AI 回复已固化进 this.messages，
+    // buildChatHistory 能取到「本周」回复作为 last_assistant，硬门据此判定是否追问才准确
+    // （避免并行模式下取到上一条旧回复、误把旧追问当成本周仍在追问而压卡）。
+    // skipCaps=true 的会话流（如目标总结流）已无需再判出卡，跳过能力聚合与硬门判断即可。
+    if (skipCaps) {
+      this.stopGoalLoading();
+    } else {
+      this.maybeRunCapabilities();
+    }
   }
 
   // P2.3：流式中断后点击重试 → 移除半截回复 + 重试提示条，完整重新生成
@@ -1549,8 +1447,9 @@ export struct ChatPage {
 
     // 重新发送
     const aiId: string = 'a' + Date.now().toString();
-    this.messages.push({ id: aiId, role: 'ai', kind: 'text', text: '正在思考…' });
+    this.messages.push({ id: aiId, role: 'ai', kind: 'text', text: '' });
     this.saveMessages();
+    this.startGoalLoading();
     this.sendToAI(userText, aiId);
   }
 
@@ -1561,10 +1460,51 @@ export struct ChatPage {
       if (m.kind !== 'text') continue;
       if (!m.text) continue;
       if (m.text.startsWith('[AI 暂时无法回复]')) continue;
-      if (m.text === '正在思考…') continue;
       history.push({ role: m.role, content: m.text });
     }
     return history;
+  }
+
+  // 轻量门控：高置信闲聊直接跳过能力聚合，省一次 LLM 往返、且不让闲聊走进出卡/硬门判定。
+  // 保守策略（宁可多调也不漏真目标）：仅「纯问候」或「短情绪抒发且无任何目标信号」才返回 true；
+  // 目标澄清短答（"长期的吧"/"大概三个月"）、问句、长文本一律走聚合。
+  private isClearlySmallTalk(text: string): boolean {
+    const t: string = (text ?? '').trim();
+    if (t.length === 0) {
+      return true;
+    }
+    const lower: string = t.toLowerCase();
+    // 1) 纯问候词（含带标点的常见变体）
+    const greetings: string[] = ['你好', '您好', '在吗', '在吗？', '在不在', '嗨', '哈喽',
+      'hi', 'hello', 'hey', '早上好', '晚上好', '下午好'];
+    if (greetings.includes(lower)) {
+      return true;
+    }
+    // 2) 仅「短文本(≤10字) + 含情绪词 + 无目标信号」才判闲聊，避免漏掉澄清短答
+    if (t.length <= 10) {
+      const emotionWords: string[] = ['好累', '好开心', '开心', '累', 'emo', '郁闷', '烦',
+        '无聊', '焦虑', '难过', '爽', '困', '饿', '想睡'];
+      let hasEmotion: boolean = false;
+      for (const e of emotionWords) {
+        if (lower.includes(e)) {
+          hasEmotion = true;
+          break;
+        }
+      }
+      if (hasEmotion) {
+        const intentSignals: string[] = ['目标', '计划', '打算', '想', '希望', '学', '练',
+          '养', '减', '增', '存', '读', '写', '跑', '健身', '减肥', '考证', '备考',
+          '副业', '习惯', '坚持', '打卡'];
+        for (const s of intentSignals) {
+          if (lower.includes(s)) {
+            return false; // 含目标信号（如"累但要坚持练琴"）→ 走聚合
+          }
+        }
+        return true;
+      }
+    }
+    // 3) 其余（澄清短答 / 问句 / 长文本）→ 一律走聚合
+    return false;
   }
 
   // A0：流结束后调用能力聚合端点，单次往返触发 STREAM_END 能力（目标抽取 + 删除意图识别）。
@@ -1580,23 +1520,55 @@ export struct ChatPage {
     }
     if (lastUserIdx < 0) return;
     const content: string = history[lastUserIdx].content;
+    // 轻量门控：高置信闲聊直接跳过能力聚合（不调 LLM、不亮三点、不进硬门判定）
+    if (this.isClearlySmallTalk(content)) {
+      return;
+    }
     const prior: ChatHistoryItem[] = history.slice(0, lastUserIdx);
+    // 取最后一条 AI 文本（流结束后、本轮回复），供后端判断主 LLM 是否仍在追问
+    let lastAssistant: string = '';
+    for (let i: number = history.length - 1; i >= 0; i--) {
+      if (history[i].role === 'ai') {
+        const t: string = (history[i].content ?? '').trim();
+        if (t.length > 0) {
+          lastAssistant = t;
+        }
+        break;
+      }
+    }
     const body: CapabilitiesReq = {
       content: content,
       history: prior,
       persona: this.persona,
-      trigger: 'STREAM_END'
+      trigger: 'STREAM_END',
+      last_assistant: lastAssistant
     };
     // 能力聚合是一次 LLM Function Calling 往返；DeepSeek 推理模型首响应偏慢
     // （实测 ~12s，偶发 >30s），必须显式放大 readTimeout，否则吃掉 http.ts 默认 10s 会
     // 在后端回包前触发 operation timeout 并把响应静默丢弃，导致草稿卡永不出现。
     // 后端 function_call httpx timeout 已调至 120s，前端必须 > 后端（150s）否则前端先断。
+    // 发消息即进入「AI 判断要素充分性」loading：覆盖 LLM 推理模型首响慢（实测 ~12s，偶发 >30s）
+    // 的整个等待期，全程三点跳动 + 输入区禁言。否则：① 长等待期无任何指示，用户以为卡死；
+    // ② 禁言未生效时用户趁等待期重复发消息，会再次触发能力聚合，易叠出多张草稿卡。
+    this.startGoalLoading();
     post<CapabilitiesResp>('/api/chat/capabilities', body, 150000)
       .then((resp: CapabilitiesResp): void => {
         const drafts: GoalDraftCreate[] = resp.drafts ?? [];
         const clarifs: Clarification[] = resp.clarifications ?? [];
-        for (const d of drafts) {
-          this.appendGoalDraft(d, clarifs);
+        if (drafts.length > 0) {
+          // 信息充分、确认要出卡：此时才渲染骨架屏（避免每次 AI 回复都闪一下又消失）。
+          // 三点 loading 仍在（isGoalGenerating 保持），骨架屏内嵌三点，挂载确认卡即停。
+          this.confirmGoalSkeleton();
+          const toAppend: GoalDraftCreate[] = drafts;
+          setTimeout((): void => {
+            for (const d of toAppend) {
+              this.appendGoalDraft(d, clarifs);
+            }
+            this.stopGoalLoading();
+          }, 400);
+        } else {
+          // 信息不充分（闲聊 / 仍需澄清）：判断完成即停 loading，放开输入继续对话
+          this.stopGoalLoading();
         }
         const intents: DeleteIntentItem[] = resp.intents ?? [];
         for (const it of intents) {
@@ -1612,14 +1584,225 @@ export struct ChatPage {
       })
       .catch((): void => {
         // 能力聚合失败（provider 不可用 / 无目标）不影响正常对话
+        this.stopGoalLoading();
       });
   }
 
+  // 目标卡片生成 loading：覆盖「LLM 判断要素充分 + 后端抽取/重拆」的等待期；
+  // 期间顶部三点跳动 + 输入区禁言；post 返回（出卡/不出卡/失败）即停止。
+  private startGoalLoading(): void {
+    // 仅负责：顶部三点跳动 + 输入区禁言（覆盖 LLM 判断要素充分性的等待期，防多卡）。
+    // 骨架屏由 confirmGoalSkeleton() 在「确认出卡」时才启动，避免每次 AI 回复都闪一下又消失。
+    this.isGoalGenerating = true;
+    this.genPhase = 0;
+    if (this.genTimer !== -1) {
+      clearInterval(this.genTimer);
+    }
+    this.genTimer = setInterval((): void => {
+      this.gd0 = (this.genPhase % 3 === 0) ? -5 : 0;
+      this.gd1 = (this.genPhase % 3 === 1) ? -5 : 0;
+      this.gd2 = (this.genPhase % 3 === 2) ? -5 : 0;
+      this.genPhase = (this.genPhase + 1) % 3;
+    }, 260);
+  }
+
+  // 确认要出卡时才调用：渲染骨架屏（仿确认卡结构 + shimmer），给用户「卡片即将出现」的预期。
+  private confirmGoalSkeleton(): void {
+    this.showSkeleton = true;
+    if (this.skeletonTimer === -1) {
+      this.skeletonTimer = setInterval((): void => {
+        this.skeletonOn = !this.skeletonOn;
+      }, 520);
+    }
+  }
+
+  private stopGoalLoading(): void {
+    if (this.genTimer !== -1) {
+      clearInterval(this.genTimer);
+      this.genTimer = -1;
+    }
+    if (this.skeletonTimer !== -1) {
+      clearInterval(this.skeletonTimer);
+      this.skeletonTimer = -1;
+    }
+    this.isGoalGenerating = false;
+    this.gd0 = 0;
+    this.gd1 = 0;
+    this.gd2 = 0;
+    this.genPhase = 0;
+    this.showSkeleton = false;
+    this.skeletonOn = false;
+  }
+
+  // 目标卡片生成中：三个跳动点 loading 指示器（AI 回复区最上方左侧）
+  @Builder
+  loadingDots() {
+    Row({ space: 5 }) {
+      Text('•')
+        .fontSize(13)
+        .fontColor(themeTokens(this.theme).textTertiary)
+        .translate({ y: this.gd0 })
+        .animation({ duration: 240, curve: Curve.EaseInOut })
+      Text('•')
+        .fontSize(13)
+        .fontColor(themeTokens(this.theme).textTertiary)
+        .translate({ y: this.gd1 })
+        .animation({ duration: 240, curve: Curve.EaseInOut })
+      Text('•')
+        .fontSize(13)
+        .fontColor(themeTokens(this.theme).textTertiary)
+        .translate({ y: this.gd2 })
+        .animation({ duration: 240, curve: Curve.EaseInOut })
+    }
+  }
+
+  // 目标卡片生成中的骨架屏：仿真实确认卡结构（标题/北极星/KR 行/操作按钮），
+  // 占位条做呼吸式 shimmer（skeletonOn 相位驱动），给用户「卡片即将出现」的预期。
+  @Builder
+  private goalSkeleton(): void {
+    Column() {
+      Row() {
+        Text('目标生成中…')
+          .fontSize(14)
+          .fontColor(themeTokens(this.theme).textSecondary)
+        Blank()
+        this.loadingDots()
+      }
+      .width('100%')
+      .padding({ bottom: 12 })
+
+      Column() {
+        this.skelBar(0.9, 18)
+        this.skelBar(0.66, 13)
+        this.skelKr()
+        this.skelKr()
+        this.skelKr()
+        Row({ space: 12 }) {
+          this.skelBtn()
+          this.skelBtn()
+        }
+        .margin({ top: 16 })
+      }
+      .width('100%')
+      .padding(16)
+      .backgroundColor(themeTokens(this.theme).cardBg)
+      .borderRadius(16)
+      .border({ width: 1, color: themeTokens(this.theme).inputBorder })
+    }
+    .width('100%')
+    .padding({ left: 12, right: 8 })
+  }
+
+  @Builder
+  private skelBar(w: number, h: number): void {
+    Column()
+      .width(`${w * 100}%`)
+      .height(h)
+      .borderRadius(6)
+      .backgroundColor(themeTokens(this.theme).textTertiary)
+      .opacity(this.skeletonOn ? 1 : 0.4)
+      .animation({ duration: 520, curve: Curve.EaseInOut })
+      .margin({ bottom: 10 })
+  }
+
+  @Builder
+  private skelKr(): void {
+    Row({ space: 10 }) {
+      Column()
+        .width(14).height(14).borderRadius(7)
+        .backgroundColor(themeTokens(this.theme).textTertiary)
+        .opacity(this.skeletonOn ? 1 : 0.4)
+        .animation({ duration: 520, curve: Curve.EaseInOut })
+      Column({ space: 6 }) {
+        this.skelBar(0.78, 12)
+        this.skelBar(0.58, 12)
+      }
+      .layoutWeight(1)
+    }
+    .width('100%')
+    .padding({ top: 8, bottom: 8 })
+  }
+
+  @Builder
+  private skelBtn(): void {
+    Column()
+      .width(84).height(34).borderRadius(10)
+      .backgroundColor(themeTokens(this.theme).textTertiary)
+      .opacity(this.skeletonOn ? 1 : 0.4)
+      .animation({ duration: 520, curve: Curve.EaseInOut })
+  }
+
+  // 消息体渲染（从 ForEach 抽出，便于在「最后一条 AI 回复」上方插入 loading 行）
+  @Builder
+  private renderMsg(m: ChatMessage): void {
+    if (m.role === 'user') {
+      Row() {
+        Blank()
+        Text(m.text ?? '')
+          .fontSize(15)
+          .fontColor(themeTokens(this.theme).textPrimary)
+          .padding(12)
+          .backgroundColor(themeTokens(this.theme).userBubbleBg)
+          .borderRadius(12)
+          .constraintSize({ maxWidth: '78%' })
+          .copyOption(CopyOptions.InApp)
+          .onClick(() => { this.suppressCollapse = true; })
+      }
+      .width('100%')
+    } else if (m.kind === 'text') {
+      // 占位期间 text 为空（等待期由三点 loading 表示），空文本不渲染气泡
+      if (this.displayText(m).length > 0) {
+        Column() {
+          Text(this.displayText(m))
+            .fontSize(15)
+            .fontColor(themeTokens(this.theme).textPrimary)
+            .lineHeight(24)
+            .width('100%')
+            .copyOption(CopyOptions.InApp)
+        }
+        .width('100%')
+        .padding({ left: 10, right: 4 })
+      }
+    } else if (m.kind === 'draft') {
+      this.draftCard(m)
+    } else if (m.kind === 'goal_draft') {
+      GoalDraftEditor({
+        message: m,
+        onSave: (id: string, d: GoalDraftCreate): void => { this.saveGoalDraftWithDraft(id, d); },
+        onDismiss: (id: string): void => { this.dismissGoalDraftById(id); },
+        onFocusIn: (): void => { this.messageScroller.scrollEdge(Edge.Bottom); },
+      })
+    } else if (m.kind === 'goal_delete') {
+      this.goalDeleteCard(m)
+    }
+  }
+
+  // 计算应展示的文本：流式占位期间若本消息正在流式且已有内容则显示流式文本，否则用已落库文本。
+  // 须为普通方法——@Builder 体内禁止 const/let，无法用局部变量暂存（同 613 行约定，外提为方法调用）。
+  private displayText(m: ChatMessage): string {
+    return (m.id === this.streamingId && this.streamingText.length > 0)
+      ? this.streamingText : (m.text ?? '');
+  }
+
+  // 最后一条 AI 消息在 this.messages 中的索引（loading 行插入其上方）
+  private lastAiIndex(): number {
+    for (let i: number = this.messages.length - 1; i >= 0; i--) {
+      if (this.messages[i].role === 'ai') {
+        return i;
+      }
+    }
+    return -1;
+  }
+
   // P2.4：把抽取草稿渲染为确认卡消息（带澄清清单，供可编辑表单标红必填）
+  // 防重：多轮补全场景下，出卡后未保存前继续聊天会再次触发能力聚合并抽到同一目标；
+  // 对话流中已有同标题的未处理确认卡时不再追加（后端另有「已创建目标」清单防已保存的重复）。
   private appendGoalDraft(draft: GoalDraftCreate, clarifs: Clarification[]): void {
-    const steps: DraftStep[] = (draft.milestones ?? []).map(
-      (mm: MilestoneInput): DraftStep => ({ text: mm.title, done: false })
-    );
+    for (const m of this.messages) {
+      if (m.kind === 'goal_draft' && m.draftTitle === draft.title) {
+        return;
+      }
+    }
     const card: ChatMessage = {
       id: 'gd' + Date.now().toString(),
       role: 'ai',
@@ -1628,7 +1811,6 @@ export struct ChatPage {
       goalType: draft.type,
       polaris: draft.polaris,
       dueDays: draft.dueDays,
-      steps: steps,
       draft: draft,
       clarifications: clarifs,
     };
@@ -1639,13 +1821,11 @@ export struct ChatPage {
 
   // P2.4：确认卡「存为目标」→ 落库 + 移除卡片
   private saveGoalDraft(m: ChatMessage): void {
-    // 优先用 appendGoalDraft 回写的完整草稿（含 plan/startDate/endDate），
-    // 避免用裁剪字段重建导致新抽出的计划树/时间丢失。
+    // 用编辑器回写的完整草稿（含 krs/actions/startDate/endDate）；无草稿则裁剪兜底。
     const draft: GoalDraftCreate = m.draft ?? {
       title: m.draftTitle ?? '',
       type: m.goalType ?? 'short',
       polaris: m.polaris,
-      milestones: (m.steps ?? []).map((s: DraftStep): MilestoneInput => ({ title: s.text })),
       dueDays: m.dueDays,
     };
     goalRepository.createGoal(draft)
@@ -1657,11 +1837,58 @@ export struct ChatPage {
           this.checkInIndex = len - 1;
         }
         this.dismissGoalDraft(m);
-        promptAction.showToast({ message: '已存为星图目标' });
+        // A3：提交后让 AI 继续输出一段目标总结（流式），替代原 toast
+        this.streamGoalSummary(draft);
       })
       .catch((): void => {
         promptAction.showToast({ message: '保存失败，请重试' });
       });
+  }
+
+  // A3：目标存为星图后，复用 /api/chat/stream 让 AI 真正「继续输出」一段温暖总结。
+  // 不把合成 prompt 作为用户消息写入 this.messages（避免污染后续真实对话历史），
+  // 仅借流式接口把回答渲染成一条 AI 文本气泡。
+  private streamGoalSummary(draft: GoalDraftCreate): void {
+    const summaryAiId: string = 'as' + Date.now().toString();
+    // 用空文本占位 + 三点 loading 表示「总结中」，替代原静态文字「正在总结…」
+    this.messages.push({ id: summaryAiId, role: 'ai', kind: 'text', text: '' });
+    this.messages = [...this.messages];
+    this.scrollToBottom();
+    this.saveMessages();
+    this.startGoalLoading();
+    const planSteps: string[] = [];
+    for (const kr of (draft.krs ?? [])) {
+      planSteps.push(kr.title);
+      for (const m of (kr.milestones ?? [])) {
+        planSteps.push('  · ' + m.title);
+      }
+    }
+    for (const a of (draft.actions ?? [])) {
+      planSteps.push(a.title);
+    }
+    const horizon: string = draft.type === 'short'
+      ? (draft.dueDays != null ? `预计 ${draft.dueDays} 天` : '短期冲刺')
+      : (draft.endDate ?? '长期目标');
+    const content: string =
+      '用户刚刚创建了一个目标，请给一段温柔而有画面感的总结（2-3 句，像朋友一样，不要罗列字段名）：\n' +
+      `标题：${draft.title}\n类型：${draft.type}\n北极星内核：${draft.polaris ?? '（未填写）'}\n` +
+      `周期：${horizon}\n行动计划：${planSteps.join('、') || '（待补充）'}\n` +
+      '请呼应它北极星内核里的那句话，点出这个目标对 ta 的意义，并轻轻鼓励 ta 从第一步开始。';
+    const history: ChatHistoryItem[] = this.buildChatHistory();
+    ensureAuthToken().then((token: string): void => {
+      this.streamOnce(content, summaryAiId, token, 0, history, true);
+    }).catch((): void => {
+      // 取 token 失败：占位直接转静默兜底文案（不依赖 LLM）；并停止三点 loading
+      const idx: number = this.messages.findIndex((x: ChatMessage): boolean => x.id === summaryAiId);
+      if (idx >= 0) {
+        this.messages.splice(idx, 1, {
+          id: summaryAiId + '_r', role: 'ai', kind: 'text', text: '已为你在星图种下这颗星，去迈出第一步吧～',
+        });
+        this.messages = [...this.messages];
+      }
+      this.stopGoalLoading();
+      this.saveMessages();
+    });
   }
 
   // P2.4：确认卡「忽略」→ 仅移除卡片
@@ -1767,9 +1994,19 @@ struct VoiceWave {
   }
 }
 
-// P2.4：目标草稿可编辑表单组件。
-// 预填后端抽取的草稿字段供用户直接修改（纠正 LLM 理解偏差），并将后端 clarifications
-// 标记的缺失槽位以标红 + 必填提示呈现；一处改完回传 buildDraft() 由 ChatPage 落库。
+// P2.4：目标草稿确认向导组件（Swiper 逐题询问）。
+// 每题给「AI 建议默认值」与「自己填写」两个选项，选完自动左滑下一题，可右滑返回重选；
+// 末页回传 assemble() 拼回的 GoalDraftCreate 由 ChatPage 落库。
+type DraftInputKind = 'text' | 'textarea' | 'number';
+
+// 目标确认向导的逐题模型：每题给「AI 建议默认值」+「自己填写」两个选项
+interface DraftQuestion {
+  id: string;
+  label: string;          // 问题文案
+  defaultText: string;    // AI 建议默认值（选项 A）
+  inputType: DraftInputKind;
+}
+
 @Component
 struct GoalDraftEditor {
   @StorageLink('theme') theme: string = 'liquid';        // 与 ChatPage 同源，保证主题色一致
@@ -1777,143 +2014,495 @@ struct GoalDraftEditor {
   onSave: (id: string, d: GoalDraftCreate) => void = () => {};
   onDismiss: (id: string) => void = () => {};
 
-  @State title: string = '';
-  @State goalType: GoalType = 'short';
-  @State polaris: string = '';
-  @State dueDays: string = '';
-  @State endDate: string = '';
-  @State planText: string = '';          // short 行动清单（每行一个）
-  @State milestonesText: string = '';    // long 里程碑（每行一个）
+  @State questions: DraftQuestion[] = [];
+  @State answers: string[] = [];          // 各问题当前取值（''=未作答，默认用 AI 建议）
+  @State actionItems: ActionItem[] = [];  // 短期：行动清单（可编辑/增删/勾选完成）
+  @State krItems: KRItem[] = [];          // 长期：KR 树（可编辑/增删，KR 含量化值与关键步骤）
+  @State krTitleEditing: number = -1;     // 双击进入编辑的 KR 标题索引（-1=无）
+  @State krExpanded: number = -1;         // 手风琴展开态的 KR 索引（-1=全收起）
+  @State krMsEditing: string = '';        // 双击进入编辑的关键步骤标识 'krIdx_mIdx'（''=无）
+  @State currentIndex: number = 0;        // Swiper 当前页索引（含结构步+末页），驱动步骤进度与「上一步」
+  private isLong: boolean = false;        // 由草稿 type 决定结构编辑器类型
+  onFocusIn?: () => void;                  // 输入框获焦：让父组件把消息滚到键盘上方
+  private swiperController: SwiperController = new SwiperController();
 
   aboutToAppear(): void {
     const d: GoalDraftCreate | undefined = this.message.draft;
     if (!d) return;
-    this.title = d.title ?? '';
-    this.goalType = d.type ?? 'short';
-    this.polaris = d.polaris ?? '';
-    // ⚠️ 后端 due_days 是 Optional[int]=None，long 类型序列化为 "dueDays": null。
-    // 用 !== undefined 只防 undefined 不防 null → null.toString() 闪退。
-    // 改用 != null 同时排除 null 和 undefined。
-    this.dueDays = d.dueDays != null ? d.dueDays.toString() : '';
-    this.endDate = d.endDate ?? '';
-    this.planText = (d.plan ?? []).map((p: PlanItem): string => p.title).join('\n');
-    this.milestonesText = (d.milestones ?? []).map((m: MilestoneInput): string => m.title).join('\n');
-  }
-
-  // 该字段是否在本草稿的缺失清单中（决定标红 + 必填提示）
-  private isMissing(field: string): boolean {
-    return (this.message.clarifications ?? []).some((c: Clarification): boolean => c.field === field);
-  }
-
-  // 取缺失字段的提问文案作为占位提示
-  private hintFor(field: string): string {
-    const c: Clarification | undefined = (this.message.clarifications ?? []).find(
-      (x: Clarification): boolean => x.field === field
-    );
-    return c ? (c.question ?? field) : '';
-  }
-
-  // 由表单状态组装成后端 GoalCreate 结构
-  private buildDraft(): GoalDraftCreate {
-    const d: GoalDraftCreate = { title: this.title, type: this.goalType, polaris: this.polaris };
-    if (this.goalType === 'short') {
-      const n: number = parseInt(this.dueDays, 10);
-      if (!isNaN(n)) { d.dueDays = n; }
-      const acts: string[] = this.planText.split('\n').map((s: string): string => s.trim()).filter((s: string): boolean => s.length > 0);
-      d.plan = acts.map((t: string, i: number): PlanItem => ({ id: 'p' + i.toString(), kind: 'milestone', title: t, weight: 1.0 }));
+    this.isLong = d.type === 'long';
+    const timeDefault: string = d.type === 'short'
+      ? (d.dueDays != null ? d.dueDays.toString() : '7')
+      : (d.endDate ?? '');
+    const timeLabel: string = d.type === 'short' ? '预计多久能完成？' : '预计什么时候达成？';
+    this.questions = [
+      { id: 'title', label: '这个目标叫什么？', defaultText: d.title ?? '', inputType: 'text' },
+      { id: 'polaris', label: '它为什么重要？', defaultText: d.polaris ?? '', inputType: 'textarea' },
+      { id: 'time', label: timeLabel, defaultText: timeDefault, inputType: d.type === 'short' ? 'number' : 'text' },
+    ];
+    // 初始化为空，由用户逐题选择（AI 建议值见 defaultText；选 A 即写入）
+    this.answers = this.questions.map((q: DraftQuestion): string => '');
+    // 结构编辑器：按类型预填 AI 建议草案（拷贝，避免改到草稿源）；为空则给一行占位，列表永不空白。
+    if (this.isLong) {
+      const init: KRItem[] = (d.krs ?? []).map((k: KRItem): KRItem => ({
+        title: k.title,
+        // ⚠️ 后端 KRValues 三个数值字段是 Optional，草稿 JSON 可能带 null（类型标 number 但运行时是 null），
+        // 必须逐字段归一化，否则渲染层 .toString() 直接闪退（TypeError: Cannot read property toString of null）。
+        kr: k.kr
+          ? { startValue: this.numOr(k.kr.startValue, 0), currentValue: this.numOr(k.kr.currentValue, 0), targetValue: this.numOr(k.kr.targetValue, 1), unit: k.kr.unit ?? '' }
+          : { startValue: 0, currentValue: 0, targetValue: 1, unit: '' },
+        milestones: ((): KRMilestone[] => {
+          const ms: KRMilestone[] = (k.milestones ?? []).map((m: KRMilestone): KRMilestone => ({
+            title: m.title, status: m.status ?? 'todo', note: m.note, orderIndex: m.orderIndex
+          }));
+          // 防御：后端已保证 KR 带 M，但为避免任何空 M 的 KR 在创建卡里空白，至少留一行可编辑起点
+          return ms.length > 0 ? ms : [{ title: '', status: 'todo' as KRMilestoneStatus }];
+        })(),
+      }));
+      this.krItems = init.length > 0 ? init : [{
+        title: '',
+        kr: { startValue: 0, currentValue: 0, targetValue: 1, unit: '' },
+        milestones: [{ title: '', status: 'todo' }],
+      }];
     } else {
-      if (this.endDate.length > 0) { d.endDate = this.endDate; }
-      const ms: string[] = this.milestonesText.split('\n').map((s: string): string => s.trim()).filter((s: string): boolean => s.length > 0);
-      d.milestones = ms.map((t: string): MilestoneInput => ({ title: t }));
+      const init: ActionItem[] = (d.actions ?? []).map((a: ActionItem): ActionItem => ({ title: a.title, done: a.done }));
+      this.actionItems = init.length > 0 ? init : [{ title: '', done: false }];
     }
-    return d;
+  }
+
+  // 选完一项：记录答案并自动左滑到下一页（用户也可右滑返回重新选）
+  private choose(idx: number, value: string): void {
+    const a: string[] = [...this.answers];
+    a[idx] = value;
+    this.answers = a;
+    this.swiperController.showNext();
+  }
+
+  // —— 行动清单编辑（短期）：改 / 勾选 / 删 / 加（整体重赋值触发 @State 刷新）——
+  private editAction(i: number, v: string): void {
+    const next: ActionItem[] = [...this.actionItems];
+    const a: ActionItem = next[i];
+    next[i] = { title: v, done: a.done };
+    this.actionItems = next;
+  }
+
+  private toggleAction(i: number): void {
+    const next: ActionItem[] = [...this.actionItems];
+    const a: ActionItem = next[i];
+    next[i] = { title: a.title, done: !a.done };
+    this.actionItems = next;
+  }
+
+  private removeAction(i: number): void {
+    if (this.actionItems.length <= 1) return; // 至少保留一项，避免列表空白
+    this.actionItems = this.actionItems.filter((_a: ActionItem, idx: number): boolean => idx !== i);
+  }
+
+  private addAction(): void {
+    this.actionItems = [...this.actionItems, { title: '', done: false }];
+  }
+
+  // 数值空值归一化：后端 KRValues 字段为 Optional，JSON 反序列化后可能是 null/undefined（类型标 number 但运行时不是），
+  // 渲染前必须落到安全数字，避免 null.toString() 闪退。
+  private numOr(v: number | null | undefined, fallback: number): number {
+    return (v === null || v === undefined || isNaN(v)) ? fallback : v;
+  }
+
+  // —— KR 树编辑（长期）：KR 标题 / 关键步骤（量化值仅后端计算，前端不展示不编辑）——
+  private editKrTitle(i: number, v: string): void {
+    const next: KRItem[] = [...this.krItems];
+    const kr: KRItem = next[i];
+    next[i] = { title: v, kr: kr.kr, milestones: kr.milestones };
+    this.krItems = next;
+  }
+
+  private editKrMilestoneTitle(krIdx: number, mIdx: number, v: string): void {
+    const next: KRItem[] = [...this.krItems];
+    const kr: KRItem = next[krIdx];
+    const ms: KRMilestone[] = kr.milestones ?? [];
+    const nm: KRMilestone[] = [...ms];
+    const m: KRMilestone = nm[mIdx];
+    nm[mIdx] = { title: v, status: m.status ?? 'todo', note: m.note, orderIndex: m.orderIndex };
+    next[krIdx] = { title: kr.title, kr: kr.kr, milestones: nm };
+    this.krItems = next;
+  }
+
+  private cycleKrMilestoneStatus(krIdx: number, mIdx: number): void {
+    const next: KRItem[] = [...this.krItems];
+    const kr: KRItem = next[krIdx];
+    const ms: KRMilestone[] = kr.milestones ?? [];
+    const nm: KRMilestone[] = [...ms];
+    const m: KRMilestone = nm[mIdx];
+    const cur: KRMilestoneStatus = m.status ?? 'todo';
+    const nxt: KRMilestoneStatus = cur === 'todo' ? 'active' : (cur === 'active' ? 'done' : 'todo');
+    nm[mIdx] = { title: m.title, status: nxt, note: m.note, orderIndex: m.orderIndex };
+    next[krIdx] = { title: kr.title, kr: kr.kr, milestones: nm };
+    this.krItems = next;
+  }
+
+  private addKrMilestone(krIdx: number): void {
+    const next: KRItem[] = [...this.krItems];
+    const kr: KRItem = next[krIdx];
+    const ms: KRMilestone[] = kr.milestones ?? [];
+    const nm: KRMilestone[] = [...ms, { title: '', status: 'todo' as KRMilestoneStatus }];
+    next[krIdx] = { title: kr.title, kr: kr.kr, milestones: nm };
+    this.krItems = next;
+    this.krMsEditing = '';
+  }
+
+  private removeKrMilestone(krIdx: number, mIdx: number): void {
+    const ms: KRMilestone[] = this.krItems[krIdx].milestones ?? [];
+    if (ms.length <= 1) return; // 至少保留一项
+    const next: KRItem[] = [...this.krItems];
+    const kr: KRItem = next[krIdx];
+    const nm: KRMilestone[] = (kr.milestones ?? []).filter((_m: KRMilestone, idx: number): boolean => idx !== mIdx);
+    next[krIdx] = { title: kr.title, kr: kr.kr, milestones: nm };
+    this.krItems = next;
+    this.krMsEditing = '';
+  }
+
+  private addKr(): void {
+    this.krItems = [...this.krItems, {
+      title: '',
+      kr: { startValue: 0, currentValue: 0, targetValue: 1, unit: '' },
+      milestones: [{ title: '', status: 'todo' as KRMilestoneStatus }],
+    }];
+    this.krTitleEditing = -1;
+    this.krExpanded = this.krItems.length - 1; // 自动展开新加的 KR 方便立即编辑
+    this.krMsEditing = '';
+  }
+
+  private removeKr(i: number): void {
+    if (this.krItems.length <= 1) return; // 至少保留一项
+    this.krItems = this.krItems.filter((_k: KRItem, idx: number): boolean => idx !== i);
+    this.krTitleEditing = -1;
+    this.krExpanded = -1;
+    this.krMsEditing = '';
+  }
+
+  // 由逐题答案 + 可编辑结构拼回后端 GoalCreate 结构（未改的题沿用 AI 默认）
+  private assemble(): GoalDraftCreate {
+    const src: GoalDraftCreate | undefined = this.message.draft;
+    const out: GoalDraftCreate = {
+      title: this.answers[0] ? this.answers[0] : (src?.title ?? ''),
+      type: src?.type ?? 'short',
+      polaris: this.answers[1] ? this.answers[1] : (src?.polaris ?? ''),
+    };
+    // 时间：短期 dueDays / 长期 endDate
+    if (out.type === 'short') {
+      const n: number = parseInt(this.answers[2], 10);
+      out.dueDays = isNaN(n) ? src?.dueDays : n;
+    } else {
+      const ed: string = this.answers[2] ?? '';
+      if (ed.length > 0) { out.endDate = ed; }
+    }
+    // 结构：按类型采用可编辑列表（已预填 AI 建议草案），过滤空项
+    if (out.type === 'short') {
+      const acts: ActionItem[] = this.actionItems
+        .map((a: ActionItem): ActionItem => ({ title: a.title, done: a.done }))
+        .filter((a: ActionItem): boolean => (a.title ?? '').trim().length > 0);
+      out.actions = acts.length > 0 ? acts : (src?.actions ?? []);
+      out.krs = [];
+    } else {
+      const krs: KRItem[] = this.krItems
+        .map((k: KRItem): KRItem => ({ title: k.title, kr: k.kr, milestones: k.milestones }))
+        .filter((k: KRItem): boolean => (k.title ?? '').trim().length > 0);
+      out.krs = krs.length > 0 ? krs : (src?.krs ?? []);
+      out.actions = [];
+    }
+    out.startDate = src?.startDate;
+    return out;
   }
 
   build() {
-    Column({ space: 10 }) {
-      Text('我注意到你想做这件事，可以直接修改下面的内容，补完后存成星图目标：')
-        .fontSize(13)
-        .fontColor(themeTokens(this.theme).textSecondary)
+    Column({ space: 8 }) {
+      // 顶部：返回上一步 + 步骤进度（总页数 = 问题数 + 1 末页，build 内联计算避免 getter 在 struct 中取数失效）
+      Row({ space: 8 }) {
+        if (this.currentIndex > 0) {
+          Text('‹ 上一步')
+            .fontSize(13)
+            .fontColor(themeTokens(this.theme).textSecondary)
+            .onClick((): void => { this.swiperController.showPrevious(); })
+        }
+        Text(`第 ${this.currentIndex + 1} / ${this.questions.length + 2} 步`)
+          .fontSize(12)
+          .fontColor(themeTokens(this.theme).textSecondary)
+          .layoutWeight(1)
+          .textAlign(TextAlign.Center)
+      }
+      .width('100%')
+      .padding({ left: 4, right: 4 })
+
+      Swiper(this.swiperController) {
+        ForEach(this.questions, (q: DraftQuestion, idx: number): void => {
+          Column({ space: 14 }) {
+            Text(q.label)
+              .fontSize(16)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(themeTokens(this.theme).textPrimary)
+              .alignSelf(ItemAlign.Start)
+
+            // 选项 A：AI 建议的默认值
+            this.optionCard('建议', q.defaultText, this.answers[idx] === q.defaultText, (): void => {
+              this.choose(idx, q.defaultText);
+            })
+
+            // 选项 B：自己填写（空输入框）
+            Column({ space: 6 }) {
+              if (q.inputType === 'textarea') {
+                TextArea({ text: this.answers[idx] })
+                  .width('100%')
+                  .height(72)
+                  .backgroundColor($r('app.color.card_bg'))
+                  .onFocus((): void => { this.onFocusIn?.(); })
+                  .onChange((v: string): void => { this.setAnswer(idx, v); })
+              } else {
+                TextInput({ text: this.answers[idx], placeholder: '自己填写' })
+                  .width('100%')
+                  .type(q.inputType === 'number' ? InputType.Number : InputType.Normal)
+                  .backgroundColor($r('app.color.card_bg'))
+                  .onFocus((): void => { this.onFocusIn?.(); })
+                  .onChange((v: string): void => { this.setAnswer(idx, v); })
+              }
+              Button('用这个', { type: ButtonType.Normal })
+                .height(34).fontSize(13)
+                .fontColor(uiTokens.userBubbleText)
+                .backgroundColor($r('app.color.accent_blue'))
+                .borderRadius(17)
+                .onClick((): void => {
+                  if ((this.answers[idx] ?? '').length > 0) { this.choose(idx, this.answers[idx]); }
+                })
+            }
+            .alignSelf(ItemAlign.Start)
+            .width('100%')
+          }
+          .padding(16)
+          .width('100%')
+          .justifyContent(FlexAlign.Start)
+        }, (q: DraftQuestion): string => q.id)
+
+        // 结构步：按类型渲染 KR 树 / 行动清单（可编辑增删改）
+        if (this.isLong) {
+          this.krStep()
+        } else {
+          this.actionStep()
+        }
+
+        // 末页：核对并保存
+        Column({ space: 16 }) {
+          Text('都准备好了')
+            .fontSize(17)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(themeTokens(this.theme).textPrimary)
+          Text('核对一下，没问题就把它存为星图目标。')
+            .fontSize(13)
+            .fontColor(themeTokens(this.theme).textSecondary)
+          Button('存为星图目标', { type: ButtonType.Normal })
+            .width('100%').height(40).fontSize(14)
+            .fontColor(uiTokens.userBubbleText)
+            .backgroundColor($r('app.color.accent_blue'))
+            .borderRadius(20)
+            .onClick((): void => { this.onSave(this.message.id, this.assemble()); })
+          Button('忽略', { type: ButtonType.Normal })
+            .width('100%').height(36).fontSize(13)
+            .fontColor(themeTokens(this.theme).textSecondary)
+            .backgroundColor(themeTokens(this.theme).bubbleAi)
+            .borderRadius(18)
+            .onClick((): void => { this.onDismiss(this.message.id); })
+        }
+        .padding(20)
+        .width('100%')
+        .justifyContent(FlexAlign.Center)
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 220 })   // 自适应内容高度；minHeight 兜底防测量失败塌成 0
+      .indicator(false)
+      .loop(false)
+      .onChange((idx: number): void => { this.currentIndex = idx; })
+    }
+    .padding(12)
+    .backgroundColor(themeTokens(this.theme).bubbleAi)
+    .borderRadius(16)
+  }
+
+  // 行动清单步（短期）：每项 = 完成勾选 + 可编辑输入框 + 删除（多于 1 项时）；底部「添加一步」。
+  @Builder
+  actionStep() {
+    Column({ space: 14 }) {
+      Text('打算怎么推进？（列出行动清单）')
+        .fontSize(16)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(themeTokens(this.theme).textPrimary)
         .alignSelf(ItemAlign.Start)
 
-      // 标题（预填可改）
-      TextInput({ text: this.title, placeholder: '目标标题' })
+      ForEach(this.actionItems, (a: ActionItem, i: number): void => {
+        Row({ space: 8 }) {
+          Text(a.done ? '✓' : '○')
+            .fontSize(16)
+            .fontColor(a.done ? SUCCESS_GREEN : themeTokens(this.theme).textTertiary)
+            .onClick((): void => { this.toggleAction(i); })
+          TextInput({ text: a.title, placeholder: '这一步要做什么' })
+            .layoutWeight(1)
+            .backgroundColor($r('app.color.card_bg'))
+            .onFocus((): void => { this.onFocusIn?.(); })
+            .onChange((v: string): void => { this.editAction(i, v); })
+          if (this.actionItems.length > 1) {
+            Text('×')
+              .fontSize(20)
+              .fontColor(themeTokens(this.theme).textTertiary)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .onClick((): void => { this.removeAction(i); })
+          }
+        }
         .width('100%')
-        .backgroundColor($r('app.color.card_bg'))
-        .onChange((v: string): void => { this.title = v; })
+      }, (a: ActionItem, i: number): string => 'act_' + i.toString())
 
-      // 长/短类型切换（可改）
-      Row({ space: 8 }) {
-        Button('短期', { type: ButtonType.Normal })
-          .height(32).fontSize(13)
-          .fontColor(this.goalType === 'short' ? uiTokens.userBubbleText : themeTokens(this.theme).textSecondary)
-          .backgroundColor(this.goalType === 'short' ? $r('app.color.accent_blue') : themeTokens(this.theme).bubbleAi)
-          .borderRadius(16)
-          .onClick((): void => { this.goalType = 'short'; })
-        Button('长期', { type: ButtonType.Normal })
-          .height(32).fontSize(13)
-          .fontColor(this.goalType === 'long' ? uiTokens.userBubbleText : themeTokens(this.theme).textSecondary)
-          .backgroundColor(this.goalType === 'long' ? $r('app.color.accent_blue') : themeTokens(this.theme).bubbleAi)
-          .borderRadius(16)
-          .onClick((): void => { this.goalType = 'long'; })
-      }
-      .width('100%')
+      Button('＋ 添加一步', { type: ButtonType.Normal })
+        .width('100%').height(36).fontSize(13)
+        .fontColor(uiTokens.accentGold)
+        .backgroundColor(themeTokens(this.theme).bubbleAi)
+        .borderRadius(18)
+        .onClick((): void => { this.addAction(); })
+    }
+    .padding(16)
+    .width('100%')
+    .justifyContent(FlexAlign.Start)
+  }
 
-      // 北极星内核（预填可改，缺失则标红必填）
-      TextArea({ text: this.polaris, placeholder: this.isMissing('polaris') ? this.hintFor('polaris') : '北极星内核：为什么重要' })
+  // KR 树步（长期）：默认只读文本（紧凑），双击文字进入编辑态。
+  // 行为型 KR（如「1项」占位）无意义量化行直接隐藏；有效量化（如「3 首」）以紧凑文本展示、双击展开编辑。
+  @Builder
+  krStep() {
+    Column({ space: 14 }) {
+      Text('关键结果怎么拆？（KR + 关键步骤）')
+        .fontSize(16)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(themeTokens(this.theme).textPrimary)
+        .alignSelf(ItemAlign.Start)
+      ForEach(this.krItems, (kr: KRItem, i: number): void => {
+        Column({ space: 8 }) {
+          // KR 头部：展开箭头 + 标题（双击编辑）+ 删除
+          Row({ space: 8 }) {
+            Text(this.krExpanded === i ? '▾' : '▸')
+              .fontSize(14)
+              .fontColor(themeTokens(this.theme).textTertiary)
+              .onClick((): void => { this.krExpanded = this.krExpanded === i ? -1 : i; })
+            if (this.krTitleEditing === i) {
+              TextInput({ text: kr.title, placeholder: '关键结果，如「总分 7.0」' })
+                .layoutWeight(1)
+                .backgroundColor($r('app.color.card_bg'))
+                .onFocus((): void => { this.onFocusIn?.(); })
+                .onChange((v: string): void => { this.editKrTitle(i, v); })
+                .onBlur((): void => { this.krTitleEditing = -1; })
+                .focusOnTouch(true)
+            } else {
+              Text(kr.title ? kr.title : '（未命名关键结果）')
+                .fontSize(15)
+                .fontColor(themeTokens(this.theme).textPrimary)
+                .layoutWeight(1)
+                .gesture(TapGesture({ count: 2 }).onAction((): void => { this.krTitleEditing = i; }))
+            }
+            if (this.krItems.length > 1) {
+              Text('×')
+                .fontSize(20)
+                .fontColor(themeTokens(this.theme).textTertiary)
+                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                .onClick((): void => { this.removeKr(i); })
+            }
+          }
+          .width('100%')
+          // 展开态：关键步骤编辑列表；收起态：轻提示（KR 量化值仅后端计算，草稿卡不展示）
+          if (this.krExpanded === i) {
+            Column({ space: 4 }) {
+              ForEach(kr.milestones ?? [], (m: KRMilestone, mi: number): void => {
+                Row({ space: 6 }) {
+                  Text(m.status === 'done' ? '✓' : (m.status === 'active' ? '●' : '○'))
+                    .fontSize(14)
+                    .fontColor(milestoneColor(m.status ?? 'todo'))
+                    .onClick((): void => { this.cycleKrMilestoneStatus(i, mi); })
+                  if (this.krMsEditing === `${i}_${mi}`) {
+                    TextInput({ text: m.title, placeholder: '关键步骤' })
+                      .layoutWeight(1)
+                      .backgroundColor($r('app.color.card_bg'))
+                      .onFocus((): void => { this.onFocusIn?.(); })
+                      .onChange((v: string): void => { this.editKrMilestoneTitle(i, mi, v); })
+                      .onBlur((): void => { this.krMsEditing = ''; })
+                      .focusOnTouch(true)
+                  } else {
+                    Text(m.title ? m.title : '（未命名步骤）')
+                      .fontSize(13)
+                      .fontColor(m.status === 'todo' ? themeTokens(this.theme).textTertiary : themeTokens(this.theme).textPrimary)
+                      .layoutWeight(1)
+                      .gesture(TapGesture({ count: 2 }).onAction((): void => { this.krMsEditing = `${i}_${mi}`; }))
+                  }
+                  if ((kr.milestones ?? []).length > 1) {
+                    Text('×')
+                      .fontSize(18)
+                      .fontColor(themeTokens(this.theme).textTertiary)
+                      .onClick((): void => { this.removeKrMilestone(i, mi); })
+                  }
+                }
+                .width('100%')
+              }, (m: KRMilestone, mi: number): string => 'krm_' + i.toString() + '_' + mi.toString())
+              Button('＋ 添加关键步骤', { type: ButtonType.Normal })
+                .width('100%').height(30).fontSize(12)
+                .fontColor(uiTokens.accentGold)
+                .backgroundColor(themeTokens(this.theme).bubbleAi)
+                .borderRadius(15)
+                .onClick((): void => { this.addKrMilestone(i); })
+            }
+            .width('100%')
+          } else {
+            Text(`${kr.milestones?.length ?? 0} 个关键步骤`)
+              .fontSize(12)
+              .fontColor(themeTokens(this.theme).textTertiary)
+              .alignSelf(ItemAlign.Start)
+              .onClick((): void => { this.krExpanded = i; })
+          }
+        }
         .width('100%')
-        .height(56)
-        .backgroundColor(this.isMissing('polaris') ? $r('app.color.danger_bg') : $r('app.color.card_bg'))
-        .onChange((v: string): void => { this.polaris = v; })
+        .padding(10)
+        .backgroundColor(themeTokens(this.theme).bubbleAi)
+        .borderRadius(12)
+      }, (kr: KRItem, i: number): string => 'kr_' + i.toString())
+      Button('＋ 添加关键结果', { type: ButtonType.Normal })
+        .width('100%').height(36).fontSize(13)
+        .fontColor(uiTokens.accentGold)
+        .backgroundColor(themeTokens(this.theme).bubbleAi)
+        .borderRadius(18)
+        .onClick((): void => { this.addKr(); })
+    }
+    .padding(16)
+    .width('100%')
+    .justifyContent(FlexAlign.Start)
+  }
 
-      if (this.goalType === 'short') {
-        // 短期：预计天数（数字）+ 行动清单（每行一个）
-        TextInput({ text: this.dueDays, placeholder: this.isMissing('due_days') ? this.hintFor('due_days') : '预计天数' })
-          .width('100%')
-          .type(InputType.Number)
-          .backgroundColor(this.isMissing('due_days') ? $r('app.color.danger_bg') : $r('app.color.card_bg'))
-          .onChange((v: string): void => { this.dueDays = v; })
-        TextArea({ text: this.planText, placeholder: this.isMissing('plan') ? this.hintFor('plan') : '行动清单（每行一个）' })
-          .width('100%')
-          .height(80)
-          .backgroundColor(this.isMissing('plan') ? $r('app.color.danger_bg') : $r('app.color.card_bg'))
-          .onChange((v: string): void => { this.planText = v; })
-      } else {
-        // 长期：截止日 + 里程碑（每行一个）
-        TextInput({ text: this.endDate, placeholder: this.isMissing('end_date') ? this.hintFor('end_date') : '截止日 YYYY-MM-DD' })
-          .width('100%')
-          .backgroundColor(this.isMissing('end_date') ? $r('app.color.danger_bg') : $r('app.color.card_bg'))
-          .onChange((v: string): void => { this.endDate = v; })
-        TextArea({ text: this.milestonesText, placeholder: this.isMissing('milestones') ? this.hintFor('milestones') : '里程碑（每行一个）' })
-          .width('100%')
-          .height(80)
-          .backgroundColor(this.isMissing('milestones') ? $r('app.color.danger_bg') : $r('app.color.card_bg'))
-          .onChange((v: string): void => { this.milestonesText = v; })
-      }
-
-      // 操作按钮
-      Row({ space: 10 }) {
-        Button('存为目标', { type: ButtonType.Normal })
-          .height(36).fontSize(13)
-          .fontColor(uiTokens.userBubbleText)
-          .backgroundColor($r('app.color.accent_blue'))
-          .borderRadius(18)
-          .onClick((): void => { this.onSave(this.message.id, this.buildDraft()); })
-        Button('忽略', { type: ButtonType.Normal })
-          .height(36).fontSize(13)
-          .fontColor(themeTokens(this.theme).textSecondary)
-          .backgroundColor(themeTokens(this.theme).bubbleAi)
-          .borderRadius(18)
-          .onClick((): void => { this.onDismiss(this.message.id); })
-      }
-      .width('100%')
-      .justifyContent(FlexAlign.End)
+  @Builder
+  optionCard(tag: string, text: string, selected: boolean, onClick: () => void) {
+    Row({ space: 8 }) {
+      Text(tag)
+        .fontSize(11)
+        .fontColor(uiTokens.accentGold)
+        .border({ width: 0.5, color: uiTokens.accentGoldSoft })
+        .borderRadius(8)
+        .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+      Text(text)
+        .fontSize(14)
+        .fontColor(themeTokens(this.theme).textPrimary)
+        .flexShrink(1)
+        .maxLines(3)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     .width('100%')
-    .padding(14)
-    .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
-    .borderRadius(uiTokens.cardRadius)
-    .margin({ left: 16, right: 16 })
-    .alignItems(HorizontalAlign.Start)
+    .padding(12)
+    .border({ width: selected ? 1 : 0.5, color: selected ? uiTokens.accentGold : themeTokens(this.theme).textTertiary })
+    .borderRadius(12)
+    .backgroundColor(selected ? uiTokens.accentGoldSoft : $r('app.color.card_bg'))
+    .onClick(onClick)
+  }
+
+  private setAnswer(idx: number, v: string): void {
+    const a: string[] = [...this.answers];
+    a[idx] = v;
+    this.answers = a;
   }
 }

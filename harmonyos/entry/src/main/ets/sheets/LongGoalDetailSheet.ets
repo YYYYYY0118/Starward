@@ -1,8 +1,8 @@
 // 长期目标详情 Sheet（底部上拉弹窗）。由 BoardPage 配合 BottomSheet 使用，
 // 自身负责 70% 高度、顶部圆角与上滑过渡；关闭通过 @Link show 反写。
-import { Goal, Milestone, MilestoneStatus, PlanItem } from '../models';
+import { Goal, KRItem, KRMilestone } from '../models';
 import { themeTokens, uiTokens } from '../theme';
-import { milestoneColor, milestoneLabel, ACCENT_WARN, SUCCESS_GREEN, SUCCESS_BG, planItemProgress, computePlanProgress } from '../utils/goalLogic';
+import { milestoneColor, milestoneLabel, ACCENT_WARN, SUCCESS_GREEN, SUCCESS_BG, krProgress, computePlanProgress } from '../utils/goalLogic';
 
 @Component
 export struct LongGoalDetailSheet {
@@ -11,47 +11,26 @@ export struct LongGoalDetailSheet {
   @StorageLink('theme')
   theme: string = 'liquid';
 
+  // 跨所有 KR 找进行中的关键步骤标题（副标题用）
   getActiveMilestoneTitle(): string {
-    const ms = this.goal.milestones ?? [];
-    const active = ms.find((m: Milestone) => m.status === 'active');
-    return active ? active.title : '';
+    const krs: KRItem[] = this.goal.krs ?? [];
+    for (const kr of krs) {
+      const ms: KRMilestone[] = kr.milestones ?? [];
+      const active: KRMilestone | undefined = ms.find((m: KRMilestone): boolean => m.status === 'active');
+      if (active) {
+        return active.title;
+      }
+    }
+    return '';
   }
 
-  // 目标总进度：与 BoardPage 卡片同口径（优先加权计划树，无计划树回退 goal.progress）
+  // 目标总进度：与 BoardPage 卡片同口径（短期=行动完成率 / 长期=各 KR 进度均值）
   overallProgress(): number {
     return computePlanProgress(this.goal);
   }
 
-  hasPlan(): boolean {
-    return this.goal.plan !== undefined && this.goal.plan.length > 0;
-  }
-
-  // 计划节点类型标签（量化 / 节奏 / 节点）
-  planKindTag(it: PlanItem): string {
-    switch (it.kind) {
-      case 'kr': return '量化';
-      case 'cadence': return '节奏';
-      default: return '节点';
-    }
-  }
-
-  // 计划节点副文案（按 kind 展示关键字段）
-  planSub(it: PlanItem): string {
-    switch (it.kind) {
-      case 'kr': {
-        const k = it.kr;
-        if (!k) { return ''; }
-        const u: string = k.unit ? k.unit : '';
-        return `${k.currentValue}${u} / ${k.targetValue}${u}（起 ${k.startValue}${u}）`;
-      }
-      case 'cadence': {
-        const c = it.cadence;
-        if (!c) { return ''; }
-        return `本周 ${c.doneThisWeek} / ${c.freqPerWeek} 次`;
-      }
-      default:
-        return it.done ? '已完成' : '未开始';
-    }
+  hasKrs(): boolean {
+    return this.goal.krs !== undefined && this.goal.krs.length > 0;
   }
 
   build() {
@@ -86,7 +65,7 @@ export struct LongGoalDetailSheet {
             .fontColor(themeTokens(this.theme).textPrimary)
             .alignSelf(ItemAlign.Start)
 
-          // 总进度（与 BoardPage 卡片同口径：加权计划树，无计划树回退 goal.progress）
+          // 总进度（与 BoardPage 卡片同口径：短期=行动完成率 / 长期=各 KR 进度均值）
           Column({ space: 6 }) {
             Row() {
               Text('总进度')
@@ -132,100 +111,74 @@ export struct LongGoalDetailSheet {
             .alignItems(HorizontalAlign.Start)
           }
 
-          // 统一计划树（有则渲染；取代下方旧 milestones 展示）
-          if (this.hasPlan()) {
+          // KR 树（KR 量化进度 + 关键步骤）
+          if (this.hasKrs()) {
             Column({ space: uiTokens.listSpace }) {
-              Text('计划')
+              Text('关键结果')
                 .fontSize(12)
                 .fontColor(themeTokens(this.theme).textTertiary)
                 .alignSelf(ItemAlign.Start)
-              ForEach(this.goal.plan ?? [], (it: PlanItem, idx: number) => {
-                Row({ space: 10 }) {
-                  Text(this.planKindTag(it))
-                    .fontSize(10)
-                    .fontColor(ACCENT_WARN)
-                    .margin({ top: 4 })
-                  Column({ space: 2 }) {
-                    Text(it.title)
+              ForEach(this.goal.krs ?? [], (kr: KRItem, idx: number) => {
+                Column({ space: 6 }) {
+                  Row({ space: 8 }) {
+                    Text(kr.title)
                       .fontSize(15)
-                      .fontColor(it.kind === 'milestone' && !it.done
-                        ? themeTokens(this.theme).textTertiary
-                        : themeTokens(this.theme).textPrimary)
-                      Text(this.planSub(it))
-                        .fontSize(12)
-                        .fontColor(themeTokens(this.theme).textTertiary)
-                    // 进度条（kr/cadence 有量化进度时展示）
-                    if (it.kind !== 'milestone') {
+                      .fontColor(themeTokens(this.theme).textPrimary)
+                      .layoutWeight(1)
+                    if (kr.kr) {
+                      Text(`${krProgress(kr.kr)}%`)
+                        .fontSize(13)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(uiTokens.accentGold)
+                    }
+                  }
+                  .width('100%')
+                  if (kr.kr) {
+                    Row() {
                       Row()
-                        .width(`${planItemProgress(it)}%`)
-                        .height(4)
+                        .width(`${krProgress(kr.kr)}%`)
+                        .height('100%')
                         .backgroundColor(uiTokens.accentGold)
                         .borderRadius(2)
                         .margin({ top: 2 })
                     }
+                    .width('100%')
+                    .height(4)
+                    .backgroundColor(themeTokens(this.theme).bubbleAi)
+                    .borderRadius(2)
                   }
-                  .layoutWeight(1)
-                  .alignItems(HorizontalAlign.Start)
-                  Text(`${planItemProgress(it)}%`)
-                    .fontSize(13)
-                    .fontWeight(FontWeight.Bold)
-                    .fontColor(uiTokens.accentGold)
+                  if (kr.milestones && kr.milestones.length > 0) {
+                    ForEach(kr.milestones, (m: KRMilestone) => {
+                      Row({ space: 10 }) {
+                        Circle()
+                          .width(10)
+                          .height(10)
+                          .fill(milestoneColor(m.status ?? 'todo'))
+                          .margin({ top: 4 })
+                        Column({ space: 2 }) {
+                          Text(m.title)
+                            .fontSize(13)
+                            .fontColor(m.status === 'todo' ? themeTokens(this.theme).textTertiary : themeTokens(this.theme).textPrimary)
+                            .width('100%')
+                          if (m.note) {
+                            Text(`${milestoneLabel(m.status ?? 'todo')} · ${m.note}`)
+                              .fontSize(12)
+                              .fontColor(m.status === 'active' ? ACCENT_WARN : themeTokens(this.theme).textTertiary)
+                              .width('100%')
+                          }
+                        }
+                        .layoutWeight(1)
+                        .alignItems(HorizontalAlign.Start)
+                      }
+                      .width('100%')
+                    }, (m: KRMilestone, i: number) => 'km_' + idx.toString() + '_' + i.toString())
+                  }
                 }
                 .width('100%')
-              }, (_it: PlanItem, idx: number) => 'plan-' + idx)
-            }
-            .width('100%')
-            .alignItems(HorizontalAlign.Start)
-          }
-
-          // 里程碑（仅无统一计划树时回退展示）
-          if (!this.hasPlan() && this.goal.milestones && this.goal.milestones.length > 0) {
-            Column({ space: uiTokens.listSpace }) {
-              Text('里程碑')
-                .fontSize(12)
-                .fontColor(themeTokens(this.theme).textTertiary)
-                .alignSelf(ItemAlign.Start)
-              ForEach(this.goal.milestones, (m: Milestone) => {
-                Row({ space: 10 }) {
-                  Circle()
-                    .width(10)
-                    .height(10)
-                    .fill(milestoneColor(m.status))
-                    .margin({ top: 4 })
-                  Column({ space: 2 }) {
-                    Text(m.title)
-                      .fontSize(15)
-                      .fontColor(m.status === 'todo' ? themeTokens(this.theme).textTertiary : themeTokens(this.theme).textPrimary)
-                      .fontWeight(m.status === 'active' ? FontWeight.Medium : FontWeight.Normal)
-                    if (m.note) {
-                      Text(`${milestoneLabel(m.status)} · ${m.note}`)
-                        .fontSize(12)
-                        .fontColor(m.status === 'active' ? ACCENT_WARN : themeTokens(this.theme).textTertiary)
-                    }
-                  }
-                  .layoutWeight(1)
-                  .alignItems(HorizontalAlign.Start)
-                }
-                .width('100%')
-              }, (m: Milestone) => m.id)
-            }
-            .width('100%')
-            .alignItems(HorizontalAlign.Start)
-          }
-
-          // 当前行动清单
-          if (this.goal.currentActions && this.goal.currentActions.length > 0) {
-            Column({ space: 8 }) {
-              Text(`当前行动清单 · ${this.getActiveMilestoneTitle()}`)
-                .fontSize(12)
-                .fontColor(themeTokens(this.theme).textTertiary)
-                .alignSelf(ItemAlign.Start)
-              ForEach(this.goal.currentActions, (a: string) => {
-                Text('· ' + a)
-                  .fontSize(15)
-                  .fontColor(themeTokens(this.theme).textSecondary)
-                  .alignSelf(ItemAlign.Start)
-              }, (a: string) => a)
+                .padding(10)
+                .backgroundColor(themeTokens(this.theme).bubbleAi)
+                .borderRadius(12)
+              }, (kr: KRItem, idx: number) => 'kr_' + idx.toString())
             }
             .width('100%')
             .alignItems(HorizontalAlign.Start)

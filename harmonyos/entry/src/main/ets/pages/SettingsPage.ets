@@ -80,6 +80,10 @@ export struct SettingsPage {
           return pref.flush();
         })
         .then(() => {
+          // 发跨页信号：通知常驻的 ChatPage 把内存 messages 同步置空（Tab 页不重建，
+          // aboutToAppear 不会因切 Tab 重跑，否则旧记录仍会被当 history 发给后端）。
+          // 用 Date.now() 保证每次值不同，稳定触发对端 @Watch。
+          AppStorage.setOrCreate('chatClearedSignal', Date.now());
           promptAction.showToast({ message: '已清空所有数据' });
         })
         .catch(() => {

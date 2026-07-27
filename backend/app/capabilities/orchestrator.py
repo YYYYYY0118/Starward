@@ -6,6 +6,8 @@ prompt / 异常分支 / 分发规则一律保持原状。
 """
 import asyncio
 import logging
+import sys
+import time
 from typing import Dict, List, Optional
 
 import httpx
@@ -16,7 +18,6 @@ from app.services.llm.tracing import span
 
 from .base import (
     CAPABILITIES,
-    Clarification,
     CapabilityContext,
     DailyReviewAction,
     DeleteIntentAction,
@@ -26,6 +27,7 @@ from .base import (
     WeeklyReportAction,
     _STYLE_RULES,
 )
+from .goal_quality import ensure_plan_quality
 from .outputs import (
     CapabilityResult,
     DailyReviewOut,
@@ -35,6 +37,15 @@ from .outputs import (
 )
 
 logger = logging.getLogger(__name__)
+
+# [CAP] 调试探针：uvicorn 默认 LOGGING_CONFIG 不给 app.* logger 配 root handler，
+# 导致 logger.info 被静默吞掉。挂载 stdout handler 保证 timing 日志一定可见（调试期可删）。
+if not logger.handlers:
+    _cap_h = logging.StreamHandler(sys.stdout)
+    _cap_h.setLevel(logging.INFO)
+    logger.addHandler(_cap_h)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
 
 
 class CapabilityOrchestrator:
@@ -51,17 +62,57 @@ class CapabilityOrchestrator:
         content: str,
         history: List[Dict[str, str]],
         ctx: CapabilityContext,
+        t_start: Optional[float] = None,
     ) -> CapabilityResult:
+        t0 = t_start if t_start is not None else time.monotonic()
+        def _dt() -> float:
+            return time.monotonic() - t0
+
         eligible = [c for c in CAPABILITIES.values() if c.trigger == trigger]
         eligible = [c for c in eligible if c.precondition(ctx)]
+        logger.info(
+            "[CAP][timing] run 入口 eligible=%s 耗时=%.2fs",
+            [c.name for c in eligible], _dt(),
+        )
         if not eligible:
+            logger.info("[CAP][timing] 无可用能力，跳过 LLM 耗时=%.2fs", _dt())
             return CapabilityResult()
 
-        messages = self._build_messages(eligible, content, history, ctx)
-        result = await self._invoke_llm(eligible, messages, ctx)
-        if result is None:
-            return CapabilityResult()
-        return self._collect_actions(eligible, result, ctx)
+        async with span(
+            name="capability_orchestrate",
+            kind="capability",
+            user_id=ctx.user_id,
+        ) as s:
+            s.set_input(trigger=trigger, eligible=[c.name for c in eligible])
+            messages = self._build_messages(eligible, content, history, ctx)
+            logger.info("[CAP][timing] build_messages 完成 耗时=%.2fs", _dt())
+            result = await self._invoke_llm(eligible, messages, ctx)
+            logger.info("[CAP][timing] _invoke_llm 完成 耗时=%.2fs", _dt())
+            if result is None:
+                s.set_output(status="llm_unavailable")
+                return CapabilityResult()
+            outcome = self._collect_actions(eligible, result, ctx)
+            logger.info(
+                "[CAP][timing] collect_actions 完成 drafts=%d intents=%d 耗时=%.2fs",
+                len(outcome.drafts), len(outcome.intents), _dt(),
+            )
+            # 方案 B 增量 1（decompose 阶段雏形）：长目标拆解质量闸门。
+            # 校验不过 → 带失败原因定向重拆 ×1 → 仍不过保留原稿（可编辑的次优卡）。
+            # 放在 orchestrator（async）而非 side_effect（sync）：重拆需 await LLM。
+            for i, draft in enumerate(outcome.drafts):
+                await ensure_plan_quality(draft)
+                logger.info(
+                    "[CAP][timing] ensure_plan_quality 草稿#%d 完成 耗时=%.2fs",
+                    i, _dt(),
+                )
+            s.set_output(
+                num_drafts=len(outcome.drafts),
+                num_intents=len(outcome.intents),
+                num_reviews=len(outcome.reviews),
+                num_progress=len(outcome.progress_suggestions),
+                num_weekly=len(outcome.weekly_reports),
+            )
+            return outcome
 
     def _build_messages(
         self,
@@ -101,9 +152,9 @@ class CapabilityOrchestrator:
                 model=provider.model,
             ) as s:
                 s.set_input(messages=messages, tools=tools)
+                logger.info("[CAP][timing] 即将调用 LLM model=%s", provider.model)
                 result = await provider.function_call(messages, tools)
                 s.set_output(raw=result)
-                s.set_metrics(usage=result.get("usage"))
         except ProviderUnavailableError as exc:
             # LLM 不可用（key 未配置 / 鉴权失败）：预期内降级，warning 不打 traceback
             logger.warning("LLM 不可用，能力聚合走空结果兜底：%s", exc)
@@ -134,7 +185,6 @@ class CapabilityOrchestrator:
         reviews: List[DailyReviewOut] = []
         progress_suggestions: List[ProgressSuggestionOut] = []
         weekly_reports: List[WeeklyReportOut] = []
-        clarifications: List[Clarification] = []
         for cap in eligible:
             args = cap.parse(result)
             if args is None:
@@ -154,7 +204,6 @@ class CapabilityOrchestrator:
             for action in actions:
                 if isinstance(action, GoalDraftAction):
                     drafts.append(action.goal)
-                    clarifications.extend(action.clarifications)
                 elif isinstance(action, DeleteIntentAction):
                     intents.append(DeleteIntentOut(goal_title=action.goal_title))
                 elif isinstance(action, DailyReviewAction):
@@ -182,7 +231,6 @@ class CapabilityOrchestrator:
             reviews=reviews,
             progress_suggestions=progress_suggestions,
             weekly_reports=weekly_reports,
-            clarifications=clarifications,
         )
 
     async def run_compute(self, trigger: str, ctx: CapabilityContext) -> List[StructuredAction]:

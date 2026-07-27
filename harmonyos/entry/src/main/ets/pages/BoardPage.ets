@@ -5,9 +5,10 @@
 import {
   Goal,
   ParkItem,
-  Milestone,
-  MilestoneStatus,
-  Health
+  Health,
+  KRItem,
+  KRMilestone,
+  ActionItem
 } from '../models';
 import { themeTokens, uiTokens } from '../theme';
 import { RepoSnapshot, EMPTY_REPO_SNAPSHOT } from '../data/GoalRepository';
@@ -19,21 +20,24 @@ import { ShortGoalDetailSheet } from '../sheets/ShortGoalDetailSheet';
 import { healthColor, formatDueDays, ACCENT_WARN, computePlanProgress } from '../utils/goalLogic';
 import { window, promptAction } from '@kit.ArkUI';
 
-// 长期目标精简卡片副标题：当前里程碑 / 停滞提示 / 北极星指标兜底
+// 长期目标精简卡片副标题：当前关键步骤 / 停滞提示 / 北极星指标兜底
 function longCardSubtitle(g: Goal): string {
-  const ms = g.milestones ?? [];
-  const active = ms.find((m: Milestone) => m.status === 'active');
-  if (active) {
-    return active.note ? `${active.title} · ${active.note}` : active.title;
+  const krs: KRItem[] = g.krs ?? [];
+  if (krs.length === 0) {
+    return g.polaris ?? '';
   }
-  const paused = ms.find((m: Milestone) => m.status === 'paused');
-  if (paused) {
-    return '已停滞 · 点击查看纠偏诊断';
+  for (const kr of krs) {
+    const ms: KRMilestone[] = kr.milestones ?? [];
+    const active: KRMilestone | undefined = ms.find((m: KRMilestone): boolean => m.status === 'active');
+    if (active) {
+      return active.note ? `${active.title} · ${active.note}` : active.title;
+    }
   }
-  if (ms.length > 0) {
-    return ms[0].title;
+  const firstMs: KRMilestone[] = krs[0].milestones ?? [];
+  if (firstMs.length > 0) {
+    return firstMs[0].title;
   }
-  return g.polaris ?? '';
+  return krs[0].title;
 }
 
 @Component
@@ -344,7 +348,9 @@ function shortStatusLabel(g: Goal): string {
 }
 
 function shortCardSubtitle(g: Goal): string {
-  return `${shortStatusLabel(g)} · 行动清单 ${g.currentActions?.length ?? 0} 项`;
+  const actions: ActionItem[] = g.actions ?? [];
+  const done: number = actions.filter((a: ActionItem): boolean => a.done).length;
+  return `${shortStatusLabel(g)} · 行动 ${done}/${actions.length} 项`;
 }
 
 // 短期冲刺卡：精简面板 + 点击展开详情 Sheet

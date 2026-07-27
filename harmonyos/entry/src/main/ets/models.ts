@@ -7,42 +7,36 @@ export type GoalType = 'long' | 'short';
 export type Health = 'green' | 'yellow' | 'red';
 export type TodayStatus = 'none' | 'done' | 'partial' | 'skipped';
 
-// 里程碑状态（长期目标的进度骨架）
-export type MilestoneStatus = 'done' | 'active' | 'paused' | 'todo';
-
-export interface Milestone {
-  id: string;
-  title: string;
-  status: MilestoneStatus; // done 已完成 / active 进行中 / paused 已停滞 / todo 未开始
-  note?: string;            // 进度说明，如「预计 9 月」「模拟达成」
-}
-
-// 统一计划树节点类型（创建目标时 AI 抽取，详情页渲染、用户可改）
-export type PlanKind = 'kr' | 'milestone' | 'cadence';
-
-// 可量化关键结果：自动算 % = (current-start)/(target-start)，夹到 0-100
-export interface KR {
+// 量化关键结果值（对齐后端 KRValues / camelCase 序列化）
+export interface KRValues {
   startValue: number;
   currentValue: number;
   targetValue: number;
   unit?: string;            // 如「分」「kg」「篇」
 }
 
-// 节奏类行动：按打卡频次算达成率（freqPerWeek 配合 weekCheckIns 等记录）
-export interface Cadence {
-  freqPerWeek: number;       // 每周目标次数，如 3
-  doneThisWeek: number;      // 本周已完成次数（由打卡记录回填）
+// KR 关键步骤状态（对齐后端 KRMilestone.status；不含 paused，纠偏由 AI 对话处理）
+export type KRMilestoneStatus = 'todo' | 'active' | 'done';
+
+// KR 关键步骤（对齐后端 KRMilestoneCreate）
+export interface KRMilestone {
+  title: string;
+  status?: KRMilestoneStatus;  // 后端默认 'todo'
+  note?: string;
+  orderIndex?: number;
 }
 
-// 计划树节点：kind 区分三类，weight 加权求和得 goal 进度
-export interface PlanItem {
-  id: string;
-  kind: PlanKind;
+// 关键结果节点（对齐后端 KRItemCreate）：title + 可选 kr 量化 + 关键步骤清单
+export interface KRItem {
   title: string;
-  weight: number;            // 0.1-1.0；多节点总和≈1；默认 1.0(等权)
-  kr?: KR;
-  cadence?: Cadence;
-  done?: boolean;            // milestone 类：完成与否
+  kr?: KRValues;
+  milestones?: KRMilestone[];
+}
+
+// 短期行动清单项（对齐后端 ActionItemCreate）：title + 是否完成
+export interface ActionItem {
+  title: string;
+  done: boolean;
 }
 
 export interface TodayTask {
@@ -64,8 +58,8 @@ export interface Goal {
   streakDays?: number;     // 连续收星天数（连续之光，F9）
   // —— v2 星图扩展 ——
   polaris?: string;        // 北极星指标（长期目标专属，如「雅思总分 7.0 · 模考当前 6.5」）
-  milestones?: Milestone[];// 里程碑（长期目标，如 M1/M2/M3）
-  currentActions?: string[];// 当前行动清单（长期当前阶段 / 短期冲刺皆可复用）
+  krs?: KRItem[];          // 长期目标：KR 树（KR 量化值 + 关键步骤）
+  actions?: ActionItem[];  // 短期目标：行动清单（done 标记完成）
   dueDays?: number;        // 短期冲刺截止 D-day（如 D-14）
   stardust?: number;       // 已沉淀星尘（F9，行动累计）
   badges?: string[];       // 已获星徽（F9，仅在结构节点颁发）
@@ -75,7 +69,6 @@ export interface Goal {
   startDate?: string;      // 开始日期，如 2026-06-01
   endDate?: string;        // 目标日期，如 2026-10
   aiAssessment?: string;   // AI 可行性评估结论
-  plan?: PlanItem[];       // 统一计划树（kr|milestone|cadence + weight）；有则详情页渲染它，无则回退 milestones
 }
 
 // 候航区项（v2 将原「停车场」改名为「候航区」：暂存想法，周检视回收）
@@ -152,33 +145,20 @@ export interface ChatMessage {
   clarifications?: Clarification[];  // 该草稿缺失槽位澄清清单（驱动可编辑表单标红必填）
 }
 
-// 里程碑输入（抽取端点/草稿共用；禁用内联 { title: string } 对象字面量类型，ArkTS 10605040）
-export interface MilestoneInput {
-  title: string;
-}
-
 // 目标抽取草稿（/api/chat/capabilities 返回的 drafts[].goal，对齐后端 GoalCreate）
 export interface GoalDraftCreate {
   title: string;
   type: GoalType;
   polaris?: string;
-  milestones?: MilestoneInput[];
-  currentActions?: string[];
   dueDays?: number;
   startDate?: string;
   endDate?: string;
-  plan?: PlanItem[];      // 统一计划树（kr|milestone|cadence + weight）
+  krs?: KRItem[];        // 长期目标：KR 树（KR 量化值 + 关键步骤）
+  actions?: ActionItem[]; // 短期目标：行动清单（done 标记完成）
 }
 
 // 由抽取草稿构造一个前端 Goal（默认值：新建、绿色健康、进度 0）
 export function buildGoalFromDraft(d: GoalDraftCreate): Goal {
-  const milestones: Milestone[] | undefined = d.milestones?.map(
-    (m: MilestoneInput, i: number): Milestone => ({
-      id: 'm' + Date.now().toString() + '_' + i.toString(),
-      title: m.title,
-      status: 'todo',
-    })
-  );
   return {
     id: 'g' + Date.now().toString(),
     title: d.title,
@@ -187,18 +167,17 @@ export function buildGoalFromDraft(d: GoalDraftCreate): Goal {
     health: 'green',
     nextAction: '',
     polaris: d.polaris,
-    milestones: milestones,
-    currentActions: d.currentActions,
+    krs: d.krs,
+    actions: d.actions,
     dueDays: d.dueDays,
     startDate: d.startDate,
     endDate: d.endDate,
-    plan: d.plan,
   };
 }
 
 // ---- 本地 mock 数据（对齐 iOS-v2 星图结构）----
 export const goals: Goal[] = [
-  // 长期目标：北极星指标 + 里程碑 + 当前行动
+  // 长期目标：北极星指标 + KR 树（KR 量化值 + 关键步骤）
   {
     id: 'g1',
     title: '雅思 7 分',
@@ -208,12 +187,17 @@ export const goals: Goal[] = [
     nextAction: '今晚完成 1 篇阅读精练',
     streakDays: 21,
     polaris: '雅思总分 7.0 · 模考当前 6.5',
-    milestones: [
-      { id: 'm1', title: 'M1 语法与词汇基础', status: 'done' },
-      { id: 'm2', title: 'M2 阅读稳定 7', status: 'active', note: '模拟达成' },
-      { id: 'm3', title: 'M3 听力口语冲刺', status: 'todo', note: '预计 9 月' }
+    krs: [
+      {
+        title: '总分 7.0',
+        kr: { startValue: 6.5, currentValue: 6.7, targetValue: 7.0, unit: '分' },
+        milestones: [
+          { title: 'M1 语法与词汇基础', status: 'done' },
+          { title: 'M2 阅读稳定 7', status: 'active', note: '模拟达成' },
+          { title: 'M3 听力口语冲刺', status: 'todo', note: '预计 9 月' }
+        ]
+      }
     ],
-    currentActions: ['精读 2 篇 / 周', '真题精练 3 套 / 周', '错题复盘'],
     stardust: 23,
     badges: ['M2 阅读稳定 7 · 达成'],
     startDate: '2026-06-01',
@@ -237,12 +221,17 @@ export const goals: Goal[] = [
     nextAction: '明天从 10 分钟开始数据清洗',
     streakDays: 0,
     polaris: '拿到数据分析岗位 Offer',
-    milestones: [
-      { id: 'm1', title: 'M1 SQL + Python 基础', status: 'done' },
-      { id: 'm2', title: 'M2 阅读稳定 7', status: 'paused', note: '已缩小为「完成 1 个项目的数据清洗」' },
-      { id: 'm3', title: 'M3 投递与面试', status: 'todo' }
+    krs: [
+      {
+        title: '完成 1 个数据项目',
+        kr: { startValue: 0, currentValue: 0, targetValue: 1, unit: '个' },
+        milestones: [
+          { title: 'M1 SQL + Python 基础', status: 'done' },
+          { title: 'M2 完成 1 个项目的数据清洗', status: 'active', note: '已缩小范围' },
+          { title: 'M3 投递与面试', status: 'todo' }
+        ]
+      }
     ],
-    currentActions: ['完成 1 个项目的数据清洗'],
     stardust: 11,
     archived: false,
     startDate: '2026-05-15',
@@ -257,7 +246,7 @@ export const goals: Goal[] = [
       weekCheckIns: [false, false, false, false, false, false, false]
     }
   },
-  // 短期冲刺：行动清单 + 截止 D-day（不设里程碑）
+  // 短期冲刺：行动清单 + 截止 D-day（不设 KR/里程碑）
   {
     id: 'g3',
     title: '报告冲刺',
@@ -268,7 +257,11 @@ export const goals: Goal[] = [
     streakDays: 9,
     dueDays: 14,
     startDate: '2026-07-14',
-    currentActions: ['收集数据来源', '写初稿', '内部评审'],
+    actions: [
+      { title: '收集数据来源', done: true },
+      { title: '写初稿', done: true },
+      { title: '内部评审', done: false }
+    ],
     stardust: 5,
     badges: ['冲刺按时完成'],
     endDate: '2026-07-28',
@@ -292,7 +285,10 @@ export const goals: Goal[] = [
     streakDays: 5,
     dueDays: 14,
     startDate: '2026-07-14',
-    currentActions: ['背 20 个单词', '复习昨日错词'],
+    actions: [
+      { title: '背 20 个单词', done: true },
+      { title: '复习昨日错词', done: false }
+    ],
     endDate: '2026-07-28',
     aiAssessment: '每天约 15 分钟，14 天连续打卡可行 · 风险低',
     todayTask: {
@@ -313,7 +309,11 @@ export const goals: Goal[] = [
     nextAction: '今晚读前 3 章',
     dueDays: 14,
     startDate: '2026-07-14',
-    currentActions: ['读完前 3 章', '做读书笔记', '排定剩余章节计划'],
+    actions: [
+      { title: '读完前 3 章', done: false },
+      { title: '做读书笔记', done: false },
+      { title: '排定剩余章节计划', done: false }
+    ],
     endDate: '2026-07-28',
     aiAssessment: '前两周进度偏慢，需每天投入约 45 分钟才能按期读完 · 建议加锁',
     todayTask: {

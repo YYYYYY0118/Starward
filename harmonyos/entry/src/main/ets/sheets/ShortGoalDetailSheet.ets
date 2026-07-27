@@ -1,6 +1,6 @@
 // 短期目标详情 Sheet（底部上拉弹窗）。由 BoardPage 配合 BottomSheet 使用，
 // 自身负责 70% 高度、顶部圆角与上滑过渡；关闭通过 @Link show 反写。
-import { Goal } from '../models';
+import { Goal, ActionItem } from '../models';
 import { themeTokens, uiTokens } from '../theme';
 import { ACCENT_WARN, SUCCESS_GREEN, SUCCESS_BG } from '../utils/goalLogic';
 
@@ -55,18 +55,18 @@ export struct ShortGoalDetailSheet {
               .fontSize(12)
               .fontColor(themeTokens(this.theme).textTertiary)
               .alignSelf(ItemAlign.Start)
-            ForEach(this.goal.currentActions ?? [], (a: string) => {
+            ForEach(this.goal.actions ?? [], (a: ActionItem) => {
               Row({ space: 8 }) {
-                Text('·')
-                  .fontSize(20)
-                  .fontColor(themeTokens(this.theme).textSecondary)
-                Text(a)
+                Text(a.done ? '✓' : '○')
+                  .fontSize(16)
+                  .fontColor(a.done ? SUCCESS_GREEN : themeTokens(this.theme).textTertiary)
+                Text(a.title)
                   .fontSize(14)
-                  .fontColor(themeTokens(this.theme).textPrimary)
+                  .fontColor(a.done ? themeTokens(this.theme).textSecondary : themeTokens(this.theme).textPrimary)
                   .layoutWeight(1)
               }
               .width('100%')
-            }, (a: string, i: number) => a + i)
+            }, (a: ActionItem, i: number) => 'act_' + i.toString() + '_' + a.title)
           }
           .width('100%')
           .alignItems(HorizontalAlign.Start)

@@ -24,3 +24,4 @@ starward.db
 *.db.bak*
 backend/.venv/
 backend/.env
+teaching/
