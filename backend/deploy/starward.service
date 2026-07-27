@@ -1,0 +1,22 @@
+# systemd 服务：Starward 后端（uvicorn 托管，开机自启 + 崩溃自动拉起）
+# 安装位置：/etc/systemd/system/starward.service
+[Unit]
+Description=Starward FastAPI backend (uvicorn)
+After=network.target
+
+[Service]
+Type=simple
+User=starward
+Group=starward
+WorkingDirectory=/opt/starward/backend
+Environment=PATH=/opt/starward/venv/bin
+# .env 由 pydantic-settings 从 WorkingDirectory 读取，无需在此注入密钥
+ExecStart=/opt/starward/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1
+Restart=always
+RestartSec=3
+# 安全加固
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
