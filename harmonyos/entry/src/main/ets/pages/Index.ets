@@ -184,11 +184,24 @@ struct Index {
   }
 
   // 周报 F9：每周一首次进入 → 取最新周报，本周已有则不弹；否则周一当天 POST 生成并弹卡片。
-  // 防重复依赖后端同周 upsert（本周已有周报即视为已弹），不碰本地 preferences 异步状态。
+  // 前端两层短路（方案 A）：①非周一直接 return 不发请求；②本周已弹过（本地 preferences 标志
+  // weeklyReportWeekKey=本周一ISO）也短路。后端同周 upsert 仍兜底跨设备/重装去重。
   // 判定逻辑抽到 weeklyReportLogic.shouldPopupWeeklyReport（纯函数，便于单测），本方法只保留副作用。
   private async maybeShowWeeklyReport(): Promise<void> {
     if (this.showWeeklySheet) {
       return; // 已弹出则不重复生成
+    }
+    const pref: preferences.Preferences = await preferences.getPreferences(getContext(this), 'starward');
+    // 测试钩子（forceMonday）保持原行为：不短路，由 shouldPopupWeeklyReport 的 forceShow 控制
+    if (!this.forceMonday) {
+      // 第一层：非周一直接短路，不发任何网络请求
+      if (new Date().getDay() !== 1) {
+        return;
+      }
+      // 第二层：本周已弹过（本地标志）短路，避免重复 GET
+      if ((pref.getSync('weeklyReportWeekKey', '') as string) === mondayOfThisWeekIso()) {
+        return;
+      }
     }
     try {
       const existing: WeeklyReport | null = await goalRepository.fetchWeeklyReport();
@@ -206,6 +219,11 @@ struct Index {
       if (wr !== null) {
         this.weeklyReport = wr;
         this.showWeeklySheet = true;
+        // 写本地标志：本周已弹过（仅生产模式；forceMonday 测试钩子不写，避免污染真实周一判定）
+        if (!this.forceMonday) {
+          pref.putSync('weeklyReportWeekKey', mondayOfThisWeekIso());
+          pref.flushSync();
+        }
       }
     } catch (_e) {
       // 周报为增强信息，失败不影响主流程
