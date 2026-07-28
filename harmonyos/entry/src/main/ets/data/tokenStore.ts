@@ -37,7 +37,7 @@ export async function setToken(token: string): Promise<void> {
   const attr: asset.AssetMap = new Map();
   attr.set(asset.Tag.ALIAS, TOKEN_ALIAS);
   attr.set(asset.Tag.SECRET, secret);
-  attr.set(asset.Tag.SYNC_TYPE, asset.SyncType.NOT_NEED_CLOUD);
+  attr.set(asset.Tag.SYNC_TYPE, asset.SyncType.NEVER);
   try {
     await asset.add(attr);
   } catch (e) {
