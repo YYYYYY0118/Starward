@@ -8,6 +8,7 @@
 - Witness   见证人
 - ChatLog   对话消息日志（文本/草案/分支）
 - Checkin   打卡历史（连续之光/星尘累计）
+- ProgressRecord 日进度记录（Task #98；日检视卡片滑块落库，按 goal/kr/m/date 量化）
 - WeeklyReport 周报（F2 每周深检视；突破 A1 契约，LLM 产出可直接落库）
 
 JSON 字段统一用 SQLAlchemy.JSON，兼容 sqlite 与 postgresql。
@@ -146,6 +147,34 @@ class Checkin(Base):
     check_date: Mapped[date] = mapped_column(Date, default=date.today)
     status: Mapped[str] = mapped_column(String(16), default="none")  # none|done|partial|skipped
     note: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+
+class ProgressRecord(Base):
+    """日进度记录（Task #98）：日检视卡片滑块写入的细粒度进度。
+
+    - upsert 键：(user_id, goal_id, kr_index, milestone_index, date)。同日重复写入
+      （用户改了滑块）覆盖 progress/note，不堆多行；不同日期自然累积成历史曲线。
+    - kr_index / milestone_index 可空：用户只评「目标级」进度时两者皆 None；
+      选了 KR 未选具体里程碑 m 时 milestone_index 为 None（KR 级进度）。
+    - 与 Checkin（打卡状态 done/partial/skipped）互补：Checkin 是「是否做了」，
+      ProgressRecord 是「做到百分之几」，前者不量化、后者量化，二者不互斥。
+    """
+
+    __tablename__ = "progress_records"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    goal_id: Mapped[int | None] = mapped_column(
+        ForeignKey("goals.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    kr_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    milestone_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    progress: Mapped[int] = mapped_column(Integer, default=0)  # 0-100
+    note: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    date: Mapped[date] = mapped_column(Date, default=date.today, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
 
 
 class WeeklyReport(Base):

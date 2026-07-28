@@ -3,16 +3,18 @@
 对齐前端 GoalRepository.goals 的数据形态；HttpGoalRepository 未来按此接口对接，页面零改。
 长目标用 krs（KR+关键步骤），短目标用 actions（行动清单），均为 JSON 列，无需关系预加载。
 """
-from typing import List
+from datetime import date as _date
+from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
 from app.core.db import get_db
-from app.models import Checkin, Goal, User
+from app.models import Checkin, Goal, ProgressRecord, User
 from app.schemas.goal import CheckinRequest, GoalCreate, GoalSchema, GoalUpdate
+from app.schemas.progress import ProgressRecordOut, ProgressWriteRequest
 from app.capabilities.extract_goal import _default_dates
 
 router = APIRouter(prefix="/goals", tags=["goals"])
@@ -150,3 +152,131 @@ async def checkin_goal(
     await db.commit()
     await db.refresh(goal)
     return goal
+
+
+def _progress_response(rec: ProgressRecord) -> ProgressRecordOut:
+    """ProgressRecord ORM → 响应模型（POST/GET 共用，消重复）。"""
+    return ProgressRecordOut(
+        id=rec.id,
+        goal_id=rec.goal_id,
+        kr_index=rec.kr_index,
+        milestone_index=rec.milestone_index,
+        progress=rec.progress,
+        note=rec.note,
+        date=rec.date.isoformat(),
+        created_at=rec.created_at.isoformat() if rec.created_at else "",
+    )
+
+
+def _parse_progress_date(raw: Optional[str], label: str = "date") -> _date:
+    """解析可选日期字符串；缺省取今天，格式错误抛 400。"""
+    if not raw:
+        return _date.today()
+    try:
+        return _date.fromisoformat(raw)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{label} 格式应为 YYYY-MM-DD",
+        )
+
+
+def _progress_upsert_conds(
+    user_id: int,
+    goal_id: int,
+    kr_index: Optional[int],
+    milestone_index: Optional[int],
+    rec_date: _date,
+):
+    """upsert 唯一键条件：同日同 (user, goal, kr, m) 一条；None 用 IS NULL 匹配。"""
+    return [
+        ProgressRecord.user_id == user_id,
+        ProgressRecord.goal_id == goal_id,
+        ProgressRecord.date == rec_date,
+        (
+            ProgressRecord.kr_index == kr_index
+            if kr_index is not None
+            else ProgressRecord.kr_index.is_(None)
+        ),
+        (
+            ProgressRecord.milestone_index == milestone_index
+            if milestone_index is not None
+            else ProgressRecord.milestone_index.is_(None)
+        ),
+    ]
+
+
+@router.post("/{goal_id}/progress", response_model=ProgressRecordOut, status_code=status.HTTP_201_CREATED)
+async def record_progress(
+    goal_id: int,
+    payload: ProgressWriteRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """记录/更新一条日进度（日检视卡片滑块落库，Task #98）。
+
+    upsert 键：(user_id, goal_id, kr_index, milestone_index, date) —— 同日重复写入覆盖
+    progress/note，不堆多行；不同日期自然累积。kr_index/milestone_index 可空（目标级进度）。
+    """
+    goal = await _get_owned_goal(goal_id, current_user, db)
+    # 索引非负校验（None = 目标级，合法）
+    for name, val in (("kr_index", payload.kr_index), ("milestone_index", payload.milestone_index)):
+        if val is not None and val < 0:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"{name} 不能为负")
+
+    rec_date = _parse_progress_date(payload.date)
+    conds = _progress_upsert_conds(
+        current_user.id, goal.id, payload.kr_index, payload.milestone_index, rec_date
+    )
+    existing = (
+        await db.execute(select(ProgressRecord).where(*conds))
+    ).scalars().first()
+
+    if existing:
+        existing.progress = payload.progress
+        existing.note = payload.note
+        rec = existing
+    else:
+        rec = ProgressRecord(
+            user_id=current_user.id,
+            goal_id=goal.id,
+            kr_index=payload.kr_index,
+            milestone_index=payload.milestone_index,
+            progress=payload.progress,
+            note=payload.note,
+            date=rec_date,
+        )
+        db.add(rec)
+    await db.commit()
+    await db.refresh(rec)
+    return _progress_response(rec)
+
+
+@router.get("/{goal_id}/progress", response_model=List[ProgressRecordOut])
+async def list_progress(
+    goal_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    date_from: Optional[str] = Query(default=None, alias="dateFrom"),
+    date_to: Optional[str] = Query(default=None, alias="dateTo"),
+):
+    """某目标的日进度历史（供前端连续之光 / 历史回看，Task #98）。
+
+    可按 date_from / date_to（YYYY-MM-DD，闭区间）过滤；默认返回全部，按日期倒序。
+    """
+    goal = await _get_owned_goal(goal_id, current_user, db)
+    stmt = select(ProgressRecord).where(
+        ProgressRecord.goal_id == goal.id,
+        ProgressRecord.user_id == current_user.id,
+    )
+    if date_from:
+        stmt = stmt.where(ProgressRecord.date >= _parse_progress_date(date_from, "date_from"))
+    if date_to:
+        stmt = stmt.where(ProgressRecord.date <= _parse_progress_date(date_to, "date_to"))
+    stmt = stmt.order_by(
+        ProgressRecord.date.desc(),
+        ProgressRecord.kr_index,
+        ProgressRecord.milestone_index,
+    )
+    rows = (await db.execute(stmt)).scalars().all()
+    return [_progress_response(r) for r in rows]
