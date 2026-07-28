@@ -17,6 +17,7 @@ import os
 import threading
 import time
 import copy
+from collections import deque
 import uuid
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
@@ -38,6 +39,84 @@ _USAGE_CTX: ContextVar[Optional[Dict]] = ContextVar("goalkeeper_last_usage", def
 _LOGS_DIR = Path(__file__).resolve().parents[3] / "logs"
 _JSONL_PATH = _LOGS_DIR / "traces.jsonl"
 _write_lock = threading.Lock()
+
+# ---------------------------------------------------------------------------
+# 轻量 metrics：度量 record 阻塞事件循环的成本（零依赖，线程安全）
+# ---------------------------------------------------------------------------
+# record 在 ``async with span`` 的 ``__aexit__`` 里被「同步」调用，其耗时即
+# 事件循环线程被阻塞的时长。观测它即可用数据回答「要不要改造为异步线程池」，
+# 而非凭感觉优化。压测后调用 ``get_record_metrics()`` 读数。
+class _RecordMetrics:
+    """record 耗时的滑动窗口直方图（最近 N 个样本，nearest-rank 分位）。"""
+
+    def __init__(self, max_samples: int = 2000) -> None:
+        self._lock = threading.Lock()
+        self._count = 0
+        self._total = 0.0
+        self._max = 0.0
+        self._samples: deque = deque(maxlen=max_samples)
+
+    def observe(self, seconds: float) -> None:
+        with self._lock:
+            self._count += 1
+            self._total += seconds
+            if seconds > self._max:
+                self._max = seconds
+            self._samples.append(seconds)
+
+    def snapshot(self) -> Dict[str, float]:
+        with self._lock:
+            if self._count == 0:
+                return {"count": 0, "mean_s": 0.0, "p50_s": 0.0,
+                        "p95_s": 0.0, "p99_s": 0.0, "max_s": 0.0}
+            s = sorted(self._samples)
+            n = len(s)
+
+            def pct(p: int) -> float:
+                k = max(1, (p * n + 99) // 100)  # nearest-rank 向上取整
+                return s[min(k, n) - 1]
+
+            return {
+                "count": self._count,
+                "mean_s": self._total / self._count,
+                "p50_s": pct(50),
+                "p95_s": pct(95),
+                "p99_s": pct(99),
+                "max_s": self._max,
+            }
+
+
+_RECORD_METRICS = _RecordMetrics()
+
+
+def get_record_metrics() -> Dict[str, float]:
+    """返回 record 耗时快照（单位：秒）。
+
+    压测后读取即可判断阻塞成本，例如：
+
+        >>> get_record_metrics()
+        {'count': 1234, 'mean_s': 0.00021, 'p50_s': 0.00018,
+         'p95_s': 0.00041, 'p99_s': 0.00088, 'max_s': 0.0021}
+
+    判读与「是否改造 record」的运维标准
+    ------------------------------------
+    record 在 ``async with span`` 的 ``__aexit__`` 里**同步**执行，其耗时即事件循环
+    线程被阻塞的时长。用 p99 占单次请求耗时（通常数百 ms）的比例决定要不要改：
+
+    * 占比 < 1%  → 暂不改。当前 Jsonl 后端的同步写盘占比极小，改造属于过早优化。
+    * 占比 1%~5% → 持续观察：保留本 metrics，过一阵再读一次确认趋势。
+    * 占比 >= 5% → 值得改造。优先「方案 B：专用 asyncio.Queue + 单消费者」
+                  （record 仅 ``await queue.put(span)`` 亚微秒、严格 FIFO、独立资源，
+                  且与 memory_agent 的生产者-消费者同构），而非线程池方案
+                  （会挤占 uvicorn 全局池、弱 FIFO）。
+    * 切到 Langfuse 后端（设了 ``LANGFUSE_*`` 环境变量）→ 立即考虑方案 B：
+                  LangfuseTracer.record 是同步 HTTP 请求（几十~几百 ms），
+                  会冻结整个事件循环，收益为数量级。
+
+    压测脚本见 backend/bench_tracing_record.py（零依赖，跑
+    ``python bench_tracing_record.py -n 5000 -c 16`` 即可，支持 serial/concurrent 两种模式）。
+    """
+    return _RECORD_METRICS.snapshot()
 
 # 脱敏配置（环境变量可关 / 调长度）
 _REDACT_ENABLED = os.getenv("TRACE_REDACT", "1") != "0"
@@ -91,6 +170,7 @@ class JsonlTracer(Tracer):
         self.path = path
 
     def record(self, span: Span) -> None:
+        _t0 = time.monotonic()
         try:
             redact(span)
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -100,6 +180,8 @@ class JsonlTracer(Tracer):
                     f.write(line + "\n")
         except Exception:  # 观测失败绝不影响主流程
             logger.exception("failed to write trace span")
+        finally:
+            _RECORD_METRICS.observe(time.monotonic() - _t0)
 
 
 class LangfuseTracer(Tracer):
@@ -120,6 +202,7 @@ class LangfuseTracer(Tracer):
         )
 
     def record(self, span: Span) -> None:
+        _t0 = time.monotonic()
         try:
             redact(span)
             self.client.generation(
@@ -140,6 +223,8 @@ class LangfuseTracer(Tracer):
             )
         except Exception:  # 观测失败绝不影响主流程
             logger.exception("failed to send trace to langfuse")
+        finally:
+            _RECORD_METRICS.observe(time.monotonic() - _t0)
 
 
 def redact(span: Span) -> None:
