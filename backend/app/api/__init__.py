@@ -14,6 +14,9 @@ api_router.include_router(alerts.router)
 api_router.include_router(badges.router)
 api_router.include_router(reminder.router)
 
+# 用户数据管理端点（清空会话/目标）：生产也需开放，独立于 dev-only 路由
+api_router.include_router(dev.user_data_router)
+
 # 开发辅助路由：仅非生产环境挂载（/api/dev/seed 会写入 demo 数据）
 if settings.ENVIRONMENT != "production":
     api_router.include_router(dev.router)

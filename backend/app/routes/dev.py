@@ -1,6 +1,10 @@
 """开发期端点（P0.5 起）：种子数据 + LLM provider 诊断。
 
 属开发辅助，受 api/__init__.py 的 ENVIRONMENT 开关控制（生产环境不挂载）。
+
+注意：用户数据管理端点（清空会话/目标 ``/clear``）已拆分到本模块的
+``user_data_router``，由 api/__init__.py **无条件挂载**——前端「清空会话与目标」
+按钮在生产环境同样需要可用，且只删除当前登录用户自身数据，风险可控。
 """
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
@@ -27,6 +31,9 @@ from app.services.llm import get_provider
 
 router = APIRouter(prefix="/dev", tags=["dev"])
 
+# 用户数据管理路由：生产环境也挂载（与 dev.router 解耦，避免误随 dev 开关关闭）
+user_data_router = APIRouter(prefix="/dev", tags=["user-data"])
+
 
 @router.post("/seed")
 async def seed(
@@ -49,16 +56,17 @@ class ClearRequest(BaseModel):
     scope: str = "conversations_goals_memories"
 
 
-@router.post("/clear")
+@user_data_router.post("/clear")
 async def clear_data(
     body: ClearRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """开发/测试辅助：清空当前用户的会话与目标等数据（生产环境不挂载）。
+    """用户数据管理：清空当前登录用户的会话与目标等数据。
 
-    显式按 user_id（或 goal_id 子查询）删除，不依赖 SQLite 外键级联，
-    确保所有相关行都被清掉。测试验证「对话即建目标」等流程时一键重置。
+    生产环境也开放（前端「清空会话与目标」按钮依赖），仅删除当前用户自身数据，
+    且需 JWT 鉴权 + 二次确认，风险可控。显式按 user_id（或 goal_id 子查询）删除，
+    不依赖 SQLite 外键级联，确保所有相关行都被清掉。
     """
     # 目标 ids（milestones 只挂 goal_id，无 user_id，需按 goal 删）
     goal_ids = (

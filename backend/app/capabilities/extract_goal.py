@@ -277,10 +277,11 @@ def _default_dates(goal: GoalCreate) -> None:
         goal.start_date = norm if norm else today.isoformat()
         # 兜底：start 若被模型误填为「今天之前的近期日期」（常见幻觉：把相对时长弄混、
         # 把「今天」算成附近日期），归正为今天，避免目标从过去开始导致防偏离进度异常。
-        # 明确过去起点（>7 天）保留，不误伤「从上周开始」等合法场景。
+        # 仅校正 <7 天的近期幻觉（如把「今天/现在」算成 3-4 天前）；
+        # 明确过去起点（≥7 天，如「从上周开始」）保留，不误伤合法场景。
         try:
             sd = date.fromisoformat(str(goal.start_date)[:10])
-            if sd < today and (today - sd).days <= 7:
+            if sd < today and (today - sd).days < 7:
                 goal.start_date = today.isoformat()
         except (ValueError, TypeError):
             pass

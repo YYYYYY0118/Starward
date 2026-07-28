@@ -13,6 +13,7 @@ from app.api.deps import get_current_user
 from app.core.db import get_db
 from app.models import Checkin, Goal, User
 from app.schemas.goal import CheckinRequest, GoalCreate, GoalSchema, GoalUpdate
+from app.capabilities.extract_goal import _default_dates
 
 router = APIRouter(prefix="/goals", tags=["goals"])
 
@@ -51,6 +52,10 @@ async def create_goal(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    # 兜底：抽取链路（extract_goal）已做时间/北极星默认，但直接 POST /api/goals
+    # （如前端草稿含未归一化时间）也应自洽——复用同一套 _default_dates，
+    # 保证长目标 start/end 永不缺失、相对时间被确定性转绝对 ISO。
+    _default_dates(payload)
     goal = Goal(
         user_id=current_user.id,
         title=payload.title,

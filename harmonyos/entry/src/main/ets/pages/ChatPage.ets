@@ -416,6 +416,12 @@ export struct ChatPage {
           pump();
         })
         .catch((_err: BusinessError) => {
+          // 用户主动松手会触发 audioCapturer.stop()，在途的 read() 随之 reject；
+          // 此时 isVoiceRecording 已被 setVoiceIdle 同步置 false，属预期停止而非采集失败，
+          // 故仅当仍在录音(isVoiceRecording 仍为 true)时才视为真实采集异常。
+          if (!this.isVoiceRecording) {
+            return;
+          }
           this.stopVoiceInput(false);
           promptAction.showToast({ message: '录音采集失败' });
         });
@@ -450,6 +456,8 @@ export struct ChatPage {
         this.voiceInputBuffer = '';
         this.voiceBaseText = this.input.trim();
         this.isVoiceRecording = true;
+        // 「正在聆听，松手转写」改为顶部消息提示（输入框位置只留声波形条，见下方录音态 UI）
+        promptAction.showToast({ message: '正在聆听，松手转写' });
         this.collapseKeyboard();
         const audioInfo: speechRecognizer.AudioInfo = {
           audioType: 'pcm',
@@ -958,24 +966,19 @@ export struct ChatPage {
       Column({ space: 12 }) {
         ForEach(this.messages, (m: ChatMessage, idx: number) => {
               if (idx === this.lastAiIndex()) {
-                if (this.showSkeleton) {
-                  // 确认要出卡：骨架屏（仿确认卡结构 + shimmer）在上方；
-                  // 最后那条 AI 文本（可能是追问）照常显示——不隐藏，由真实卡片自然取代
-                  Column() {
-                    this.goalSkeleton()
-                    this.renderMsg(m)
-                  }
-                } else if (this.isGoalGenerating) {
-                  // 判断等待期（已发消息、尚未确认出卡）：仅三点跳动，不渲染骨架屏——
-                  // 避免闲聊/澄清时骨架屏一闪而过又消失
+                // 三点 loading 置【气泡上方】：等待首响应 / 流式中 / 判断期全程同一套 genTimer
+                // 动画不闪断；showSkeleton（确认出卡）时不再单独显示三点，由下方骨架屏承载。
+                if (this.isGoalGenerating && !this.showSkeleton) {
                   Row() {
                     this.loadingDots()
                   }
                   .alignSelf(ItemAlign.Start)
-                  .padding({ left: 16, top: 4, bottom: 2 })
-                  this.renderMsg(m)
-                } else {
-                  this.renderMsg(m)
+                  .padding({ left: 16, top: 2, bottom: 4 })
+                }
+                this.renderMsg(m)
+                if (this.showSkeleton) {
+                  // 确认要出卡：卡片预览骨架屏（内含三点）置回复下方——卡片本就插入对话末尾
+                  this.goalSkeleton()
                 }
               } else {
                 this.renderMsg(m)
@@ -1109,16 +1112,15 @@ export struct ChatPage {
                 }
               })
               if (this.isVoiceRecording) {
+                // 录音态：输入框位置只展示水平居中的声波形条（极光渐变）；
+                // 「正在聆听，松手转写」已改为顶部消息提示（startVoiceInput 内的 showToast）。
                 Row() {
                   VoiceWave()
-                  Text('正在聆听…松手结束并转写')
-                    .fontSize(13)
-                    .fontColor(themeTokens(this.theme).textSecondary)
-                    .margin({ left: 10 })
                 }
                 .layoutWeight(1)
                 .height(32)
                 .alignItems(VerticalAlign.Center)
+                .justifyContent(FlexAlign.Center)
               } else {
                 TextInput({ placeholder: this.hasGoals() ? '说点什么，或丢个新想法进来…' : '说出你的第一个目标…', text: this.input, controller: this.inputController })
                   .id('chatInput')
@@ -1315,11 +1317,10 @@ export struct ChatPage {
         const delta: Record<string, Object> = choices[0].delta as Record<string, Object>;
         const text: string = (delta.content as string) ?? '';
         if (text.length === 0) return;
-        // 首响应到达：三点 loading 交棒给文字（首 token 前已由 startGoalLoading 显示三点），
-        // 避免三点与文字长时间并存；判断期由 maybeRunCapabilities 再次点亮三点。
-        if (this.isGoalGenerating) {
-          this.stopGoalLoading();
-        }
+        // 首个 token 到达：不在此停 loading。保留 isGoalGenerating 连续状态，
+        // 使「判断期三点」与「首 token 前三点」共用同一套 genTimer（视觉不闪断）。
+        // 流式进行中三点由渲染条件（streamingText 非空）临时隐藏，文字即「活内容」，
+        // 不必强行停掉再重启。
         // 直接累积到 @State 简单字段 streamingText，dataReceive 回调里改简单类型 @State 能实时驱动 UI 逐字刷新。
         // 不能改写 messages 数组元素——数组元素替换式更新在 dataReceive 异步回调里不触发 ForEach 重渲染。
         this.streamingText += text;
@@ -1369,6 +1370,8 @@ export struct ChatPage {
         this.streamingText = '';
         this.retryUserText = userText;
         this.retryId = aiId;
+        // 连续 loading 下必须显式收尾，否则 isGoalGenerating 卡 true→三点+禁言不消失
+        this.stopGoalLoading();
       } else if (attempt === 0) {
         // 未收到任何数据 → 会话过期，触发重登流程（清 token + 回入口页），不再静默游客降级
         onSessionExpired();
@@ -1392,6 +1395,8 @@ export struct ChatPage {
         }
         this.streamingId = '';
         this.streamingText = '';
+        // 终态错误（已重试仍失败）：连续 loading 下显式收尾，避免三点+禁言卡死
+        this.stopGoalLoading();
       }
     });
   }
@@ -1522,6 +1527,8 @@ export struct ChatPage {
     const content: string = history[lastUserIdx].content;
     // 轻量门控：高置信闲聊直接跳过能力聚合（不调 LLM、不亮三点、不进硬门判定）
     if (this.isClearlySmallTalk(content)) {
+      // 闲聊不进判断期：停掉 dispatch 启动的连续 loading（此时尚无文字、也无卡，直接收尾）
+      this.stopGoalLoading();
       return;
     }
     const prior: ChatHistoryItem[] = history.slice(0, lastUserIdx);
@@ -1593,6 +1600,11 @@ export struct ChatPage {
   private startGoalLoading(): void {
     // 仅负责：顶部三点跳动 + 输入区禁言（覆盖 LLM 判断要素充分性的等待期，防多卡）。
     // 骨架屏由 confirmGoalSkeleton() 在「确认出卡」时才启动，避免每次 AI 回复都闪一下又消失。
+    // 幂等：dispatch 已启动时（isGoalGenerating 已 true），直接沿用同一套 genTimer，
+    // 不 clearInterval 重启——否则判断期的三点会「闪断重来」，与首 token 前不是同一组。
+    if (this.isGoalGenerating) {
+      return;
+    }
     this.isGoalGenerating = true;
     this.genPhase = 0;
     if (this.genTimer !== -1) {
@@ -1959,7 +1971,10 @@ struct VoiceWave {
   private static readonly PHASE_OFFSET: number = 0.6;   // 相邻竖条相位差，形成波浪错落
   private static readonly PHASE_STEP: number = 0.45;    // 每帧相位步进
   private static readonly TICK_MS: number = 130;        // 律动刷新间隔(ms)，需与下方 .animation 时长一致
-  private static readonly WAVE_OPACITY: number = 0.85;  // 波形色透明度
+  private static readonly WAVE_OPACITY: number = 0.9;   // 波形色透明度
+  private static readonly AURORA_TOP: number = 0x4BE1C0;  // 极光·青（波形顶）
+  private static readonly AURORA_MID: number = 0x5B8DEF;  // 极光·蓝（波形中）
+  private static readonly AURORA_BOT: number = 0xB15BE8;  // 极光·紫（波形底）
 
   @State phase: number = 0;       // 动画相位：setInterval 递增，驱动各竖条高度律动
   private timer: number = -1;     // 律动定时器句柄，aboutToDisappear 中清理避免泄漏
@@ -1972,7 +1987,14 @@ struct VoiceWave {
           .width(VoiceWave.BAR_WIDTH)
           .height(VoiceWave.BAR_BASE_H + VoiceWave.BAR_AMP_H * Math.abs(Math.sin(this.phase + i * VoiceWave.PHASE_OFFSET)))
           .borderRadius(VoiceWave.BAR_RADIUS)
-          .backgroundColor(uiTokens.dangerColor)
+          .linearGradient({
+            angle: 270,
+            colors: [
+              [VoiceWave.AURORA_TOP, 0.0],
+              [VoiceWave.AURORA_MID, 0.5],
+              [VoiceWave.AURORA_BOT, 1.0],
+            ]
+          })
           .opacity(VoiceWave.WAVE_OPACITY)
           .animation({ duration: VoiceWave.TICK_MS, curve: Curve.EaseInOut })
       }, (i: number) => i.toString())

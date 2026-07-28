@@ -88,6 +88,48 @@ def normalize_deadline(expr: str | None, base_date: date | None = None) -> str |
             days_ahead = 7  # 本周X 已过（就是今天）→ 顺延一周，避免回退到过去
         return (date.today() + timedelta(days=days_ahead)).isoformat()
 
+    # 2.75) 年 + 数字月 + 底/末：明年3月底 → 次年3月最后一天（须先于 2.8，避免被「3月底」误吞年份）
+    ym = re.search(r"(今|本|明|后)?\s*年\s*(\d{1,2})\s*月\s*[底末]", s)
+    if ym:
+        mod = ym.group(1) or "今"
+        y = base.year
+        if mod == "明":
+            y += 1
+        elif mod == "后":
+            y += 2
+        mo = int(ym.group(2))
+        if 1 <= mo <= 12:
+            return _clamp(y, mo, 31)
+
+    # 2.8) 数字月 + 底/末：10月底 → 当年 10 月最后一天（须先于 2.85 规则，避免被「月」前缀误吞）
+    dm = re.search(r"(\d{1,2})\s*月\s*[底末]", s)
+    if dm:
+        mo = int(dm.group(1))
+        if 1 <= mo <= 12:
+            return _clamp(base.year, mo, 31)
+
+    # 2.85) 本/下/次 月 + 底/末（前缀可省略，省略即当月）：下个月底 → 下个月最后一天；月底 → 当月最后一天
+    # 须置于「下个月」(#10) 之前，否则「下个月底」会被当成「下个月同日」截走。
+    me = re.search(r"(本|这个|这|下|次)?\s*个?\s*月\s*[底末]", s)
+    if me:
+        mod = me.group(1) or ""
+        y, m = base.year, base.month
+        if mod in ("下", "次"):
+            y2, m2 = (y, m + 1) if m < 12 else (y + 1, 1)
+            return _clamp(y2, m2, 31)
+        return _clamp(y, m, 31)  # 本/这个/这/空 → 当月最后一天
+
+    # 2.9) 年尾：年底/年末/年底前/明年底/后年底 → 该年 12-31（须先于「明年」#9 规则）
+    ym = re.search(r"(今|本|明|后)?\s*年\s*(底|末)", s)
+    if ym:
+        mod = ym.group(1) or "今"
+        y = base.year
+        if mod == "明":
+            y += 1
+        elif mod == "后":
+            y += 2
+        return _clamp(y, 12, 31)
+
     # 3) 相对：N 年
     m = re.search(r"(\d+(?:\.\d+)?)\s*年", s)
     if m:
