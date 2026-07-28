@@ -3,6 +3,8 @@
 P0.5：挂载 /api 完整数据路由（鉴权 + 看板 + goals/park/alerts/badges/reminder + dev），
 保留 /health 与 /db-check。
 """
+import asyncio
+import contextlib
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -10,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
 from app.api import api_router
+from app.api.deps import _revoked_token_purge_loop
 from app.core.config import settings
 from app.core.db import engine, init_db
 from app.agents.memory_agent import get_memory_agent
@@ -27,8 +30,13 @@ async def lifespan(app: FastAPI):
     await warmup_providers()
     # 启动 Memory Agent 消费者：进程内队列后台消费记忆沉淀任务，不阻塞主请求
     get_memory_agent().start_consumer()
+    # Q7：后台周期清理已过期吊销 token，避免 revoked_tokens 表无限增长
+    purge_task = asyncio.create_task(_revoked_token_purge_loop())
     yield
-    # 关闭时停止消费者，避免悬挂后台任务
+    # 关闭时停止清理循环，避免悬挂后台任务
+    purge_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await purge_task
     await get_memory_agent().stop_consumer()
 
 
