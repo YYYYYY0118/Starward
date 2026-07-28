@@ -20,8 +20,8 @@ from typing import Dict, List, Optional
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import case, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.deps import get_current_user
 from app.core.config import settings
@@ -175,21 +175,30 @@ async def _query_memory_data(db: AsyncSession, user_id: int):
     与拼装逻辑分离，便于单测与后续扩展（如加索引、换召回策略）。
     """
     # 1) Goal：活跃未归档，long 优先、health 红→黄→绿，≤5 条。
-    goal_rows = (
+    #    LIMIT 下推：排序+截断都在 SQL 层完成（精确镜像原 Python 排序），避免按用户全量拉取。
+    type_rank = case((Goal.type == "long", 0), else_=1)
+    health_rank = case((Goal.health == "red", 0), (Goal.health == "yellow", 1),
+                       (Goal.health == "green", 2), else_=3)
+    goals = (
         await db.execute(
             select(Goal)
             .where(Goal.user_id == user_id, Goal.archived.is_(False))
+            .order_by(type_rank, health_rank)
+            .limit(5)
         )
     ).scalars().all()
-    health_rank = {"red": 0, "yellow": 1, "green": 2}
-    goals = sorted(
-        goal_rows,
-        key=lambda g: (0 if g.type == "long" else 1, health_rank.get(g.health, 3)),
-    )[:5]
 
-    # 2) Alert：当前活跃告警，红→黄→绿，≤3 条。
-    alert_rows = (await db.execute(select(Alert).where(Alert.user_id == user_id))).scalars().all()
-    alerts = sorted(alert_rows, key=lambda a: health_rank.get(a.level, 3))[:3]
+    # 2) Alert：当前活跃告警，红→黄→绿，≤3 条（同样 LIMIT 下推）。
+    level_rank = case((Alert.level == "red", 0), (Alert.level == "yellow", 1),
+                      (Alert.level == "green", 2), else_=3)
+    alerts = (
+        await db.execute(
+            select(Alert)
+            .where(Alert.user_id == user_id)
+            .order_by(level_rank)
+            .limit(3)
+        )
+    ).scalars().all()
 
     # 3) WeeklyReport：最新一份且距今 ≤2 周。
     rep = await _latest_weekly_report(db, user_id)
@@ -246,6 +255,21 @@ async def _build_user_memory_block(db: AsyncSession, user_id: int) -> str:
                 kept.append(cut)
             break
     return "\n".join(kept)
+
+
+async def _recall_memory_block(db: AsyncSession, user_id: int) -> str:
+    """L3 记忆召回的并发安全包装：用请求会话同引擎的只读会话执行，便于与 L2 摘要并行而不共享会话。
+
+    - 绑定 ``db.bind``（请求会话同引擎）：既与请求 ``db`` 各持一条连接、避免 SQLAlchemy async
+      会话不可并发共享的坑，又能命中测试覆盖的 db_engine（用全局 SessionLocal 会查错库）。
+    - 异常降级为空串（记忆缺失不阻断主对话流），调用方据此决定是否拼 header。
+    """
+    try:
+        async with async_sessionmaker(bind=db.bind)() as mem_db:
+            return await _build_user_memory_block(mem_db, user_id)
+    except Exception:
+        logger.warning("memory recall failed, fall back to empty", exc_info=True)
+        return ""
 
 
 _HEALTH_CN = {"red": "红", "yellow": "黄", "green": "绿"}
@@ -755,15 +779,6 @@ async def chat(
 ) -> ChatResponse:
     persona_key = body.persona or "gentle"
     base_prompt = _PERSONA_PROMPTS.get(persona_key, _PERSONA_PROMPTS["gentle"])
-    try:
-        memory_block = await _build_user_memory_block(db, current_user.id)
-    except Exception:
-        # 记忆召回失败不应阻断主对话流，降级为空（用户无目标上下文仍可对话）
-        logger.warning("memory recall failed, fall back to empty", exc_info=True)
-        memory_block = ""
-    system_prompt = base_prompt + _GOAL_INTENT_GUIDANCE + _INJECTION_GUARD
-    if memory_block:
-        system_prompt += _MEMORY_HEADER + memory_block
 
     conv = await _get_or_create_conversation(db, current_user.id, body.conversation_id)
     db.add(
@@ -775,12 +790,17 @@ async def chat(
         )
     )
 
-    provider = get_provider()
-    # L2 情景摘要（await）：本次 history 超预算则 LLM 浓缩较早轮次进 conv.summary，
-    # 本次对话即可作为 [早期对话摘要] 注入，后续对话复用。
-    history_summary = await _ensure_conversation_summary(
-        db, conv, body.history or []
+    # P4 并行：L3 记忆召回（独立只读会话）与 L2 情景摘要（可能含 LLM 调用）并发执行，
+    # 削减首 token 前的等待。两者无数据依赖（L3 只需 user_id，L2 只需 conv）。
+    memory_block, history_summary = await asyncio.gather(
+        _recall_memory_block(db, current_user.id),
+        _ensure_conversation_summary(db, conv, body.history or []),
     )
+    system_prompt = base_prompt + _GOAL_INTENT_GUIDANCE + _INJECTION_GUARD
+    if memory_block:
+        system_prompt += _MEMORY_HEADER + memory_block
+
+    provider = get_provider()
     messages = _build_messages(body, system_prompt, history_summary=history_summary)
     try:
         async with span(name="chat", kind="chat", user_id=current_user.id, model=provider.model) as s:
@@ -828,15 +848,6 @@ async def chat_stream(
     """
     persona_key = body.persona or "gentle"
     base_prompt = _PERSONA_PROMPTS.get(persona_key, _PERSONA_PROMPTS["gentle"])
-    try:
-        memory_block = await _build_user_memory_block(db, current_user.id)
-    except Exception:
-        # 记忆召回失败不应阻断主对话流，降级为空（用户无目标上下文仍可对话）
-        logger.warning("memory recall failed, fall back to empty", exc_info=True)
-        memory_block = ""
-    system_prompt = base_prompt + _GOAL_INTENT_GUIDANCE + _INJECTION_GUARD
-    if memory_block:
-        system_prompt += _MEMORY_HEADER + memory_block
 
     # 持久化（F12 会话落地）。旧库缺表/缺列时此处会抛 SQLAlchemy 异常，
     # 但持久化失败绝不应阻断对话流 —— 降级为不落库继续，与记忆召回降级一致。
@@ -857,12 +868,19 @@ async def chat_stream(
         logger.warning("pre-stream persistence failed, continue without DB", exc_info=True)
 
     provider = get_provider()
-    # L2 情景摘要（await，在流式响应返回前算好，本次对话即注入）
-    history_summary = ""
+    # P4 并行：L3 记忆召回（独立只读会话）始终执行；L2 摘要仅当 conv 就绪时并发执行。
+    memory_coro = _recall_memory_block(db, current_user.id)
     if conv is not None:
-        history_summary = await _ensure_conversation_summary(
-            db, conv, body.history or []
+        memory_block, history_summary = await asyncio.gather(
+            memory_coro,
+            _ensure_conversation_summary(db, conv, body.history or []),
         )
+    else:
+        memory_block = await memory_coro
+        history_summary = ""
+    system_prompt = base_prompt + _GOAL_INTENT_GUIDANCE + _INJECTION_GUARD
+    if memory_block:
+        system_prompt += _MEMORY_HEADER + memory_block
     messages = _build_messages(body, system_prompt, history_summary=history_summary)
     accumulated: List[str] = []
 
