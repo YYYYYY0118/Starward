@@ -1089,7 +1089,7 @@ async def run_capabilities(
 
 
 @router.get("/deviations", response_model=List[DeviationOut])
-async def get_deviations(current_user: User = Depends(get_current_user)):
+async def get_deviations(db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """B 防偏离：触发 deviation_detect 规则扫描，落 Alert（去重）并返回当前偏离。
 
     规则引擎（非 LLM）基于目标数据检测滞后/停滞/饥饿；扫描时先清该用户旧的
@@ -1100,49 +1100,43 @@ async def get_deviations(current_user: User = Depends(get_current_user)):
     actions = await orch.run_compute("SCHEDULED", ctx)
 
     # 落 Alert（先清旧的偏离类 Alert，再插当前检测到的，反映实时状态）
+    # db 由 Depends(get_db) 注入，路由结束后由 FastAPI 生命周期自动关闭（不再手工 get_db/aclose）。
     try:
-        from app.core.db import get_db
         from app.models import Goal as GoalModel, Alert
         from sqlalchemy import select
 
         level_map = {"high": "red", "mid": "yellow", "low": "green"}
-        db_gen = get_db()
-        db = await db_gen.__anext__()
-        try:
-            old = (
+        old = (
+            await db.execute(
+                select(Alert).where(
+                    Alert.user_id == current_user.id,
+                    Alert.title.like("%｜%"),
+                )
+            )
+        ).scalars().all()
+        for a in old:
+            await db.delete(a)
+        # F2 优化：N+1 → 单次映射查询（一次取回所有涉及目标的 {id: title}）。
+        titles_map = {}
+        if actions:
+            goal_ids = {act.goal_id for act in actions}
+            goal_rows = (
                 await db.execute(
-                    select(Alert).where(
-                        Alert.user_id == current_user.id,
-                        Alert.title.like("%｜%"),
+                    select(GoalModel.id, GoalModel.title).where(
+                        GoalModel.id.in_(goal_ids)
                     )
                 )
-            ).scalars().all()
-            for a in old:
-                await db.delete(a)
-            # F2 优化：N+1 → 单次映射查询（一次取回所有涉及目标的 {id: title}）。
-            titles_map = {}
-            if actions:
-                goal_ids = {act.goal_id for act in actions}
-                goal_rows = (
-                    await db.execute(
-                        select(GoalModel.id, GoalModel.title).where(
-                            GoalModel.id.in_(goal_ids)
-                        )
-                    )
-                ).all()
-                titles_map = {gid: t for gid, t in goal_rows}
-            for act in actions:
-                title = titles_map.get(act.goal_id, str(act.goal_id))
-                db.add(Alert(
-                    user_id=current_user.id,
-                    title=f"{title}｜{act.deviation_type}",
-                    detail=act.message,
-                    level=level_map.get(act.severity, "yellow"),
-                ))
-            await db.commit()
-        finally:
-            with contextlib.suppress(Exception):
-                await db_gen.aclose()
+            ).all()
+            titles_map = {gid: t for gid, t in goal_rows}
+        for act in actions:
+            title = titles_map.get(act.goal_id, str(act.goal_id))
+            db.add(Alert(
+                user_id=current_user.id,
+                title=f"{title}｜{act.deviation_type}",
+                detail=act.message,
+                level=level_map.get(act.severity, "yellow"),
+            ))
+        await db.commit()
     except Exception:
         logger.exception("deviation alert persist failed")
 

@@ -53,6 +53,13 @@ def test_today_anchors_return_today():
     assert normalize_deadline("从今天开始", BASE) == today_iso
 
 
+def test_today_prefix_with_duration_uses_duration():
+    # Q3 修复：含「今天/现在」类词但还有时长信号时，应按时长推算，而非早返回今天。
+    assert normalize_deadline("从今天起三个月后", BASE) == "2026-10-24"
+    assert normalize_deadline("现在开始两周后", BASE) == "2026-08-07"
+    assert normalize_deadline("今天起一年后", BASE) == "2027-07-24"
+
+
 def test_tomorrow_and_day_after():
     t = date.today()
     assert normalize_deadline("明天", BASE) == (t + timedelta(days=1)).isoformat()

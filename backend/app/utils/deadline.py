@@ -67,9 +67,8 @@ def normalize_deadline(expr: str | None, base_date: date | None = None) -> str |
         d = int(m.group(3)) if m.group(3) else 1
         return _clamp(int(m.group(1)), int(m.group(2)), d)
 
-    # 2.5) 以「当前」为基准的自然语言（start_date 常见）：今天/现在/今日/此刻/当前/today/now → 今天
-    if re.search(r"(今天|今日|现在|此刻|当前|马上|立即|立刻|today|now)", s, re.IGNORECASE):
-        return date.today().isoformat()
+    # 2.5) 注意：今天/现在类词不再做早返回——否则「从今天起三个月后」会被截成今天。
+    #       仅当全句其它日期信号（绝对日期/年月周日/时长）都未命中，才在末尾兜底退回今天（见 11 段之后）。
     # 2.6) 明天 / 后天
     if "后天" in s:
         return (date.today() + timedelta(days=2)).isoformat()
@@ -180,4 +179,9 @@ def normalize_deadline(expr: str | None, base_date: date | None = None) -> str |
     if m:
         return _clamp(base.year, int(m.group(1)), int(m.group(2)))
 
+    # 2.5) 兜底：仅当全句无任何其它日期信号、且含「当前」类词时才退回今天。
+    # 用真实今天（与「明天/后天」分支一致，锚定系统当前），保持「今天」相对当前的原语义；
+    # 删去的早返回是为了让「从今天起三个月后」能走到时长分支而非被截成今天。
+    if re.search(r"(今天|今日|现在|此刻|当前|马上|立即|立刻|today|now)", s, re.IGNORECASE):
+        return date.today().isoformat()
     return None
