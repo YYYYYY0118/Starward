@@ -3,10 +3,9 @@ import { ChatMessage, Clarification, DraftStep, Goal, GoalDraftCreate, Health, K
 import { themeTokens, uiTokens } from '../theme';
 import { healthColor, capsuleHealthColor, goalStatusText, formatDueDays, SUCCESS_GREEN, milestoneColor } from '../utils/goalLogic';
 import { goalRepository, RepoSnapshot, EMPTY_REPO_SNAPSHOT } from '../data/GoalRepository';
-import { getApiBaseUrl, post } from '../data/http';
-import { ensureAuthToken, onSessionExpired } from '../data/auth';
-import { http } from '@kit.NetworkKit';
-import { SseParser, SseEvent } from '../utils/SseParser';
+import { post } from '../data/http';
+import { onSessionExpired } from '../data/auth';
+import { ChatSession, ChatHistoryItem, ChatSessionCallbacks } from '../chat/ChatSession';
 import { promptAction } from '@kit.ArkUI';
 import { KeyboardAware } from '../components/KeyboardAware';
 import { MascotStar } from '../components/MascotStar';
@@ -17,11 +16,7 @@ import { audio } from '@kit.AudioKit';
 import { speechRecognizer } from '@kit.CoreSpeechKit';
 
 
-// 对话请求/响应（P2：接 /api/chat；P2.1：多轮上下文 + 人设）
-interface ChatHistoryItem {
-  role: string; // 'user' | 'ai'
-  content: string;
-}
+// 对话请求/响应历史条目类型见 ../chat/ChatSession（已从该模块导入 ChatHistoryItem）。
 
 // P2.2：SSE 事件结构见 ets/utils/SseParser.ets（SseEvent，由手写解析器产出）
 
@@ -1359,7 +1354,7 @@ export struct ChatPage {
   }
 
   // P2.1：把消息数组持久化到 preferences（切 Tab/重进不丢）
-  private saveMessages(): void {
+  saveMessages(): void {
     if (this.chatPref !== undefined) {
       const payload: string = JSON.stringify(this.messages);
       this.chatPref.put('chat_messages', payload)
@@ -1375,7 +1370,7 @@ export struct ChatPage {
   // 占位「正在思考…」保留到首个 token 到达（即 loading 态），之后逐字拼接。
   // P2.3：新增 token 过期自动刷新 + 流式中断重试（保留半截回复 + 点击重试）。
   // 消息更新后立即把列表滚到最底部（发送消息、AI 流式回复每帧均调用）
-  private scrollToBottom(): void {
+  scrollToBottom(): void {
     this.messageScroller.scrollEdge(Edge.Bottom);
     // 回底即隐藏悬浮按钮；maxScrollY 的真实底部由 onScrollEdge(Bottom) / 兜底定时器经
     // currentOffset() 权威维护，此处不读 currentOffset，避免读到滚底动画中途值
@@ -1401,8 +1396,8 @@ export struct ChatPage {
     // 占位 AI 消息不写文字（文字会在首 token 到达后由 streamBuf.text 逐字填充）；
     // 等待期用独立的「三点跳动 loading」表示，不再叠加「正在思考…」文字。
     this.messages.push({ id: aiId, role: 'ai', kind: 'text', text: '' });
-    this.streamingId = aiId;
-    this.streamBuf.text = '';
+    // 流式绑定改由 ChatSession.onStart 回调统一设置（见 makeSessionCallbacks），
+    // 此处不再手写 streamingId/streamBuf，避免与 doRetry/streamGoalSummary 三处各写一份造成漂移。
     this.scrollToBottom();
     this.saveMessages();
     // 发消息即进入「AI 工作中」三点 loading，覆盖等待首响应 + 流式 + 判断期，
@@ -1416,154 +1411,35 @@ export struct ChatPage {
     // last_assistant 只能取到「上一条」回复，会把旧追问误判成「本轮仍在追问」压住该出的卡。
     // 改为在 finishStream（流式收尾、本周回复已固化进 messages）后串行触发，见该函数末尾。
     // 后端在 LLM 不可用时直接返回空结果，无需前端预判断成败。
-    ensureAuthToken().then((token: string): void => {
-      this.streamOnce(userText, aiId, token, 0);
-    }).catch((_e: Object): void => {
-      // 获取 token 失败：占位直接转错误
-      const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
-      if (idx >= 0) {
-        this.messages.splice(idx, 1, {
-          id: aiId + '_r',
-          role: 'ai',
-          kind: 'text',
-          text: '[AI 暂时无法回复] 登录失效，请重启应用',
-        });
-      }
-      this.streamingId = '';
-      this.streamBuf.text = '';
-      this.stopGoalLoading();
-      this.saveMessages();
-    });
+    // A1：网络层已抽到 ChatSession，本方法仅作委托入口（token 获取失败兜底见 onStreamTokenFetchFailed）。
+    new ChatSession(this.makeSessionCallbacks()).send(userText, aiId);
   }
 
-  // P2.3：核心流式请求，支持 token 刷新重试。
-  // attempt=0 首次，attempt=1 token 刷新后的一次重试。
-  // historyOverride 用于「AI 继续总结」等不污染真实对话历史的场景（合成 prompt 不作为用户消息落库）。
-  private streamOnce(userText: string, aiId: string, token: string, attempt: number, historyOverride?: ChatHistoryItem[], skipCaps: boolean = false): void {
-    // 重置流式累积缓冲（重试场景下清残留）
-    this.streamBuf.text = '';
-    this.streamingId = aiId;
-    // 组装多轮上下文（同 P2.1 非流式逻辑）；historyOverride 优先
-    let history: ChatHistoryItem[];
-    if (historyOverride !== undefined) {
-      history = historyOverride;
-    } else {
-      history = [];
-      for (let i = 0; i < this.messages.length; i++) {
-        const m: ChatMessage = this.messages[i];
-        if (m.id === aiId) break;
-        if (m.kind !== 'text') continue;
-        if (!m.text) continue;
-        const text: string = m.text;
-        if (text.startsWith('[AI 暂时无法回复]')) continue;
-        if (text === '正在思考…') continue;
-        history.push({ role: m.role, content: text });
-      }
+  // A1：ChatSession 的回调装配。所有 UI 副作用（写 messages / loading / 重试 / 重登 / 能力聚合）
+  // 都在这里落回 ChatPage，逻辑与原 streamOnce 各分支完全一致，仅位置迁移。
+  private makeSessionCallbacks(): ChatSessionCallbacks {
+    return new ChatPageSessionCallbacks(this);
+  }
+
+  // 目标总结流的「获取 token 失败」兜底（友好文案，不触发重登）
+  private onSummaryTokenFailed(aiId: string): void {
+    const idx: number = this.messages.findIndex((x: ChatMessage): boolean => x.id === aiId);
+    if (idx >= 0) {
+      this.messages.splice(idx, 1, {
+        id: aiId + '_r', role: 'ai', kind: 'text', text: '已为你在星图种下这颗星，去迈出第一步吧～',
+      });
+      this.messages = [...this.messages];
     }
-
-    const url: string = getApiBaseUrl() + '/api/chat/stream';
-    const httpRequest: http.HttpRequest = http.createHttp();
-    const parser: SseParser = new SseParser();
-
-    const appendToken = (rawData: string): void => {
-      if (rawData === '[DONE]') return;
-      try {
-        const chunk: Record<string, Object> = JSON.parse(rawData) as Record<string, Object>;
-        const choices: Array<Record<string, Object>> = chunk.choices as Array<Record<string, Object>>;
-        if (!choices || choices.length === 0) return;
-        const delta: Record<string, Object> = choices[0].delta as Record<string, Object>;
-        const text: string = (delta.content as string) ?? '';
-        if (text.length === 0) return;
-        // 首个 token 到达：不在此停 loading。保留 isGoalGenerating 连续状态，
-        // 使「判断期三点」与「首 token 前三点」共用同一套 genTimer（视觉不闪断）。
-        // 流式进行中三点由渲染条件（streamBuf.text 非空）临时隐藏，文字即「活内容」，
-        // 不必强行停掉再重启。
-        // 直接累积到 @Observed 对象 streamBuf.text，@ObjectLink 订阅的 StreamingText 气泡局部重绘逐字刷新，
-        // 不触发 ChatPage 整页 build()（P1：绕开“数组元素替换在异步回调不刷”的坑）。
-        // 不能改写 messages 数组元素——数组元素替换式更新在 dataReceive 异步回调里不触发 ForEach 重渲染。
-        this.streamBuf.text += text;
-        this.scrollToBottom();
-      } catch (_e) {
-        // JSON 解析异常：跳过当前 chunk
-      }
-    };
-
-    httpRequest.on('dataReceive', (data: ArrayBuffer): void => {
-      const events: SseEvent[] = parser.feed(data);
-      for (const evt of events) {
-        appendToken(evt.data);
-      }
-    });
-
-    httpRequest.on('dataEnd', (): void => {
-      const tail: SseEvent[] = parser.flush();
-      for (const evt of tail) {
-        appendToken(evt.data);
-      }
-      // 收尾：最终刷文本 + 规整 id + 抽取；skipCaps 时（如目标总结流）不触发能力聚合/硬门
-      this.finishStream(aiId, skipCaps);
-      httpRequest.destroy();
-    });
-
-    httpRequest.requestInStream(url, {
-      method: http.RequestMethod.POST,
-      header: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer ' + token,
-        'Accept': 'text/event-stream',
-      },
-      extraData: JSON.stringify({ content: userText, history: history, persona: this.persona }),
-      readTimeout: 120000,
-    } as http.HttpRequestOptions).catch((err: BusinessError): void => {
-      httpRequest.destroy();
-      const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
-      // 流式期间 messages[idx].text 始终是占位「正在思考…」，实际内容在 streamBuf.text 里
-      const hasContent: boolean = idx >= 0 && this.streamBuf.text.length > 0;
-
-      if (hasContent) {
-        // 流式中断（已收到部分内容）：把半截内容固化进 messages，再显示重试提示
-        this.messages[idx] = { id: aiId, role: 'ai', kind: 'text', text: this.streamBuf.text };
-        this.messages = [...this.messages];
-        this.streamingId = '';
-        this.streamBuf.text = '';
-        this.retryUserText = userText;
-        this.retryId = aiId;
-        // 连续 loading 下必须显式收尾，否则 isGoalGenerating 卡 true→三点+禁言不消失
-        this.stopGoalLoading();
-      } else if (attempt === 0) {
-        // 未收到任何数据 → 会话过期，触发重登流程（清 token + 回入口页），不再静默游客降级
-        onSessionExpired();
-        if (idx >= 0) {
-          this.messages.splice(idx, 1, {
-            id: aiId + '_r', role: 'ai', kind: 'text',
-            text: '[AI 暂时无法回复] 登录已失效，请重新登录',
-          });
-          this.messages = [...this.messages];
-          this.saveMessages();
-        }
-      } else {
-        // 已重试过仍然失败 → 显示错误
-        if (idx >= 0) {
-          this.messages.splice(idx, 1, {
-            id: aiId + '_r', role: 'ai', kind: 'text',
-            text: '[AI 暂时无法回复] ' + (err.message ?? '网络异常，请稍后再试'),
-          });
-          this.messages = [...this.messages];
-          this.saveMessages();
-        }
-        this.streamingId = '';
-        this.streamBuf.text = '';
-        // 终态错误（已重试仍失败）：连续 loading 下显式收尾，避免三点+禁言卡死
-        this.stopGoalLoading();
-      }
-    });
+    this.stopGoalLoading();
+    this.saveMessages();
   }
 
   // 流式结束收尾：把最终累积文本刷进气泡、清理定时器（已弃用，仅防御性清理）、规整占位 id、持久化并尝试抽取目标。
-  private finishStream(aiId: string, skipCaps: boolean = false): void {
+  // A1：累积文本由 ChatSession 经 onComplete 回传（accumulatedText），不再读 this.streamBuf.text。
+  finishStream(aiId: string, accumulatedText: string, skipCaps: boolean = false): void {
     // 本轮未拿到任何有效 AI 内容（如 LLM 不可用走兜底）：显示友好文案，而非裸「(无内容)」。
-    const finalText: string = this.streamBuf.text.length > 0
-      ? this.streamBuf.text
+    const finalText: string = accumulatedText.length > 0
+      ? accumulatedText
       : '[AI 暂时无法回复] 服务暂时不可用，请稍后再试';
     const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
     if (idx >= 0) {
@@ -1769,7 +1645,7 @@ export struct ChatPage {
     this.showSkeleton = true;
   }
 
-  private stopGoalLoading(): void {
+  stopGoalLoading(): void {
     // P1：三点/genTimer/skeleton 已下沉到 ThreeDotLoading/GoalSkeleton 子组件，本页只切渲染开关。
     this.isGoalGenerating = false;
     this.showSkeleton = false;
@@ -1925,19 +1801,11 @@ export struct ChatPage {
       `周期：${horizon}\n行动计划：${planSteps.join('、') || '（待补充）'}\n` +
       '请呼应它北极星内核里的那句话，点出这个目标对 ta 的意义，并轻轻鼓励 ta 从第一步开始。';
     const history: ChatHistoryItem[] = this.buildChatHistory();
-    ensureAuthToken().then((token: string): void => {
-      this.streamOnce(content, summaryAiId, token, 0, history, true);
-    }).catch((): void => {
-      // 取 token 失败：占位直接转静默兜底文案（不依赖 LLM）；并停止三点 loading
-      const idx: number = this.messages.findIndex((x: ChatMessage): boolean => x.id === summaryAiId);
-      if (idx >= 0) {
-        this.messages.splice(idx, 1, {
-          id: summaryAiId + '_r', role: 'ai', kind: 'text', text: '已为你在星图种下这颗星，去迈出第一步吧～',
-        });
-        this.messages = [...this.messages];
-      }
-      this.stopGoalLoading();
-      this.saveMessages();
+    // A1：网络层已抽到 ChatSession；目标总结流用友好兜底文案（onSummaryTokenFailed），且不触发能力聚合（skipCaps）。
+    new ChatSession(this.makeSessionCallbacks()).send(content, summaryAiId, {
+      historyOverride: history,
+      skipCaps: true,
+      onTokenFetchFailed: (id: string): void => this.onSummaryTokenFailed(id),
     });
   }
 
@@ -2564,5 +2432,117 @@ struct GoalDraftEditor {
     const a: string[] = [...this.answers];
     a[idx] = v;
     this.answers = a;
+  }
+}
+
+// A1：ChatSession 的回调用 class 实现，而非对象字面量——彻底规避 arkts-no-untyped-obj-literals
+// (10605038)。实测该 ArkTS 版本不把 interface 对象字面量（即便 `as X` 或变量注解 `const x: X`）当作
+// 合法类型上下文，唯独 class 实例被认可。class 持有 ChatPage 引用，把原 streamOnce 各分支逻辑搬到
+// 方法体内（逻辑零变化），经 this.page 访问 ChatPage 的公开字段与处理方法。
+class ChatPageSessionCallbacks implements ChatSessionCallbacks {
+  private page: ChatPage;
+
+  constructor(page: ChatPage) {
+    this.page = page;
+  }
+
+  onStart(aiId: string): void {
+    // 流式绑定（唯一数据源）：把占位气泡挂到 streamBuf 并重置缓冲。
+    // 旧 streamOnce 在开头直接写这两个字段；抽出 ChatSession 后，由 onStart 在 requestInStream
+    // 发起前回调此处，dispatchUserText / doRetry / streamGoalSummary 三处调用方共用，不再各自手写。
+    this.page.streamingId = aiId;
+    this.page.streamBuf.text = '';
+  }
+
+  onToken(rawText: string): void {
+    // 直接累积到 @Observed 对象 streamBuf.text，@ObjectLink 订阅的 StreamingText 气泡局部重绘逐字刷新，
+    // 不触发 ChatPage 整页 build()（P1：绕开“数组元素替换在异步回调不刷”的坑）。
+    this.page.streamBuf.text += rawText;
+    this.page.scrollToBottom();
+  }
+
+  onComplete(aiId: string, accumulated: string, skipCaps: boolean): void {
+    this.page.finishStream(aiId, accumulated, skipCaps);
+  }
+
+  onInterrupted(aiId: string, partialText: string, userText: string): void {
+    // 流式中断（已收到部分内容）：把半截内容固化进 messages，再显示重试提示
+    const idx: number = this.page.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
+    if (idx >= 0) {
+      this.page.messages[idx] = { id: aiId, role: 'ai', kind: 'text', text: partialText };
+      this.page.messages = [...this.page.messages];
+    }
+    this.page.streamingId = '';
+    this.page.streamBuf.text = '';
+    this.page.retryUserText = userText;
+    this.page.retryId = aiId;
+    // 连续 loading 下必须显式收尾，否则 isGoalGenerating 卡 true→三点+禁言不消失
+    this.page.stopGoalLoading();
+  }
+
+  buildHistory(aiId: string): ChatHistoryItem[] {
+    // 组装多轮上下文（同 P2.1 非流式逻辑）；遇到本回填报位置即止，跳过错误/占位
+    const history: ChatHistoryItem[] = [];
+    for (const m of this.page.messages) {
+      if (m.id === aiId) break;
+      if (m.kind !== 'text') continue;
+      if (!m.text) continue;
+      if (m.text.startsWith('[AI 暂时无法回复]')) continue;
+      if (m.text === '正在思考…') continue;
+      history.push({ role: m.role, content: m.text });
+    }
+    return history;
+  }
+
+  getPersona(): string {
+    return this.page.persona;
+  }
+
+  onTokenFetchFailed(aiId: string): void {
+    // 获取 token 失败：占位直接转错误
+    const idx: number = this.page.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
+    if (idx >= 0) {
+      this.page.messages.splice(idx, 1, {
+        id: aiId + '_r',
+        role: 'ai',
+        kind: 'text',
+        text: '[AI 暂时无法回复] 登录失效，请重启应用',
+      });
+    }
+    this.page.streamingId = '';
+    this.page.streamBuf.text = '';
+    this.page.stopGoalLoading();
+    this.page.saveMessages();
+  }
+
+  onSessionExpired(aiId: string): void {
+    // 未收到任何数据 → 会话过期，触发重登流程（清 token + 回入口页），不再静默游客降级
+    onSessionExpired();
+    const idx: number = this.page.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
+    if (idx >= 0) {
+      this.page.messages.splice(idx, 1, {
+        id: aiId + '_r', role: 'ai', kind: 'text',
+        text: '[AI 暂时无法回复] 登录已失效，请重新登录',
+      });
+      this.page.messages = [...this.page.messages];
+      this.page.saveMessages();
+    }
+  }
+
+  onFatal(aiId: string, message: string): void {
+    // 已重试过仍然失败 → 显示错误
+    const idx: number = this.page.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
+    if (idx >= 0) {
+      this.page.messages.splice(idx, 1, {
+        id: aiId + '_r', role: 'ai', kind: 'text',
+        text: '[AI 暂时无法回复] ' + message,
+      });
+      this.page.messages = [...this.page.messages];
+      this.page.saveMessages();
+    }
+    this.page.streamingId = '';
+    this.page.streamBuf.text = '';
+    // 终态错误（已重试仍失败）：连续 loading 下显式收尾，避免三点+禁言卡死
+    this.page.stopGoalLoading();
   }
 }
