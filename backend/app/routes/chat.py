@@ -650,6 +650,8 @@ async def _persist_assistant_message(
     """
     if not text:
         return
+    if conv is None:
+        return
     db.add(
         Message(conversation_id=conv.id, user_id=user.id, role="assistant", content=text)
     )
@@ -811,23 +813,31 @@ async def chat_stream(
     if memory_block:
         system_prompt += _MEMORY_HEADER + memory_block
 
-    conv = await _get_or_create_conversation(db, current_user.id, body.conversation_id)
-    db.add(
-        Message(
-            conversation_id=conv.id,
-            user_id=current_user.id,
-            role="user",
-            content=body.content,
+    # 持久化（F12 会话落地）。旧库缺表/缺列时此处会抛 SQLAlchemy 异常，
+    # 但持久化失败绝不应阻断对话流 —— 降级为不落库继续，与记忆召回降级一致。
+    conv = None
+    try:
+        conv = await _get_or_create_conversation(db, current_user.id, body.conversation_id)
+        db.add(
+            Message(
+                conversation_id=conv.id,
+                user_id=current_user.id,
+                role="user",
+                content=body.content,
+            )
         )
-    )
-    _touch_activity(db, current_user, conv)
-    await db.commit()  # 先落用户发言，流失败也不丢
+        _touch_activity(db, current_user, conv)
+        await db.commit()  # 先落用户发言，流失败也不丢
+    except Exception:
+        logger.warning("pre-stream persistence failed, continue without DB", exc_info=True)
 
     provider = get_provider()
     # L2 情景摘要（await，在流式响应返回前算好，本次对话即注入）
-    history_summary = await _ensure_conversation_summary(
-        db, conv, body.history or []
-    )
+    history_summary = ""
+    if conv is not None:
+        history_summary = await _ensure_conversation_summary(
+            db, conv, body.history or []
+        )
     messages = _build_messages(body, system_prompt, history_summary=history_summary)
     accumulated: List[str] = []
 
@@ -869,9 +879,11 @@ async def chat_stream(
                 db, conv, current_user, "".join(accumulated)
             )
             # L3 写入侧：STREAM_END 后投递 Memory Agent 异步沉淀（enqueue 快返回，不阻塞流式响应）
-            enqueue_memory(
-                current_user.id, conv.id, body.content, "".join(accumulated)
-            )
+            # conv 为 None（前置持久化降级）时跳过记忆沉淀，不影响对话流
+            if conv is not None:
+                enqueue_memory(
+                    current_user.id, conv.id, body.content, "".join(accumulated)
+                )
             logger.info("[CHAT][ai-reply] %.1000s", "".join(accumulated))
 
     return StreamingResponse(
