@@ -68,6 +68,244 @@ function themeLabel(t: string): string {
   }
 }
 
+// ===== P1 性能优化：高频 UI 状态下沉为独立子组件（自带定时器，仅自身子树重渲，不触发 ChatPage 整页重渲） =====
+
+// 流式文本缓冲：@Observed 对象，ChatPage 持有一个稳定实例（引用不变），
+// 流式期间只改 .text 属性 → 仅持有 @ObjectLink 的 StreamingText 气泡局部重渲，不触发 ChatPage.build() 与 ForEach 全量重算。
+@Observed
+class StreamBuffer {
+  text: string = '';
+}
+
+// 正在流式的 AI 气泡文本：@ObjectLink 订阅父级 StreamBuffer，逐字累积只重绘本气泡。
+@Component
+struct StreamingText {
+  @ObjectLink buf: StreamBuffer;
+  @StorageLink('theme') theme: string = 'liquid';
+
+  build(): void {
+    Text(this.buf.text)
+      .fontSize(15)
+      .fontColor(themeTokens(this.theme).textPrimary)
+      .lineHeight(24)
+      .width('100%')
+      .copyOption(CopyOptions.InApp)
+  }
+}
+
+// loading 三点：自带 genTimer(260ms) 驱动跳动，仅自身子树重渲；
+// hidden(@Link 来自 ChatPage.pageHidden) 为真时暂停定时器，消除隐藏页空转（P2 语义）。
+@Component
+struct ThreeDotLoading {
+  @Link @Watch('onHidden') hidden: boolean;
+  @State gd0: number = 0;
+  @State gd1: number = 0;
+  @State gd2: number = 0;
+  @State genPhase: number = 0;
+  private genTimer: number = -1;
+  @StorageLink('theme') theme: string = 'liquid';
+
+  aboutToAppear(): void { this.startTimer(); }
+  aboutToDisappear(): void { this.stopTimer(); }
+  private onHidden(): void {
+    if (this.hidden) { this.stopTimer(); } else { this.startTimer(); }
+  }
+  private startTimer(): void {
+    if (this.genTimer !== -1) { return; }
+    this.genPhase = 0;
+    this.genTimer = setInterval((): void => {
+      this.gd0 = (this.genPhase % 3 === 0) ? -5 : 0;
+      this.gd1 = (this.genPhase % 3 === 1) ? -5 : 0;
+      this.gd2 = (this.genPhase % 3 === 2) ? -5 : 0;
+      this.genPhase = (this.genPhase + 1) % 3;
+    }, 260);
+  }
+  private stopTimer(): void {
+    if (this.genTimer !== -1) { clearInterval(this.genTimer); this.genTimer = -1; }
+  }
+  build(): void {
+    Row({ space: 5 }) {
+      Text('•').fontSize(13).fontColor(themeTokens(this.theme).textTertiary).translate({ y: this.gd0 }).animation({ duration: 240, curve: Curve.EaseInOut })
+      Text('•').fontSize(13).fontColor(themeTokens(this.theme).textTertiary).translate({ y: this.gd1 }).animation({ duration: 240, curve: Curve.EaseInOut })
+      Text('•').fontSize(13).fontColor(themeTokens(this.theme).textTertiary).translate({ y: this.gd2 }).animation({ duration: 240, curve: Curve.EaseInOut })
+    }
+  }
+}
+
+// 目标卡片骨架屏：自带 skeletonTimer(520ms) 驱动 shimmer，仅自身子树重渲；hidden 时暂停。
+@Component
+struct GoalSkeleton {
+  @Link @Watch('onHidden') hidden: boolean;
+  @State skeletonOn: boolean = false;
+  private skeletonTimer: number = -1;
+  @StorageLink('theme') theme: string = 'liquid';
+
+  aboutToAppear(): void { this.startTimer(); }
+  aboutToDisappear(): void { this.stopTimer(); }
+  private onHidden(): void {
+    if (this.hidden) { this.stopTimer(); } else { this.startTimer(); }
+  }
+  private startTimer(): void {
+    if (this.skeletonTimer !== -1) { return; }
+    this.skeletonOn = false;
+    this.skeletonTimer = setInterval((): void => { this.skeletonOn = !this.skeletonOn; }, 520);
+  }
+  private stopTimer(): void {
+    if (this.skeletonTimer !== -1) { clearInterval(this.skeletonTimer); this.skeletonTimer = -1; }
+  }
+  @Builder skelBar(w: number, h: number): void {
+    Column()
+      .width(`${w * 100}%`)
+      .height(h)
+      .borderRadius(6)
+      .backgroundColor(themeTokens(this.theme).textTertiary)
+      .opacity(this.skeletonOn ? 1 : 0.4)
+      .animation({ duration: 520, curve: Curve.EaseInOut })
+      .margin({ bottom: 10 })
+  }
+  @Builder skelKr(): void {
+    Row({ space: 10 }) {
+      Column().width(14).height(14).borderRadius(7).backgroundColor(themeTokens(this.theme).textTertiary)
+        .opacity(this.skeletonOn ? 1 : 0.4).animation({ duration: 520, curve: Curve.EaseInOut })
+      Column({ space: 6 }) {
+        this.skelBar(0.78, 12)
+        this.skelBar(0.58, 12)
+      }
+      .layoutWeight(1)
+    }
+    .width('100%')
+    .padding({ top: 8, bottom: 8 })
+  }
+  @Builder skelBtn(): void {
+    Column().width(84).height(34).borderRadius(10).backgroundColor(themeTokens(this.theme).textTertiary)
+      .opacity(this.skeletonOn ? 1 : 0.4).animation({ duration: 520, curve: Curve.EaseInOut })
+  }
+  build(): void {
+    Column() {
+      Row() {
+        Text('目标生成中…').fontSize(14).fontColor(themeTokens(this.theme).textSecondary)
+        Blank()
+        ThreeDotLoading({ hidden: this.hidden })
+      }
+      .width('100%')
+      .padding({ bottom: 12 })
+      Column() {
+        this.skelBar(0.9, 18)
+        this.skelBar(0.66, 13)
+        this.skelKr()
+        this.skelKr()
+        this.skelKr()
+        Row({ space: 12 }) {
+          this.skelBtn()
+          this.skelBtn()
+        }
+        .margin({ top: 16 })
+      }
+      .width('100%')
+      .padding(16)
+      .backgroundColor(themeTokens(this.theme).cardBg)
+      .borderRadius(16)
+      .border({ width: 1, color: themeTokens(this.theme).inputBorder })
+    }
+    .width('100%')
+    .padding({ left: 12, right: 8 })
+  }
+}
+
+// 顶部时间标签：自带 dateTimer(60s)，仅自身子树重渲；hidden 时暂停。
+@Component
+struct TimeLabel {
+  @Link @Watch('onHidden') hidden: boolean;
+  @State dateTimeStr: string = '';
+  private dateTimer: number = -1;
+  @StorageLink('theme') theme: string = 'liquid';
+
+  aboutToAppear(): void { this.updateTime(); this.startTimer(); }
+  aboutToDisappear(): void { this.stopTimer(); }
+  private onHidden(): void {
+    if (this.hidden) { this.stopTimer(); } else { this.startTimer(); }
+  }
+  private startTimer(): void {
+    if (this.dateTimer !== -1) { return; }
+    this.dateTimer = setInterval((): void => { this.updateTime(); }, 60000);
+  }
+  private stopTimer(): void {
+    if (this.dateTimer !== -1) { clearInterval(this.dateTimer); this.dateTimer = -1; }
+  }
+  private updateTime(): void {
+    const d = new Date();
+    const mm = (d.getMonth() + 1).toString().padStart(2, '0');
+    const dd = d.getDate().toString().padStart(2, '0');
+    const w = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][d.getDay()];
+    const hh = d.getHours().toString().padStart(2, '0');
+    const min = d.getMinutes().toString().padStart(2, '0');
+    this.dateTimeStr = `${mm}·${dd} ${w} · ${hh}:${min}`;
+  }
+  build(): void {
+    Text(this.dateTimeStr)
+      .fontSize(12)
+      .fontColor(themeTokens(this.theme).textTertiary)
+  }
+}
+
+// 顶部状态轮播卡：自带 statusTimer(3s) 轮播计划状态，仅自身子树重渲；hidden 时暂停。
+@Component
+struct StatusCarousel {
+  @Link @Watch('onHidden') hidden: boolean;
+  @State statusIndex: number = 0;
+  private statusTimer: number = -1;
+  @StorageLink('theme') theme: string = 'liquid';
+  @StorageLink('repoSnapshot') snapshot: RepoSnapshot = EMPTY_REPO_SNAPSHOT;
+
+  aboutToAppear(): void { this.startTimer(); }
+  aboutToDisappear(): void { this.stopTimer(); }
+  private onHidden(): void {
+    if (this.hidden) { this.stopTimer(); } else { this.startTimer(); }
+  }
+  private startTimer(): void {
+    if (this.statusTimer !== -1) { return; }
+    this.statusTimer = setInterval((): void => { this.nextStatus(); }, 3000);
+  }
+  private stopTimer(): void {
+    if (this.statusTimer !== -1) { clearInterval(this.statusTimer); this.statusTimer = -1; }
+  }
+  private nextStatus(): void {
+    const len: number = this.snapshot.goals.length;
+    if (len === 0) { return; }
+    this.statusIndex = (this.statusIndex + 1) % len;
+  }
+  private statusGoal(): Goal | undefined {
+    const goals: ReadonlyArray<Goal> = this.snapshot.goals;
+    if (goals.length === 0) { return undefined; }
+    return goals[this.statusIndex % goals.length];
+  }
+  private statusHealth(): Health {
+    return this.statusGoal()?.health ?? 'green';
+  }
+  private statusText(): string {
+    const g: Goal | undefined = this.statusGoal();
+    return g ? goalStatusText(g) : '暂无计划';
+  }
+  build(): void {
+    Row() {
+      Row({ space: 10 }) {
+        Circle().width(8).height(8).fill(capsuleHealthColor(this.statusHealth()))
+        Text(this.statusText()).fontSize(14).fontColor(themeTokens(this.theme).textPrimary)
+          .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.MARQUEE })
+        Text('›').fontSize(16).fontColor(themeTokens(this.theme).textTertiary)
+      }
+      .width('100%')
+      .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+      .backgroundColor(themeTokens(this.theme).isDark ? themeTokens(this.theme).cardBg : themeTokens(this.theme).statusCardBg)
+      .border({ width: themeTokens(this.theme).isDark ? 0 : 0.5, color: themeTokens(this.theme).statusCardBorder })
+      .borderRadius(uiTokens.cardRadius)
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => { this.nextStatus(); })
+    }
+    .width('100%')
+  }
+}
+
 @Component
 export struct ChatPage {
   @State messages: ChatMessage[] = [];
@@ -76,8 +314,6 @@ export struct ChatPage {
   theme: string = 'liquid';
   @StorageLink('persona')
   persona: string = 'gentle'; // 'gentle' 温和陪伴 / 'strict' 严格教练
-  @State dateTimeStr: string = '';
-  @State statusIndex: number = 0;
   @State checkInIndex: number = 0; // 今日打卡卡片当前展示的计划索引
   // ⑨ 应用级快照：仓库独占写，本页经 @StorageLink 单向读（I6）；todayStatusVersion 替代 checkInTick hack
   @StorageLink('repoSnapshot')
@@ -92,17 +328,9 @@ export struct ChatPage {
     return this.isVoiceRecording || this.voicePressed;
   }
   @State voiceInputBuffer: string = ''; // 语音识别实时结果缓冲：回调里逐步覆盖输入框文案
-  private dateTimer: number = -1;
-  private statusTimer: number = -1;
   @State isGoalGenerating: boolean = false; // 目标卡片生成中：顶部三点 loading + 禁言输入
-  @State gd0: number = 0;                 // loading 三点 translateY 偏移（0=落，负=跳起）
-  @State gd1: number = 0;
-  @State gd2: number = 0;
-  @State genPhase: number = 0;            // 跳动相位（0/1/2 循环）
-  private genTimer: number = -1;          // loading 定时器句柄，aboutToDisappear 清理
-  @State skeletonOn: boolean = false;     // 骨架屏呼吸 shimmer 相位
+  // P1：loading 三点(gd*/genTimer) 与骨架屏(skeletonOn/skeletonTimer) 已下沉到 ThreeDotLoading/GoalSkeleton 子组件
   @State showSkeleton: boolean = false;   // 是否渲染骨架屏：仅「确认要出卡」时为真（闲聊/澄清不出卡不渲染）
-  private skeletonTimer: number = -1;     // 骨架屏 shimmer 定时器句柄
   private messageScroller: Scroller = new Scroller(); // 消息列表滚动控制器：发送消息 / AI 流式回复后滚到底部
   @State showJumpBtn: boolean = false;   // 上滑超过一屏时显示「回到底部」悬浮按钮
   @State scrollViewportH: number = 0;   // 消息区可视高度(vp)，用于判定「离底是否超过一屏」
@@ -110,7 +338,8 @@ export struct ChatPage {
   private firstScrollSettled: boolean = false; // 首次进入的自动滚底是否完成；完成前强制隐藏回底按钮，避免加载/滚底过程闪现箭头
   @State streamingId: string = '';        // 当前正在流式渲染的 AI 消息 id；气泡据此绑定 streamingText（简单 @State 在 dataReceive 回调里已验证可实时刷 UI，绕开“数组元素替换在异步回调不刷”的坑）
   @StorageLink('chatClearedSignal') @Watch('onChatCleared') chatClearedSignal: number = 0; // 跨页信号：SettingsPage 清空会话后同步重置本页内存 messages
-  @State streamingText: string = '';      // 流式增量实时累积文本（@State string，dataReceive 里直接 += 即可逐字刷 UI）
+  @State streamBuf: StreamBuffer = new StreamBuffer();   // P1 流式缓冲：@Observed 对象，引用稳定；.text 变更只触发 StreamingText 气泡局部重渲
+  @State pageHidden: boolean = false;                    // P2 隐藏页标记：onPageHide/onPageShow 切换，经 @Link 传给各子组件暂停其内部定时器
   private inputController: TextInputController = new TextInputController(); // 输入框控制器：发送后 stopEditing 收起键盘
   @State statusBarH: number = 0;     // 顶部状态栏高度(vp)；全屏沉浸下用于把顶部 pill 下移到状态栏正下方（由 KeyboardAware @Link 回传）
   @State keyboardActive: boolean = false; // 键盘是否弹起（由 KeyboardAware 回传）：弹起时隐藏全屏居中空状态插画，避免与上移的输入区重叠遮挡
@@ -128,9 +357,7 @@ export struct ChatPage {
   aboutToAppear(): void {
     // 键盘避让已收口到 KeyboardAware 组件（包住底部输入区）；顶部状态栏高度由其 @Link 回传，
     // 本页不再直接监听窗口 / 键盘事件。
-    this.updateTime();
-    this.dateTimer = setInterval(() => this.updateTime(), 60000);
-    this.statusTimer = setInterval(() => this.rotateStatus(), 3000);
+    // P1：时间/状态轮播定时器已下沉到 TimeLabel/StatusCarousel 子组件（各自 aboutToAppear 启动）
     // ⑨ 数据经 @StorageLink('repoSnapshot') 响应式驱动（goals + todayStatusVersion），无需手动 subscribe
     // P2.1：加载持久化的聊天记录（切 Tab/重进不丢）
     const ctx: common.Context = getContext(this) as common.Context;
@@ -175,24 +402,20 @@ export struct ChatPage {
   }
 
   aboutToDisappear(): void {
-    if (this.dateTimer !== -1) {
-      clearInterval(this.dateTimer);
-      this.dateTimer = -1;
-    }
-    if (this.statusTimer !== -1) {
-      clearInterval(this.statusTimer);
-      this.statusTimer = -1;
-    }
-    if (this.genTimer !== -1) {
-      clearInterval(this.genTimer);
-      this.genTimer = -1;
-    }
-    if (this.skeletonTimer !== -1) {
-      clearInterval(this.skeletonTimer);
-      this.skeletonTimer = -1;
-    }
+    // P1：dateTimer/statusTimer/genTimer/skeletonTimer 已下沉到 TimeLabel/StatusCarousel/ThreeDotLoading/GoalSkeleton
+    // 子组件，各自 aboutToDisappear 自行清理；本页只负责语音资源释放。
     this.stopVoiceInput(false);
     this.releaseVoiceResources();
+  }
+
+  // P2：隐藏页标记。各高频子组件（TimeLabel/StatusCarousel/ThreeDotLoading/GoalSkeleton）经 @Link 接收，
+  // hidden 变 true 即暂停其内部定时器，消除后台空转（与 P1 子组件化配合）。
+  onPageHide(): void {
+    this.pageHidden = true;
+  }
+
+  onPageShow(): void {
+    this.pageHidden = false;
   }
 
   // 发送后收起键盘：KeyboardAware 已接管键盘避让（KeyboardAvoidMode.NONE），无系统自动收起；
@@ -201,43 +424,8 @@ export struct ChatPage {
     this.inputController.stopEditing();
   }
 
-  rotateStatus(): void {
-    const len: number = this.snapshot.goals.length;
-    if (len === 0) {
-      return; // 空数据时不轮播，避免 NaN 索引
-    }
-    this.statusIndex = (this.statusIndex + 1) % len;
-  }
-
-  updateTime(): void {
-    const d = new Date();
-    const mm = (d.getMonth() + 1).toString().padStart(2, '0');
-    const dd = d.getDate().toString().padStart(2, '0');
-    const w = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][d.getDay()];
-    const hh = d.getHours().toString().padStart(2, '0');
-    const min = d.getMinutes().toString().padStart(2, '0');
-    this.dateTimeStr = `${mm}·${dd} ${w} · ${hh}:${min}`;
-  }
-
-  // 当前轮播计划（安全访问：goals 为空或索引越界时返回 undefined，避免首屏读 .health 崩溃）
-  statusGoal(): Goal | undefined {
-    const goals: ReadonlyArray<Goal> = this.snapshot.goals;
-    if (goals.length === 0) {
-      return undefined;
-    }
-    return goals[this.statusIndex % goals.length];
-  }
-
-  // 轮播状态点颜色（goals 为空时回落到安全默认，供 @Builder 内无 const / 无 ! 场景使用）
-  statusHealth(): Health {
-    return this.statusGoal()?.health ?? 'green';
-  }
-
-  // 轮播状态文案（goals 为空时返回占位）
-  statusText(): string {
-    const g: Goal | undefined = this.statusGoal();
-    return g ? goalStatusText(g) : '暂无计划';
-  }
+  // P1：rotateStatus / updateTime / statusGoal / statusHealth / statusText 已随状态轮播/时间标签
+  // 下沉到 StatusCarousel / TimeLabel 子组件（各自持有 statusIndex/dateTimeStr），本页不再保留这些字段与方法。
 
   // 上下滑动切换今日打卡卡片
   swipeCheckIn(dir: number): void {
@@ -879,9 +1067,7 @@ export struct ChatPage {
       Column() {
       // 日期时间 + 主题材质 pill
       Row() {
-        Text(this.dateTimeStr)
-          .fontSize(12)
-          .fontColor(themeTokens(this.theme).textTertiary)
+        TimeLabel({ hidden: this.pageHidden })
 
         Row({ space: 6 }) {
           Circle()
@@ -909,39 +1095,10 @@ export struct ChatPage {
         // 今日周打卡情况 + 连续 + 星尘（设计稿今日页时间条下方一行）
         this.weeklyCheckInRow()
 
-        // 顶部状态轮播卡：每个计划状态轮流展示
-        Row() {
-          Row({ space: 10 }) {
-            // 轮播状态点：按 UI 图，红色（停滞）用橙琥珀，黄/绿保持原健康色
-            Circle()
-              .width(8)
-              .height(8)
-              .fill(capsuleHealthColor(this.statusHealth()))
-
-            Text(this.statusText())
-              .fontSize(14)
-              .fontColor(themeTokens(this.theme).textPrimary)
-              .layoutWeight(1)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.MARQUEE })
-
-            Text('›')
-              .fontSize(16)
-              .fontColor(themeTokens(this.theme).textTertiary)
-          }
+        // 顶部状态轮播卡：每个计划状态轮流展示（P1：已下沉为 StatusCarousel 子组件，自带 3s 定时器）
+        StatusCarousel({ hidden: this.pageHidden })
           .width('100%')
-          .padding({ left: 14, right: 14, top: 12, bottom: 12 })
-          // 暖黄奶油色卡片（非暗黑主题下，比原 #F5F2ED 更黄更深一档），细黄边框；暗黑主题仍用 theme cardBg 且不描黄边
-          .backgroundColor(themeTokens(this.theme).isDark ? themeTokens(this.theme).cardBg : themeTokens(this.theme).statusCardBg)
-          .border({ width: themeTokens(this.theme).isDark ? 0 : 0.5, color: themeTokens(this.theme).statusCardBorder })
-          .borderRadius(uiTokens.cardRadius)
-          .alignItems(VerticalAlign.Center)
-          .onClick(() => {
-            this.rotateStatus();
-          })
-        }
-        .width('100%')
-        .padding({ left: 16, right: 16 })
+          .padding({ left: 16, right: 16 })
 
         // 今日打卡卡片（日检视）：上下滑动切换计划
         Row() {
@@ -970,7 +1127,7 @@ export struct ChatPage {
                 // 动画不闪断；showSkeleton（确认出卡）时不再单独显示三点，由下方骨架屏承载。
                 if (this.isGoalGenerating && !this.showSkeleton) {
                   Row() {
-                    this.loadingDots()
+                    ThreeDotLoading({ hidden: this.pageHidden })
                   }
                   .alignSelf(ItemAlign.Start)
                   .padding({ left: 16, top: 2, bottom: 4 })
@@ -978,7 +1135,7 @@ export struct ChatPage {
                 this.renderMsg(m)
                 if (this.showSkeleton) {
                   // 确认要出卡：卡片预览骨架屏（内含三点）置回复下方——卡片本就插入对话末尾
-                  this.goalSkeleton()
+                  GoalSkeleton({ hidden: this.pageHidden })
                 }
               } else {
                 this.renderMsg(m)
@@ -1241,11 +1398,11 @@ export struct ChatPage {
     this.input = '';
     this.collapseKeyboard();
     const aiId: string = 'a' + Date.now().toString();
-    // 占位 AI 消息不写文字（文字会在首 token 到达后由 streamingText 逐字填充）；
+    // 占位 AI 消息不写文字（文字会在首 token 到达后由 streamBuf.text 逐字填充）；
     // 等待期用独立的「三点跳动 loading」表示，不再叠加「正在思考…」文字。
     this.messages.push({ id: aiId, role: 'ai', kind: 'text', text: '' });
     this.streamingId = aiId;
-    this.streamingText = '';
+    this.streamBuf.text = '';
     this.scrollToBottom();
     this.saveMessages();
     // 发消息即进入「AI 工作中」三点 loading，覆盖等待首响应 + 流式 + 判断期，
@@ -1273,7 +1430,7 @@ export struct ChatPage {
         });
       }
       this.streamingId = '';
-      this.streamingText = '';
+      this.streamBuf.text = '';
       this.stopGoalLoading();
       this.saveMessages();
     });
@@ -1284,7 +1441,7 @@ export struct ChatPage {
   // historyOverride 用于「AI 继续总结」等不污染真实对话历史的场景（合成 prompt 不作为用户消息落库）。
   private streamOnce(userText: string, aiId: string, token: string, attempt: number, historyOverride?: ChatHistoryItem[], skipCaps: boolean = false): void {
     // 重置流式累积缓冲（重试场景下清残留）
-    this.streamingText = '';
+    this.streamBuf.text = '';
     this.streamingId = aiId;
     // 组装多轮上下文（同 P2.1 非流式逻辑）；historyOverride 优先
     let history: ChatHistoryItem[];
@@ -1319,11 +1476,12 @@ export struct ChatPage {
         if (text.length === 0) return;
         // 首个 token 到达：不在此停 loading。保留 isGoalGenerating 连续状态，
         // 使「判断期三点」与「首 token 前三点」共用同一套 genTimer（视觉不闪断）。
-        // 流式进行中三点由渲染条件（streamingText 非空）临时隐藏，文字即「活内容」，
+        // 流式进行中三点由渲染条件（streamBuf.text 非空）临时隐藏，文字即「活内容」，
         // 不必强行停掉再重启。
-        // 直接累积到 @State 简单字段 streamingText，dataReceive 回调里改简单类型 @State 能实时驱动 UI 逐字刷新。
+        // 直接累积到 @Observed 对象 streamBuf.text，@ObjectLink 订阅的 StreamingText 气泡局部重绘逐字刷新，
+        // 不触发 ChatPage 整页 build()（P1：绕开“数组元素替换在异步回调不刷”的坑）。
         // 不能改写 messages 数组元素——数组元素替换式更新在 dataReceive 异步回调里不触发 ForEach 重渲染。
-        this.streamingText += text;
+        this.streamBuf.text += text;
         this.scrollToBottom();
       } catch (_e) {
         // JSON 解析异常：跳过当前 chunk
@@ -1359,15 +1517,15 @@ export struct ChatPage {
     } as http.HttpRequestOptions).catch((err: BusinessError): void => {
       httpRequest.destroy();
       const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
-      // 流式期间 messages[idx].text 始终是占位「正在思考…」，实际内容在 streamingText 里
-      const hasContent: boolean = idx >= 0 && this.streamingText.length > 0;
+      // 流式期间 messages[idx].text 始终是占位「正在思考…」，实际内容在 streamBuf.text 里
+      const hasContent: boolean = idx >= 0 && this.streamBuf.text.length > 0;
 
       if (hasContent) {
         // 流式中断（已收到部分内容）：把半截内容固化进 messages，再显示重试提示
-        this.messages[idx] = { id: aiId, role: 'ai', kind: 'text', text: this.streamingText };
+        this.messages[idx] = { id: aiId, role: 'ai', kind: 'text', text: this.streamBuf.text };
         this.messages = [...this.messages];
         this.streamingId = '';
-        this.streamingText = '';
+        this.streamBuf.text = '';
         this.retryUserText = userText;
         this.retryId = aiId;
         // 连续 loading 下必须显式收尾，否则 isGoalGenerating 卡 true→三点+禁言不消失
@@ -1394,7 +1552,7 @@ export struct ChatPage {
           this.saveMessages();
         }
         this.streamingId = '';
-        this.streamingText = '';
+        this.streamBuf.text = '';
         // 终态错误（已重试仍失败）：连续 loading 下显式收尾，避免三点+禁言卡死
         this.stopGoalLoading();
       }
@@ -1404,8 +1562,8 @@ export struct ChatPage {
   // 流式结束收尾：把最终累积文本刷进气泡、清理定时器（已弃用，仅防御性清理）、规整占位 id、持久化并尝试抽取目标。
   private finishStream(aiId: string, skipCaps: boolean = false): void {
     // 本轮未拿到任何有效 AI 内容（如 LLM 不可用走兜底）：显示友好文案，而非裸「(无内容)」。
-    const finalText: string = this.streamingText.length > 0
-      ? this.streamingText
+    const finalText: string = this.streamBuf.text.length > 0
+      ? this.streamBuf.text
       : '[AI 暂时无法回复] 服务暂时不可用，请稍后再试';
     const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === aiId);
     if (idx >= 0) {
@@ -1423,7 +1581,7 @@ export struct ChatPage {
     this.saveMessages();
     // 流式结束：解绑流式字段，气泡改回读取 m.text（已由上方固化为完整内容）
     this.streamingId = '';
-    this.streamingText = '';
+    this.streamBuf.text = '';
     // A0 能力聚合：流式收尾后串行触发。此时本周 AI 回复已固化进 this.messages，
     // buildChatHistory 能取到「本周」回复作为 last_assistant，硬门据此判定是否追问才准确
     // （避免并行模式下取到上一条旧回复、误把旧追问当成本周仍在追问而压卡）。
@@ -1442,7 +1600,7 @@ export struct ChatPage {
     this.retryUserText = '';
     this.retryId = '';
     this.streamingId = '';
-    this.streamingText = '';
+    this.streamBuf.text = '';
 
     // 移除半截回复
     const idx: number = this.messages.findIndex((m: ChatMessage): boolean => m.id === oldId);
@@ -1598,151 +1756,27 @@ export struct ChatPage {
   // 目标卡片生成 loading：覆盖「LLM 判断要素充分 + 后端抽取/重拆」的等待期；
   // 期间顶部三点跳动 + 输入区禁言；post 返回（出卡/不出卡/失败）即停止。
   private startGoalLoading(): void {
-    // 仅负责：顶部三点跳动 + 输入区禁言（覆盖 LLM 判断要素充分性的等待期，防多卡）。
-    // 骨架屏由 confirmGoalSkeleton() 在「确认出卡」时才启动，避免每次 AI 回复都闪一下又消失。
-    // 幂等：dispatch 已启动时（isGoalGenerating 已 true），直接沿用同一套 genTimer，
-    // 不 clearInterval 重启——否则判断期的三点会「闪断重来」，与首 token 前不是同一组。
+    // P1：三点跳动已由 ThreeDotLoading 子组件（isGoalGenerating 控制其渲染）自带 genTimer 驱动，本页只切开关。
     if (this.isGoalGenerating) {
       return;
     }
     this.isGoalGenerating = true;
-    this.genPhase = 0;
-    if (this.genTimer !== -1) {
-      clearInterval(this.genTimer);
-    }
-    this.genTimer = setInterval((): void => {
-      this.gd0 = (this.genPhase % 3 === 0) ? -5 : 0;
-      this.gd1 = (this.genPhase % 3 === 1) ? -5 : 0;
-      this.gd2 = (this.genPhase % 3 === 2) ? -5 : 0;
-      this.genPhase = (this.genPhase + 1) % 3;
-    }, 260);
   }
 
   // 确认要出卡时才调用：渲染骨架屏（仿确认卡结构 + shimmer），给用户「卡片即将出现」的预期。
   private confirmGoalSkeleton(): void {
+    // P1：骨架屏 shimmer 由 GoalSkeleton 子组件（showSkeleton 控制其渲染）自带 skeletonTimer 驱动
     this.showSkeleton = true;
-    if (this.skeletonTimer === -1) {
-      this.skeletonTimer = setInterval((): void => {
-        this.skeletonOn = !this.skeletonOn;
-      }, 520);
-    }
   }
 
   private stopGoalLoading(): void {
-    if (this.genTimer !== -1) {
-      clearInterval(this.genTimer);
-      this.genTimer = -1;
-    }
-    if (this.skeletonTimer !== -1) {
-      clearInterval(this.skeletonTimer);
-      this.skeletonTimer = -1;
-    }
+    // P1：三点/genTimer/skeleton 已下沉到 ThreeDotLoading/GoalSkeleton 子组件，本页只切渲染开关。
     this.isGoalGenerating = false;
-    this.gd0 = 0;
-    this.gd1 = 0;
-    this.gd2 = 0;
-    this.genPhase = 0;
     this.showSkeleton = false;
-    this.skeletonOn = false;
   }
 
-  // 目标卡片生成中：三个跳动点 loading 指示器（AI 回复区最上方左侧）
-  @Builder
-  loadingDots() {
-    Row({ space: 5 }) {
-      Text('•')
-        .fontSize(13)
-        .fontColor(themeTokens(this.theme).textTertiary)
-        .translate({ y: this.gd0 })
-        .animation({ duration: 240, curve: Curve.EaseInOut })
-      Text('•')
-        .fontSize(13)
-        .fontColor(themeTokens(this.theme).textTertiary)
-        .translate({ y: this.gd1 })
-        .animation({ duration: 240, curve: Curve.EaseInOut })
-      Text('•')
-        .fontSize(13)
-        .fontColor(themeTokens(this.theme).textTertiary)
-        .translate({ y: this.gd2 })
-        .animation({ duration: 240, curve: Curve.EaseInOut })
-    }
-  }
-
-  // 目标卡片生成中的骨架屏：仿真实确认卡结构（标题/北极星/KR 行/操作按钮），
-  // 占位条做呼吸式 shimmer（skeletonOn 相位驱动），给用户「卡片即将出现」的预期。
-  @Builder
-  private goalSkeleton(): void {
-    Column() {
-      Row() {
-        Text('目标生成中…')
-          .fontSize(14)
-          .fontColor(themeTokens(this.theme).textSecondary)
-        Blank()
-        this.loadingDots()
-      }
-      .width('100%')
-      .padding({ bottom: 12 })
-
-      Column() {
-        this.skelBar(0.9, 18)
-        this.skelBar(0.66, 13)
-        this.skelKr()
-        this.skelKr()
-        this.skelKr()
-        Row({ space: 12 }) {
-          this.skelBtn()
-          this.skelBtn()
-        }
-        .margin({ top: 16 })
-      }
-      .width('100%')
-      .padding(16)
-      .backgroundColor(themeTokens(this.theme).cardBg)
-      .borderRadius(16)
-      .border({ width: 1, color: themeTokens(this.theme).inputBorder })
-    }
-    .width('100%')
-    .padding({ left: 12, right: 8 })
-  }
-
-  @Builder
-  private skelBar(w: number, h: number): void {
-    Column()
-      .width(`${w * 100}%`)
-      .height(h)
-      .borderRadius(6)
-      .backgroundColor(themeTokens(this.theme).textTertiary)
-      .opacity(this.skeletonOn ? 1 : 0.4)
-      .animation({ duration: 520, curve: Curve.EaseInOut })
-      .margin({ bottom: 10 })
-  }
-
-  @Builder
-  private skelKr(): void {
-    Row({ space: 10 }) {
-      Column()
-        .width(14).height(14).borderRadius(7)
-        .backgroundColor(themeTokens(this.theme).textTertiary)
-        .opacity(this.skeletonOn ? 1 : 0.4)
-        .animation({ duration: 520, curve: Curve.EaseInOut })
-      Column({ space: 6 }) {
-        this.skelBar(0.78, 12)
-        this.skelBar(0.58, 12)
-      }
-      .layoutWeight(1)
-    }
-    .width('100%')
-    .padding({ top: 8, bottom: 8 })
-  }
-
-  @Builder
-  private skelBtn(): void {
-    Column()
-      .width(84).height(34).borderRadius(10)
-      .backgroundColor(themeTokens(this.theme).textTertiary)
-      .opacity(this.skeletonOn ? 1 : 0.4)
-      .animation({ duration: 520, curve: Curve.EaseInOut })
-  }
+  // P1：loadingDots / goalSkeleton / skelBar / skelKr / skelBtn 已随 loading 三点与骨架屏
+  // 下沉到 ThreeDotLoading / GoalSkeleton 子组件，本页不再保留这些 @Builder。
 
   // 消息体渲染（从 ForEach 抽出，便于在「最后一条 AI 回复」上方插入 loading 行）
   @Builder
@@ -1763,9 +1797,20 @@ export struct ChatPage {
       .width('100%')
     } else if (m.kind === 'text') {
       // 占位期间 text 为空（等待期由三点 loading 表示），空文本不渲染气泡
-      if (this.displayText(m).length > 0) {
+      // P1：流式中的气泡改用 StreamingText 子组件，逐字累积只重绘该气泡（@ObjectLink 订阅 streamBuf），
+      // 不再靠 ChatPage 顶层 @State 触发整页 build()。
+      // ⚠️ 必须「只要 streamingId 命中就挂载」，不能加 `streamBuf.text.length>0` 守卫：
+      // 改 streamBuf.text 是 @Observed 细粒度更新，不会重跑 ChatPage.build()/renderMsg，
+      // 若首 token 到达前才挂载，StreamingText 实例根本不会被创建 → 文字永不出现。
+      if (m.id === this.streamingId) {
         Column() {
-          Text(this.displayText(m))
+          StreamingText({ buf: this.streamBuf })
+        }
+        .width('100%')
+        .padding({ left: 10, right: 4 })
+      } else if ((m.text ?? '').length > 0) {
+        Column() {
+          Text(m.text ?? '')
             .fontSize(15)
             .fontColor(themeTokens(this.theme).textPrimary)
             .lineHeight(24)
@@ -1787,13 +1832,6 @@ export struct ChatPage {
     } else if (m.kind === 'goal_delete') {
       this.goalDeleteCard(m)
     }
-  }
-
-  // 计算应展示的文本：流式占位期间若本消息正在流式且已有内容则显示流式文本，否则用已落库文本。
-  // 须为普通方法——@Builder 体内禁止 const/let，无法用局部变量暂存（同 613 行约定，外提为方法调用）。
-  private displayText(m: ChatMessage): string {
-    return (m.id === this.streamingId && this.streamingText.length > 0)
-      ? this.streamingText : (m.text ?? '');
   }
 
   // 最后一条 AI 消息在 this.messages 中的索引（loading 行插入其上方）
