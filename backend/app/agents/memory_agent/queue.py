@@ -13,9 +13,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Optional
+
+logger = logging.getLogger("starward.memory_agent")
 
 
 @dataclass
@@ -40,18 +43,48 @@ class MemoryQueue(ABC):
     async def get(self) -> MemoryJob:
         """阻塞取出一个任务（消费者协程调用）。"""
 
+    def task_done(self) -> None:
+        """标记当前任务处理完成（供 join 计数）。默认空实现，远端/无界队列无需。"""
+
+    async def join(self) -> None:
+        """阻塞至所有已入队任务处理完。默认空实现，远端/无界队列无需。"""
+
+
+# 进程内队列默认上限：记忆写入尖峰（高流量 / LLM 变慢）时兜住内存，
+# 超出则 enqueue 降级丢单条并告警。可按需调大或经配置覆盖。
+DEFAULT_MAXSIZE = 1000
+
 
 class InProcessQueue(MemoryQueue):
-    """进程内队列：开发/测试/单机模式。零依赖，但任务只在本进程内流转。"""
+    """进程内队列：开发/测试/单机模式。零依赖，但任务只在本进程内流转。
 
-    def __init__(self) -> None:
-        self._q: asyncio.Queue[MemoryJob] = asyncio.Queue()
+    ``maxsize`` 给队列设上限，避免记忆写入尖峰（高流量 / LLM 变慢）时无限增长
+    撑爆内存；满时 ``enqueue`` 降级丢弃单条任务并告警（不阻塞生产者，符合
+    “同步快返回”契约）。
+    """
+
+    def __init__(self, maxsize: int = DEFAULT_MAXSIZE) -> None:
+        self._maxsize = maxsize
+        self._q: asyncio.Queue[MemoryJob] = asyncio.Queue(maxsize=maxsize)
 
     def enqueue(self, job: MemoryJob) -> None:
-        self._q.put_nowait(job)
+        try:
+            self._q.put_nowait(job)
+        except asyncio.QueueFull:
+            # 背压降级：丢单条记忆（仅损失本轮丰富度），绝不阻塞主请求。
+            logger.warning(
+                "memory in-process queue full (maxsize=%d), drop job user_id=%s",
+                self._maxsize, job.user_id,
+            )
 
     async def get(self) -> MemoryJob:
         return await self._q.get()
+
+    def task_done(self) -> None:
+        self._q.task_done()
+
+    async def join(self) -> None:
+        await self._q.join()
 
 
 DEFAULT_REDIS_URL = "redis://localhost:6379/0"

@@ -310,3 +310,39 @@ def test_extract_merges_hard_facts_without_llm():
                 assert p["importance"] == 2
 
     asyncio.run(_run())
+
+
+# ── 8) P5·① 队列有界：满则降级丢弃 ─────────────────────────
+def test_inprocess_queue_full_drops():
+    """maxsize 上限生效：超出时 enqueue 降级丢单条并告警，不抛异常、不阻塞。"""
+    q = InProcessQueue(maxsize=2)
+    q.enqueue(MemoryJob(1, 10, "u1", "a1"))
+    q.enqueue(MemoryJob(1, 10, "u2", "a2"))
+    # 第 3 条应被降级丢弃，队列保持有界
+    q.enqueue(MemoryJob(1, 10, "u3", "a3"))
+    assert q._q.qsize() == 2
+
+
+# ── 9) P5·② 优雅关闭：排空再停 ─────────────────────────────
+def test_graceful_shutdown_drains(db_engine):
+    """stop_consumer 先排空队列再取消，现存任务全部被消费，不静默丢失。"""
+
+    async def _run():
+        agent = _make_agent(db_engine, "[]")
+        # 直接投递 5 条任务（绕过信号词过滤），确定性计数消费情况
+        for i in range(5):
+            agent.queue.enqueue(MemoryJob(1, 10, f"u{i}", f"a{i}"))
+        processed = []
+        original = agent._run_job
+
+        async def spy(job):
+            processed.append(job)
+            await original(job)
+
+        agent._run_job = spy
+        agent.start_consumer()
+        await agent.stop_consumer()
+        assert len(processed) == 5  # 全部被消费，无丢失
+        assert agent.queue._q.qsize() == 0  # 队列已排空
+
+    asyncio.run(_run())

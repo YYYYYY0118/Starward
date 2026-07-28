@@ -118,7 +118,11 @@ class MemoryAgent:
     async def _consume_one(self) -> None:
         """取一个任务并执行（测试/驱动用，便于确定性验证）。"""
         job = await self.queue.get()
-        await self._run_job(job)
+        try:
+            await self._run_job(job)
+        finally:
+            # 标记完成，使 queue.join() 能正确计数（优雅关闭前排空依赖它）。
+            self.queue.task_done()
 
     async def consume_loop(self) -> None:
         """本进程常驻消费循环（InProcessQueue 模式，由 lifespan 起后台 task）。"""
@@ -131,9 +135,21 @@ class MemoryAgent:
             self._consumer_task = asyncio.create_task(self.consume_loop())
 
     async def stop_consumer(self) -> None:
-        if self._consumer_task is not None:
-            self._consumer_task.cancel()
-            self._consumer_task = None
+        if self._consumer_task is None:
+            return
+        # 优雅关闭：先排空队列（等现存任务处理完），再取消常驻消费循环。
+        # 带超时保护，避免关闭阶段卡死；超时仍未处理完的任务静默丢弃
+        # （仅损失本轮记忆丰富度，绝不阻断主服务）。
+        try:
+            await asyncio.wait_for(self.queue.join(), timeout=10)
+        except asyncio.TimeoutError:
+            logger.warning("memory queue drain timed out on shutdown, remaining jobs dropped")
+        self._consumer_task.cancel()
+        try:
+            await self._consumer_task
+        except asyncio.CancelledError:
+            pass
+        self._consumer_task = None
 
     def serve(self) -> None:
         """独立 worker 进程入口（``python -m app.agents.memory_agent.worker``）。
