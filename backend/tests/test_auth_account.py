@@ -93,12 +93,42 @@ def test_phone_login_idempotent(client):
 
 
 def test_device_login_flow(client):
-    """游客设备号登录 → 携带 token 访问 /me 全链路。"""
-    r = client.post("/api/auth/device-login", json={"deviceId": "dev_test_001"})
+    """游客设备号登录（合法 UUID deviceId）→ 携带 token 访问 /me 全链路。"""
+    r = client.post(
+        "/api/auth/device-login",
+        json={"deviceId": "00000000-0000-4000-8000-000000000001"},
+    )
     assert r.status_code == 200
     token = r.json()["accessToken"]
     assert token
     assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+
+
+def test_device_login_invalid_device_id(client):
+    """deviceId 非 UUID（任意字符串）→ 400（S4：拒绝畸形/伪造标识）。"""
+    from app.routes.auth import _device_rate_limit
+
+    _device_rate_limit.clear()
+    # 畸形 deviceId
+    assert client.post("/api/auth/device-login", json={"deviceId": "dev_test_001"}).status_code == 400
+    # 空串
+    assert client.post("/api/auth/device-login", json={"deviceId": ""}).status_code == 400
+
+
+def test_device_login_rate_limited(client):
+    """同一 IP 在窗口内超过上限 → 429（S4：防伪造 deviceId 高频刷库）。"""
+    from app.routes.auth import _device_rate_limit, _DEVICE_RATE_MAX
+
+    _device_rate_limit.clear()
+    device_id = "11111111-1111-4111-8111-111111111111"
+    ok = 0
+    for _ in range(_DEVICE_RATE_MAX):
+        r = client.post("/api/auth/device-login", json={"deviceId": device_id})
+        if r.status_code == 200:
+            ok += 1
+    assert ok == _DEVICE_RATE_MAX
+    # 超出上限后拒绝
+    assert client.post("/api/auth/device-login", json={"deviceId": device_id}).status_code == 429
 
 
 def test_me_requires_token(client):

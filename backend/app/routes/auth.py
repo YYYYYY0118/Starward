@@ -10,6 +10,8 @@
 - 生产环境（ENVIRONMENT=production）未配置真实短信商时，手机号登录端点 fail-fast 返回 503，
   禁止把 dev mock 校验带上生产。
 - 短信验证码加内存级频率限制（60s/号），防爆破。
+- device-login（游客，无 token 前置）加内存级频率限制（按客户端 IP 滑动窗口）+ deviceId
+  格式校验，防伪造任意 deviceId 高频刷库建号（S4）。
 """
 import re
 import time
@@ -38,10 +40,21 @@ from app.schemas import BaseSchema
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 _PHONE_RE = re.compile(r"^1[3-9]\d{9}$")
+# device-login 的 deviceId 须为标准 UUID（前端 util.generateRandomUUID() 产物），
+# 拒绝任意字符串，缩小可被持久化的脏数据面（配合频限共同防刷库）。
+_DEVICE_ID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 
 # 手机号验证码频率限制：phone -> 上次发送时间戳(monotonic)，内存级（多 worker 不共享，MVP 够用）。
 _phone_rate_limit: Dict[str, float] = {}
 _PHONE_RATE_WINDOW: float = 60.0
+
+# device-login 频率限制：client IP -> 最近请求时间戳列表（滑动窗口），内存级（MVP 够用）。
+# 游客登录仅在 token 失效时偶发触发，60s 内 20 次上限远高于正常需求，足以挡住高频刷库。
+_device_rate_limit: Dict[str, list] = {}
+_DEVICE_RATE_WINDOW: float = 60.0
+_DEVICE_RATE_MAX: int = 20
 
 
 class DeviceLoginRequest(BaseSchema):
@@ -83,6 +96,34 @@ def _is_valid_phone(phone: str) -> bool:
     return bool(_PHONE_RE.match(phone or ""))
 
 
+def _is_valid_device_id(device_id: str) -> bool:
+    """deviceId 须为前端生成的 UUID，拒绝任意/畸形字符串。"""
+    return bool(_DEVICE_ID_RE.match(device_id or ""))
+
+
+def _client_ip(request: Request) -> str:
+    """取客户端真实 IP：优先 X-Forwarded-For（反向代理后），否则直连 IP。"""
+    xff = request.headers.get("X-Forwarded-For")
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _check_device_rate_limit(ip: str) -> None:
+    """device-login 滑动窗口频限：60s 内同 IP 超过 _DEVICE_RATE_MAX 次则 429。"""
+    now = time.monotonic()
+    hits = _device_rate_limit.get(ip, [])
+    # 修剪窗口外的时间戳
+    hits = [t for t in hits if now - t < _DEVICE_RATE_WINDOW]
+    if len(hits) >= _DEVICE_RATE_MAX:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="设备登录过于频繁，请稍后再试",
+        )
+    hits.append(now)
+    _device_rate_limit[ip] = hits
+
+
 def _issue_token(user: User, login_type: str) -> TokenResponse:
     """统一签发 JWT，login_type 标记来源（device/huawei/phone）。"""
     return TokenResponse(
@@ -122,8 +163,21 @@ async def _get_or_create_user(
 
 
 @router.post("/device-login", response_model=TokenResponse)
-async def device_login(body: DeviceLoginRequest, db: AsyncSession = Depends(get_db)):
-    """设备号登录（游客）：已存在则更新提醒选项，否则创建最小 user。返回 JWT。"""
+async def device_login(
+    body: DeviceLoginRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """设备号登录（游客）：已存在则更新提醒选项，否则创建最小 user。返回 JWT。
+
+    S4 防护：先按客户端 IP 做滑动窗口频限（防高频刷库），再校验 deviceId 格式。
+    """
+    _check_device_rate_limit(_client_ip(request))
+    if not _is_valid_device_id(body.deviceId):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="deviceId 格式不正确",
+        )
     user = await _get_or_create_user(db, {"device_id": body.deviceId}, {"device_id": body.deviceId})
     if body.reminderOptions is not None:
         user.reminderOptions = body.reminderOptions

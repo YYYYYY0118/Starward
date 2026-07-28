@@ -2,6 +2,7 @@ import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { goalRepository, setMockMode } from '../data/GoalRepository';
+import { initApiBaseUrl } from '../data/http';
 import { applySystemBarProperties } from '../utils/systemBar';
 
 const DOMAIN: number = 0x0000;
@@ -16,6 +17,8 @@ export default class EntryAbility extends UIAbility {
     this.applyMockFlag(want);
     // C2：注入 AbilityContext，使仓库加载/落盘今日打卡状态（持久化）
     goalRepository.init(this.context);
+    // S2：从 string.json 读取 api_base_url，并按 ENFORCE_HTTPS 处理 scheme（防源码硬编码明文地址）
+    initApiBaseUrl(this.context);
   }
 
   onNewWant(want: Want): void {

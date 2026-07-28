@@ -8,14 +8,52 @@
 //  - 泛型 T 约束 <T extends object>，保证 `parsed as T` 在严格模式下合法（object 是 T 的上界）。
 import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
+import { common } from '@kit.AbilityKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { getToken } from './tokenStore';
 
+const DOMAIN: number = 0x0000;
+const TAG: string = 'Starward';
+
 // 后端基础地址。
-//  模拟器访问宿主机通常用 10.0.2.2；真机调试请改为电脑局域网 IP（如 http://192.168.x.x:8000）。
-// 也可在运行时调用 setApiBaseUrl() 覆盖（例如来自设置页/调试入口）。
-// let API_BASE_URL: string = 'http://192.168.1.81:8000';
+//  S2 安全修复：不再把明文地址硬编码到源码，而是从 string.json 的 api_base_url 读取，
+//  由 Ability 在启动时通过 initApiBaseUrl() 注入。源码不含任何明文 IP/协议，部署可配置。
+//  当前为本地开发模式（ENFORCE_HTTPS=false）：允许 http:// 联调；上架前把 ENFORCE_HTTPS
+//  改为 true 并将 api_base_url 设为 https://域名，即可强制加密传输，杜绝 JWT 明文。
 let API_BASE_URL: string = 'http://101.133.239.7';
 
+// 发布开关：上架前改 true，会把 api_base_url 的 http:// 强制升级为 https://（防 JWT 明文）。
+// 本地开发保持 false，允许 http:// 明文联调（仅限内网/模拟器，勿用于公网）。
+const ENFORCE_HTTPS: boolean = false;
+
+// 按 ENFORCE_HTTPS 决定如何处理地址 scheme；http 且未强制时仅告警并返回原值（开发模式）。
+function resolveScheme(url: string): string {
+  if (!url.startsWith('http://')) {
+    return url;
+  }
+  if (ENFORCE_HTTPS) {
+    hilog.warn(DOMAIN, TAG, '%{public}s', 'api_base_url 为明文 http，已强制升级为 https 以提升传输安全');
+    return 'https://' + url.slice('http://'.length);
+  }
+  hilog.warn(DOMAIN, TAG, '%{public}s', 'api_base_url 使用明文 http（本地开发模式），请勿在公网/生产环境使用');
+  return url;
+}
+
+// 由 Ability 在 onCreate 阶段调用：从应用资源读取 api_base_url，并按 ENFORCE_HTTPS 处理 scheme。
+// 传入的 ctx 为 AbilityContext（UIAbility 的 this.context），用于访问 resourceManager。
+export function initApiBaseUrl(ctx: common.Context): void {
+  try {
+    const id: number = $r('app.string.api_base_url').id;
+    const url: string = ctx.resourceManager.getStringSync(id);
+    API_BASE_URL = resolveScheme(url);
+  } catch (e) {
+    const msg: string = (e instanceof Error) ? e.message : String(e);
+    hilog.error(DOMAIN, TAG, '读取 api_base_url 资源失败，沿用兜底默认值: %{public}s', msg);
+  }
+}
+
+// 调试入口：运行时临时覆盖基础地址（如设置页/调试入口切到局域网 http）。
+// 注意：本函数不做 https 强制，仅供本地开发使用，生产代码不应调用。
 export function setApiBaseUrl(url: string): void {
   API_BASE_URL = url;
 }

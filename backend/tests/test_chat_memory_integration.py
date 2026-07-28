@@ -8,6 +8,7 @@
 并扩展一个「捕获 messages」的 provider 供断言。
 """
 import asyncio
+import uuid
 
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -75,8 +76,8 @@ def test_memory_injected_into_system_via_endpoint(
     msgs = capture_provider.last_messages
     assert msgs is not None
     system_text = msgs[0]["content"]
-    # 承诺1：memory 拼进 system（messages[0]），且带 header 分隔
-    assert "[用户目标上下文]" in system_text
+    # 承诺1：memory 拼进 system（messages[0]），且带 header 分隔（F1 后 header 改为「用户历史记忆数据」）
+    assert "[用户历史记忆数据" in system_text
     assert "健身减脂" in system_text
     assert "进度60%" in system_text
 
@@ -91,10 +92,16 @@ def test_memory_survives_compression(
     """
     _seed_goal(db_engine)
 
+    # 注意：history 必须用「多样、不可折叠」的长文本。若用完全相同的重复内容，
+    # _sanitize_history 的 _collapse_repeated_pairs / _collapse_intra_repetition 会将其
+    # 折叠成极短文本，导致 token 数远低于 CHAT_CONTEXT_MAX_TOKENS，压缩永不触发，
+    # 该测试要验证的「压缩发生 + memory 仍保留」前提就无法成立。
     long_history = []
-    for _ in range(30):
-        long_history.append({"role": "user", "content": "目标执行细节记录" * 60})
-        long_history.append({"role": "assistant", "content": "收到，已记录你的进展" * 60})
+    for i in range(30):
+        u_user = "".join(uuid.uuid4().hex for _ in range(6))  # 192 字符非重复
+        u_ai = "".join(uuid.uuid4().hex for _ in range(6))
+        long_history.append({"role": "user", "content": f"第{i}轮目标执行上下文：{u_user}"})
+        long_history.append({"role": "assistant", "content": f"已记录第{i}轮进展：{u_ai}"})
 
     resp = client.post(
         "/api/chat",
@@ -108,7 +115,7 @@ def test_memory_survives_compression(
     system_text = msgs[0]["content"]
     # 承诺2：压缩只砍 history（messages[1:]），system 永远保住 memory
     assert "健身减脂" in system_text
-    assert "[用户目标上下文]" in system_text
+    assert "[用户历史记忆数据" in system_text
     # 且压缩确实发生了（history 中出现「已省略」占位 system）
     assert any("[较早的" in m["content"] for m in msgs)
 

@@ -16,6 +16,7 @@ import logging
 import os
 import threading
 import time
+import copy
 import uuid
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
@@ -142,9 +143,17 @@ class LangfuseTracer(Tracer):
 
 
 def redact(span: Span) -> None:
-    """落地前脱敏：截断可能含 PII 的字段（开发期默认开启，可关）。"""
+    """落地前脱敏：截断可能含 PII 的字段（开发期默认开启，可关）。
+
+    注意：先深拷贝 input/output 再改写，避免红化逻辑原地篡改调用方持有的
+    messages/output 对象（Span.input 经 set_input 存的是引用，与调用方同源，
+    原地改写会污染例如测试中捕获的 messages，导致内容被截断）。
+    """
     if not _REDACT_ENABLED:
         return
+    # 隔离：红化只作用于 span 自有副本，不影响调用方数据
+    span.input = copy.deepcopy(span.input)
+    span.output = copy.deepcopy(span.output)
     # 1) input.messages[].content
     msgs = span.input.get("messages")
     if isinstance(msgs, list):
