@@ -1,7 +1,7 @@
 // 对话页（F1 创建 / F2 打开即达 / F4 纠偏 / 周检视 的统一入口，对齐手机版 2a/2c/2d/2e）
 import { ChatMessage, Clarification, DraftStep, Goal, GoalDraftCreate, Health, KRItem, ActionItem, KRMilestone, KRMilestoneStatus, TodayStatus, TodayTask } from '../models';
 import { themeTokens, uiTokens } from '../theme';
-import { healthColor, capsuleHealthColor, goalStatusText, formatDueDays, SUCCESS_GREEN, milestoneColor } from '../utils/goalLogic';
+import { healthColor, capsuleHealthColor, goalStatusText, formatDueDays, SUCCESS_GREEN, milestoneColor, krProgress, computePlanProgress } from '../utils/goalLogic';
 import { goalRepository, RepoSnapshot, EMPTY_REPO_SNAPSHOT } from '../data/GoalRepository';
 import { post } from '../data/http';
 import { onSessionExpired } from '../data/auth';
@@ -310,8 +310,16 @@ export struct ChatPage {
   @StorageLink('persona')
   persona: string = 'gentle'; // 'gentle' 温和陪伴 / 'strict' 严格教练
   @State checkInIndex: number = 0; // 今日打卡卡片当前展示的计划索引
+  // 日检视级联进度（Task#100）：去三按钮，改 KR→m 级联 + 滑块
+  @State selectedKrIdx: number = 0;       // 当前选中的 KR 索引
+  @State selectedMilestoneIdx: number = 0; // 当前选中的里程碑 m 索引；-1 表示 KR 级（该 KR 无 m）
+  @State sliderValue: number = 0;          // 滑块当前值 0-100
+  @State checkInInited: boolean = false;   // 日检视级联是否已首次初始化（bootstrap 异步，数据就绪后 reset 一次）
+  // 级联选择下拉面板（合并 KR/m 为单入口，减小卡片占用）
+  @State pickerOpen: boolean = false;      // 下拉面板显隐
+  @State pickerStep: string = 'kr';        // 面板当前步：'kr' 选关键结果 | 'm' 选里程碑
   // ⑨ 应用级快照：仓库独占写，本页经 @StorageLink 单向读（I6）；todayStatusVersion 替代 checkInTick hack
-  @StorageLink('repoSnapshot')
+  @StorageLink('repoSnapshot') @Watch('onSnapshotChange')
   snapshot: RepoSnapshot = EMPTY_REPO_SNAPSHOT;
   @State retryUserText: string = ''; // P2.3：流式中断时保存用户输入，供重试复用
   @State retryId: string = '';       // P2.3：中断消息的 id，非空时渲染重试提示条
@@ -427,7 +435,279 @@ export struct ChatPage {
     const next: number = this.checkInIndex + dir;
     if (next >= 0 && next < this.snapshot.goals.length) {
       this.checkInIndex = next;
+      this.resetCheckInSelection();
     }
+  }
+
+  // 首次数据就绪时初始化级联选中与滑块（bootstrap 异步，aboutToAppear 时可能尚无数据）
+  onSnapshotChange(): void {
+    if (!this.checkInInited && this.snapshot.goals.length > 0) {
+      this.checkInInited = true;
+      this.resetCheckInSelection();
+    }
+  }
+
+  // 切换目标/首次就绪时重置级联选中并同步滑块到当前选中节点
+  resetCheckInSelection(): void {
+    const goals: ReadonlyArray<Goal> = this.snapshot.goals;
+    if (goals.length === 0) {
+      this.selectedKrIdx = 0;
+      this.selectedMilestoneIdx = -1;
+      this.sliderValue = 0;
+      return;
+    }
+    this.selectedKrIdx = 0;
+    const g: Goal = this.getCheckInGoal();
+    const krs: KRItem[] = g.krs ?? [];
+    const firstKr: KRItem | undefined = krs.length > 0 ? krs[0] : undefined;
+    // 选中 KR 无 m → milestoneIdx=-1（KR 级）；有 m → 0（第一个 m）
+    const hasM: boolean = !!(firstKr && firstKr.milestones && firstKr.milestones.length > 0);
+    this.selectedMilestoneIdx = hasM ? 0 : -1;
+    this.sliderValue = this.currentProgressBaseline();
+  }
+
+  // 当前级联选中节点的进度基线（驱动滑块初始值）
+  currentProgressBaseline(): number {
+    const g: Goal = this.getCheckInGoal();
+    if (g.type === 'long' && g.krs && g.krs.length > 0) {
+      const kr: KRItem = g.krs[this.selectedKrIdx] ?? g.krs[0];
+      if (this.selectedMilestoneIdx >= 0 && kr.milestones && this.selectedMilestoneIdx < kr.milestones.length) {
+        const m: KRMilestone = kr.milestones[this.selectedMilestoneIdx];
+        if (typeof m.progress === 'number') {
+          return m.progress;
+        }
+        const s: KRMilestoneStatus = m.status ?? 'todo';
+        if (s === 'done') {
+          return 100;
+        }
+        if (s === 'active') {
+          return 50;
+        }
+        return 0;
+      }
+      return krProgress(kr); // KR 级（无 m 或量化型）
+    }
+    return computePlanProgress(g); // 短期目标
+  }
+
+  // 是否叶子 m 模式（滑块直接写 m.progress；否则 KR 级/短期目标仅本地+打卡）
+  isLeafMilestoneMode(): boolean {
+    const g: Goal = this.getCheckInGoal();
+    if (g.type !== 'long' || !g.krs || g.krs.length === 0) {
+      return false;
+    }
+    const kr: KRItem = g.krs[this.selectedKrIdx] ?? g.krs[0];
+    return this.selectedMilestoneIdx >= 0 && !!kr.milestones && this.selectedMilestoneIdx < kr.milestones.length;
+  }
+
+  // 选 KR：重置 m 为第一个（或-1），同步滑块
+  selectKr(idx: number): void {
+    const g: Goal = this.getCheckInGoal();
+    const krs: KRItem[] = g.krs ?? [];
+    if (idx < 0 || idx >= krs.length) {
+      return;
+    }
+    this.selectedKrIdx = idx;
+    const kr: KRItem = krs[idx];
+    const hasM: boolean = !!(kr.milestones && kr.milestones.length > 0);
+    this.selectedMilestoneIdx = hasM ? 0 : -1;
+    this.sliderValue = this.currentProgressBaseline();
+  }
+
+  // 选 m：同步滑块到该 m 进度
+  selectMilestone(idx: number): void {
+    const g: Goal = this.getCheckInGoal();
+    const krs: KRItem[] = g.krs ?? [];
+    const kr: KRItem | undefined = krs[this.selectedKrIdx];
+    if (!kr || !kr.milestones || idx < 0 || idx >= kr.milestones.length) {
+      return;
+    }
+    this.selectedMilestoneIdx = idx;
+    this.sliderValue = this.currentProgressBaseline();
+  }
+
+  // 滑块 onChange 统一处理：写入选中节点 + 标今日打卡成功（桥接连续天数/周打卡点）
+  // 用户决策：进度有增长即打卡成功 → >0 视为完成，连续天数/周打卡点联动
+  onProgressSliderChange(value: number): void {
+    const clamped: number = Math.max(0, Math.min(100, Math.round(value)));
+    this.sliderValue = clamped;
+    const gid: string = this.getCheckInGoal().id;
+    if (this.isLeafMilestoneMode()) {
+      goalRepository.setMilestoneProgress(gid, this.selectedKrIdx, this.selectedMilestoneIdx, clamped);
+    }
+    // KR 级 / 短期目标：Task#100 仅本地 sliderValue + 标打卡；Task#101 落 ProgressRecord
+    if (clamped > 0) {
+      this.setTodayStatus(gid, 'done');
+    }
+  }
+
+  // 短期目标行动勾选：翻转 done + 标打卡
+  onToggleAction(actionIdx: number): void {
+    const gid: string = this.getCheckInGoal().id;
+    goalRepository.toggleAction(gid, actionIdx);
+    this.setTodayStatus(gid, 'done');
+  }
+
+  // ===== 级联选择下拉面板（合并 KR/m 单入口，Task#110）=====
+  // 入口按钮显示的当前选中标签：「KR标题」或「KR标题 · m标题」
+  currentSelectionLabel(): string {
+    const krs: KRItem[] = this.getCheckInKrs();
+    if (krs.length === 0) {
+      return '目标进度';
+    }
+    const kr: KRItem = krs[this.selectedKrIdx] ?? krs[0];
+    if (this.selectedMilestoneIdx >= 0 && kr.milestones && this.selectedMilestoneIdx < kr.milestones.length) {
+      const m: KRMilestone = kr.milestones[this.selectedMilestoneIdx];
+      return `${kr.title} · ${m.title}`;
+    }
+    return kr.title;
+  }
+
+  // 入口按钮点击：展开/收起下拉面板（展开时回到 KR 步）
+  togglePicker(): void {
+    if (this.pickerOpen) {
+      this.pickerOpen = false;
+    } else {
+      this.pickerStep = 'kr';
+      this.pickerOpen = true;
+    }
+  }
+
+  // 面板内选 KR：复用 selectKr 同步选中与滑块；该 KR 有 m → 切到 m 步，无 m → 收起
+  pickKr(idx: number): void {
+    this.selectKr(idx);
+    if (this.currentKrHasMilestones()) {
+      this.pickerStep = 'm';
+    } else {
+      this.pickerOpen = false;
+    }
+  }
+
+  // 面板内选 m：复用 selectMilestone 同步；选完收起
+  pickMilestone(idx: number): void {
+    this.selectMilestone(idx);
+    this.pickerOpen = false;
+  }
+
+  // ===== checkInCard 级联 UI 辅助（@Builder 内禁 const/let，数据经方法外提）=====
+  getCheckInKrs(): KRItem[] {
+    return this.getCheckInGoal().krs ?? [];
+  }
+
+  getCheckInActions(): ActionItem[] {
+    return this.getCheckInGoal().actions ?? [];
+  }
+
+  isLongGoalWithKrs(): boolean {
+    const g: Goal = this.getCheckInGoal();
+    return g.type === 'long' && !!g.krs && g.krs.length > 0;
+  }
+
+  currentKrHasMilestones(): boolean {
+    if (!this.isLongGoalWithKrs()) {
+      return false;
+    }
+    const krs: KRItem[] = this.getCheckInKrs();
+    const kr: KRItem = krs[this.selectedKrIdx] ?? krs[0];
+    return !!kr.milestones && kr.milestones.length > 0;
+  }
+
+  currentKrMilestones(): KRMilestone[] {
+    const krs: KRItem[] = this.getCheckInKrs();
+    if (krs.length === 0) {
+      return [];
+    }
+    const kr: KRItem = krs[this.selectedKrIdx] ?? krs[0];
+    return kr.milestones ?? [];
+  }
+
+  // 浮层级联选择器（局部 Stack + 绝对定位浮层，不占布局空间/不撑开卡片；先 KR → 选中切 m 带「‹ 返回」，选中即收起）
+  // 不用 bindMenu：其 content 不支持 @State 动态切换，选 KR 后 pickerStep 变化会被 ArkUI 关掉 menu
+  // @Builder 内禁 const/let，数据经 getCheckInKrs/currentKrMilestones 方法外提
+  @Builder pickerDropdownBuilder() {
+    Column({ space: 0 }) {
+      // 标题行（m 步带返回 KR）
+      Row({ space: 10 }) {
+        if (this.pickerStep === 'm') {
+          Text('‹ 返回')
+            .fontSize(13)
+            .fontColor(uiTokens.accentGold)
+            .onClick(() => { this.pickerStep = 'kr'; })
+        }
+        Text(this.pickerStep === 'kr' ? '选择关键结果' : '选择里程碑')
+          .fontSize(13)
+          .fontColor(themeTokens(this.theme).textSecondary)
+          .layoutWeight(1)
+      }
+      .width('100%')
+      .padding({ left: 14, right: 14, bottom: 8 })
+
+      // 列表区（限高滚动，避免选项多撑太高）
+      Scroll() {
+        Column({ space: 4 }) {
+          if (this.pickerStep === 'kr') {
+            ForEach(this.getCheckInKrs(), (kr: KRItem, idx: number) => {
+              Row({ space: 10 }) {
+                Text(kr.title)
+                  .fontSize(14)
+                  .fontColor(this.selectedKrIdx === idx ? uiTokens.accentGold : themeTokens(this.theme).textInk)
+                  .layoutWeight(1)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                if (this.selectedKrIdx === idx) {
+                  Text('✓')
+                    .fontSize(14)
+                    .fontColor(uiTokens.accentGold)
+                }
+              }
+              .width('100%')
+              .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+              .backgroundColor(this.selectedKrIdx === idx ? themeTokens(this.theme).optionBtnBg : 'rgba(0,0,0,0)')
+              .borderRadius(10)
+              .onClick(() => { this.pickKr(idx); })
+            }, (kr: KRItem, idx: number) => 'kr' + idx.toString())
+          } else {
+            ForEach(this.currentKrMilestones(), (m: KRMilestone, idx: number) => {
+              Row({ space: 10 }) {
+                Text(m.title)
+                  .fontSize(14)
+                  .fontColor(this.selectedMilestoneIdx === idx ? uiTokens.accentGold : themeTokens(this.theme).textInk)
+                  .layoutWeight(1)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                if (this.selectedMilestoneIdx === idx) {
+                  Text('✓')
+                    .fontSize(14)
+                    .fontColor(uiTokens.accentGold)
+                }
+              }
+              .width('100%')
+              .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+              .backgroundColor(this.selectedMilestoneIdx === idx ? themeTokens(this.theme).optionBtnBg : 'rgba(0,0,0,0)')
+              .borderRadius(10)
+              .onClick(() => { this.pickMilestone(idx); })
+            }, (m: KRMilestone, idx: number) => 'm' + idx.toString())
+          }
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+      .constraintSize({ maxHeight: 220 })
+      .scrollBar(BarState.Off)
+    }
+    .width('100%')
+    .padding({ top: 10, bottom: 10 })
+    .backgroundColor(themeTokens(this.theme).cardBg)
+    .borderRadius(uiTokens.pillRadius)
+    .border({
+      width: 0.5,
+      color: themeTokens(this.theme).isDark ? uiTokens.btnBorderDark : uiTokens.btnBorderLight
+    })
+    // 绝对定位浮在入口正下方：position 脱离文档流→不撑高卡片；zIndex 置顶盖住下方滑块
+    .position({ x: 0, y: '100%' })
+    .zIndex(100)
+    .shadow({ radius: 16, color: 'rgba(0,0,0,0.18)' })
   }
 
   // 读取某计划的今日打卡状态（源真相在仓库；todayStatusVersion 仅用于建立响应式依赖）
@@ -467,9 +747,17 @@ export struct ChatPage {
     return this.getCheckInGoal()?.todayTask;
   }
 
+  // 日检视快捷进度三选项：固定前端常量，不依赖后端 todayTask.options（后端常缺该字段导致按钮不显示）
+  private readonly todayOptions: string[] = ['完成', '做了一部分', '没做'];
+
   // 选项索引映射为今日状态
   optionStatus(idx: number): TodayStatus {
     return idx === 0 ? 'done' : idx === 1 ? 'partial' : 'skipped';
+  }
+
+  // 今日打卡选项是否当前已选（三按钮高亮用）
+  isTodayOptionActive(idx: number): boolean {
+    return this.currentTodayStatus(this.getCheckInGoal().id) === this.optionStatus(idx);
   }
 
 
@@ -757,36 +1045,34 @@ export struct ChatPage {
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
-      // 快捷选项按钮
+      // 级联进度（Task#110）：长期目标单入口 → 底部 Sheet 级联选 KR→m；短期 actions 勾选 + 滑块
+      // 今日打卡三按钮（轻量）：完成 / 做了一部分 / 没做（直接标今日状态，桥接连续天数）
       Row({ space: 10 }) {
-        ForEach(this.getCheckInTask()?.options ?? ['完成', '做了一部分', '没做...'], (opt: string, idx: number) => {
-          Button() {
+        ForEach(this.todayOptions, (opt: string, idx: number) => {
+          Row() {
             Text(opt)
               .fontSize(14)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(
-                this.currentTodayStatus(this.getCheckInGoal().id) === this.optionStatus(idx)
-                  ? uiTokens.selectedBtnText
-                  : themeTokens(this.theme).textInk
-              )
+              .fontColor(this.isTodayOptionActive(idx) ? uiTokens.selectedBtnText : themeTokens(this.theme).textInk)
           }
-            .backgroundColor(
-              this.currentTodayStatus(this.getCheckInGoal().id) === this.optionStatus(idx)
-                ? uiTokens.selectedBtnBg
-                : themeTokens(this.theme).optionBtnBg
-            )
-            .borderRadius(uiTokens.pillRadius)
-            .padding({ left: 18, right: 18, top: 10, bottom: 10 })
-            .border({
-              width: this.currentTodayStatus(this.getCheckInGoal().id) === this.optionStatus(idx) ? 0 : 0.5,
-              color: themeTokens(this.theme).isDark ? uiTokens.btnBorderDark : uiTokens.btnBorderLight
-            })
-            .onClick(() => {
-              this.setTodayStatus(this.getCheckInGoal().id, this.optionStatus(idx));
-            })
-        }, (opt: string, idx: number) => opt + idx)
+          .height(42)
+          .layoutWeight(1)
+          .justifyContent(FlexAlign.Center)
+          .backgroundColor(this.isTodayOptionActive(idx) ? uiTokens.selectedBtnBg : themeTokens(this.theme).optionBtnBg)
+          .borderRadius(uiTokens.pillRadius)
+          .border({
+            width: 0.5,
+            color: this.isTodayOptionActive(idx)
+              ? uiTokens.selectedBtnBg
+              : (themeTokens(this.theme).isDark ? uiTokens.btnBorderDark : uiTokens.btnBorderLight)
+          })
+          .onClick(() => {
+            this.setTodayStatus(this.getCheckInGoal().id, this.optionStatus(idx));
+          })
+        }, (opt: string, idx: number) => 'opt_' + idx.toString())
       }
       .width('100%')
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
     }
     .width('100%')
     .padding({ left: 20, right: 20, top: 18, bottom: 18 })
@@ -1340,6 +1626,7 @@ export struct ChatPage {
         .alignItems(HorizontalAlign.Center)
         .hitTestBehavior(HitTestMode.Transparent)
       }
+
     }
     .width('100%')
     .height('100%')

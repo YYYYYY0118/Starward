@@ -1,22 +1,49 @@
 // 长期目标详情 Sheet（底部上拉弹窗）。由 BoardPage 配合 BottomSheet 使用，
 // 自身负责 70% 高度、顶部圆角与上滑过渡；关闭通过 @Link show 反写。
+import { goalRepository, RepoSnapshot, EMPTY_REPO_SNAPSHOT } from '../data/GoalRepository';
 import { Goal, KRItem, KRMilestone } from '../models';
 import { themeTokens, uiTokens } from '../theme';
-import { milestoneColor, milestoneLabel, ACCENT_WARN, SUCCESS_GREEN, SUCCESS_BG, krProgress, computePlanProgress } from '../utils/goalLogic';
+import { milestoneColor, milestoneLabel, deriveMilestoneStatus, ACCENT_WARN, SUCCESS_GREEN, SUCCESS_BG, krProgress, computePlanProgress } from '../utils/goalLogic';
 
 @Component
 export struct LongGoalDetailSheet {
   goal: Goal = {} as Goal;
   @Link show: boolean;
+  @StorageLink('repoSnapshot') @Watch('syncLiveGoal') repoSnapshot: RepoSnapshot = EMPTY_REPO_SNAPSHOT;
+  @State liveGoal: Goal = {} as Goal;
   @StorageLink('theme')
   theme: string = 'liquid';
 
+  @State editingKey: string = '';        // 详情页正在拖动设进度的 m（'km_<krIdx>_<mIdx>'）
+  @State dragProgress: number = 0;       // 拖动中的临时进度 0-100
+  @State dragging: boolean = false;      // 是否处于水平拖动中（解耦"松手退出放大态"与"松手保存"，避免时序竞争漏存）
+  private panLastX: number = 0;           // 拖动差分基准 x（非 @State，仅手势回调内用）
+
+  aboutToAppear(): void {
+    // 兜底：先用父传真实 goal 初始化，避免 repoSnapshot 未就绪时 liveGoal 为空对象导致 build 崩
+    this.liveGoal = this.goal;
+    this.syncLiveGoal();
+  }
+
+  // 数据源切到全局 repoSnapshot：详情页打开后 repository 变化（如拖动设 m 进度会重建快照），
+  // 这里按 goal.id 取出最新 goal 同步到 liveGoal，使圆点 status / KR 进度条 / 总进度一起刷新
+  syncLiveGoal(): void {
+    const found: Goal | undefined = this.repoSnapshot.goals.find((g: Goal): boolean => String(g.id) === String(this.goal.id));
+    if (found) {
+      // 关键：必须赋「新引用」的 goal。仓库 setMilestoneProgress 改的是同一批对象引用，
+      // publishSnapshot 虽生成新 RepoSnapshot 实例，但 goals 里仍是同一 goal 引用，
+      // 若直接 this.liveGoal = found（同引用），@State 判定无变化 → build 不重渲 →
+      // 圆点 status / KR 进度 / 总进度全卡旧值。深拷贝生成新对象，嵌套 progress/status 取最新值。
+      this.liveGoal = JSON.parse(JSON.stringify(found)) as Goal;
+    }
+  }
+
   // 跨所有 KR 找进行中的关键步骤标题（副标题用）
   getActiveMilestoneTitle(): string {
-    const krs: KRItem[] = this.goal.krs ?? [];
+    const krs: KRItem[] = this.liveGoal.krs ?? [];
     for (const kr of krs) {
       const ms: KRMilestone[] = kr.milestones ?? [];
-      const active: KRMilestone | undefined = ms.find((m: KRMilestone): boolean => m.status === 'active');
+      const active: KRMilestone | undefined = ms.find((m: KRMilestone): boolean => deriveMilestoneStatus(m) === 'active');
       if (active) {
         return active.title;
       }
@@ -26,11 +53,36 @@ export struct LongGoalDetailSheet {
 
   // 目标总进度：与 BoardPage 卡片同口径（短期=行动完成率 / 长期=各 KR 进度均值）
   overallProgress(): number {
-    return computePlanProgress(this.goal);
+    return computePlanProgress(this.liveGoal);
   }
 
   hasKrs(): boolean {
-    return this.goal.krs !== undefined && this.goal.krs.length > 0;
+    return this.liveGoal.krs !== undefined && this.liveGoal.krs.length > 0;
+  }
+
+  // 详情页 m 项：长按放大 + 左右拖动设进度
+  mKey(krIdx: number, mIdx: number): string {
+    return 'km_' + krIdx.toString() + '_' + mIdx.toString();
+  }
+
+  isMEditing(krIdx: number, mIdx: number): boolean {
+    return this.editingKey === this.mKey(krIdx, mIdx);
+  }
+
+  mDisplayProgress(m: KRMilestone, krIdx: number, mIdx: number): number {
+    return this.isMEditing(krIdx, mIdx) ? this.dragProgress : (m.progress ?? 0);
+  }
+
+  // 拖动收尾：松手(onActionEnd)或被中断(onActionCancel)都走这里，确保进度必落库（避免"松手变回0"）。
+  // 仅在本次手势会话确实开始过拖动(dragging=true)时才写；写完后复位状态。
+  commitDrag(krIdx: number, mIdx: number): void {
+    if (!this.dragging) {
+      return;
+    }
+    this.dragging = false;
+    const p: number = Math.round(this.dragProgress);
+    goalRepository.setMilestoneProgress(this.liveGoal.id, krIdx, mIdx, p);
+    this.editingKey = '';
   }
 
   build() {
@@ -59,7 +111,7 @@ export struct LongGoalDetailSheet {
             .alignSelf(ItemAlign.Start)
 
           // 标题
-          Text(this.goal.title)
+          Text(this.liveGoal.title)
             .fontSize(24)
             .fontWeight(FontWeight.Bold)
             .fontColor(themeTokens(this.theme).textPrimary)
@@ -96,13 +148,13 @@ export struct LongGoalDetailSheet {
           .alignItems(HorizontalAlign.Start)
 
           // 北极星指标
-          if (this.goal.polaris) {
+          if (this.liveGoal.polaris) {
             Column({ space: 6 }) {
               Text('北极星指标')
                 .fontSize(12)
                 .fontColor(themeTokens(this.theme).textTertiary)
                 .alignSelf(ItemAlign.Start)
-              Text(this.goal.polaris)
+              Text(this.liveGoal.polaris)
                 .fontSize(16)
                 .fontColor(themeTokens(this.theme).textPrimary)
                 .alignSelf(ItemAlign.Start)
@@ -118,15 +170,15 @@ export struct LongGoalDetailSheet {
                 .fontSize(12)
                 .fontColor(themeTokens(this.theme).textTertiary)
                 .alignSelf(ItemAlign.Start)
-              ForEach(this.goal.krs ?? [], (kr: KRItem, idx: number) => {
+              ForEach(this.liveGoal.krs ?? [], (kr: KRItem, idx: number) => {
                 Column({ space: 6 }) {
                   Row({ space: 8 }) {
                     Text(kr.title)
                       .fontSize(15)
                       .fontColor(themeTokens(this.theme).textPrimary)
                       .layoutWeight(1)
-                    if (kr.kr) {
-                      Text(`${krProgress(kr.kr)}%`)
+                    if (kr.kr || (kr.milestones && kr.milestones.length > 0)) {
+                      Text(`${krProgress(kr)}%`)
                         .fontSize(13)
                         .fontWeight(FontWeight.Bold)
                         .fontColor(uiTokens.accentGold)
@@ -136,7 +188,7 @@ export struct LongGoalDetailSheet {
                   if (kr.kr) {
                     Row() {
                       Row()
-                        .width(`${krProgress(kr.kr)}%`)
+                        .width(`${krProgress(kr)}%`)
                         .height('100%')
                         .backgroundColor(uiTokens.accentGold)
                         .borderRadius(2)
@@ -148,50 +200,90 @@ export struct LongGoalDetailSheet {
                     .borderRadius(2)
                   }
                   if (kr.milestones && kr.milestones.length > 0) {
-                    ForEach(kr.milestones, (m: KRMilestone) => {
-                      Row({ space: 10 }) {
-                        Circle()
-                          .width(10)
-                          .height(10)
-                          .fill(milestoneColor(m.status ?? 'todo'))
-                          .margin({ top: 4 })
-                        Column({ space: 2 }) {
+                    ForEach(kr.milestones, (m: KRMilestone, i: number) => {
+                      Stack({ alignContent: Alignment.Start }) {
+                        // 进度填充：左侧深色、右侧留浅底，按完成度从左侧延展（不整体变色）
+                        Row() {}
+                          .width(`${Math.round(this.mDisplayProgress(m, idx, i))}%`)
+                          .height('100%')
+                          .backgroundColor('rgba(212,175,90,0.5)')
+                          .borderRadius(uiTokens.pillRadius)
+                        // 内容层（透明背景，浮于填充之上）
+                        Row({ space: 8 }) {
+                          Circle()
+                            .width(8)
+                            .height(8)
+                            .fill(milestoneColor(deriveMilestoneStatus(m)))
                           Text(m.title)
                             .fontSize(13)
-                            .fontColor(m.status === 'todo' ? themeTokens(this.theme).textTertiary : themeTokens(this.theme).textPrimary)
-                            .width('100%')
-                          if (m.note) {
-                            Text(`${milestoneLabel(m.status ?? 'todo')} · ${m.note}`)
-                              .fontSize(12)
-                              .fontColor(m.status === 'active' ? ACCENT_WARN : themeTokens(this.theme).textTertiary)
-                              .width('100%')
-                          }
+                            .fontColor(themeTokens(this.theme).textPrimary)
+                            .layoutWeight(1)
+                            .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          Text(`${Math.round(this.mDisplayProgress(m, idx, i))}%`)
+                            .fontSize(12)
+                            .fontColor(themeTokens(this.theme).textSecondary)
+                            .textAlign(TextAlign.End)
                         }
-                        .layoutWeight(1)
-                        .alignItems(HorizontalAlign.Start)
+                        .width('100%')
+                        .height('100%')
+                        .padding({ left: 14, right: 14 })
                       }
                       .width('100%')
-                    }, (m: KRMilestone, i: number) => 'km_' + idx.toString() + '_' + i.toString())
+                      .height(44)
+                      .borderRadius(uiTokens.pillRadius)
+                      .backgroundColor('rgba(212,175,90,0.12)')
+                      .scale({ x: this.isMEditing(idx, i) ? 1.06 : 1.0, y: this.isMEditing(idx, i) ? 1.06 : 1.0 })
+                      .animation({ duration: 160, curve: Curve.EaseOut })
+                      // 长按放大 + 水平拖动设进度：统一由 PanGesture 处理（按下即进入放大编辑态，拖动设进度，松手保存）。
+                      // ⚠️ 不要用 LongPress + Pan 组合：同一根手指上 LongPress 识别成功后，Pan 收不到后续 move 事件，
+                      //    onActionUpdate 不触发 → dragProgress 卡在初始值 → 松手存回原值（"松手变0"假象，四轮未决根因）。
+                      //    Pan 的 distance:5 保证纯点击（无 5px 移动）不触发，等价于"按住胶囊才放大/拖动"，与长按诉求一致。
+                      .priorityGesture(
+                        PanGesture({ direction: PanDirection.Horizontal, distance: 5 })
+                          .onActionStart((e: GestureEvent) => {
+                            this.dragging = true;
+                            if (this.editingKey !== this.mKey(idx, i)) {
+                              this.editingKey = this.mKey(idx, i);
+                              this.dragProgress = this.liveGoal.krs?.[idx]?.milestones?.[i]?.progress ?? 0;
+                            }
+                            this.panLastX = e.offsetX;
+                          })
+                          .onActionUpdate((e: GestureEvent) => {
+                            if (!this.dragging) {
+                              return;
+                            }
+                            this.dragProgress = Math.max(0, Math.min(100, this.dragProgress + (e.offsetX - this.panLastX) / 2));
+                            this.panLastX = e.offsetX;
+                          })
+                          .onActionEnd(() => {
+                            this.commitDrag(idx, i);
+                          })
+                          .onActionCancel(() => {
+                            this.commitDrag(idx, i);
+                          })
+                      )
+                    }, (m: KRMilestone, i: number) => 'km_' + idx.toString() + '_' + i.toString() + '_' + (m.progress ?? 0).toString())
                   }
                 }
                 .width('100%')
                 .padding(10)
                 .backgroundColor(themeTokens(this.theme).bubbleAi)
                 .borderRadius(12)
-              }, (kr: KRItem, idx: number) => 'kr_' + idx.toString())
+              }, (kr: KRItem, idx: number) => 'kr_' + idx.toString() + '_' + krProgress(kr).toString())
             }
             .width('100%')
             .alignItems(HorizontalAlign.Start)
           }
 
           // AI 评估
-          if (this.goal.aiAssessment) {
+          if (this.liveGoal.aiAssessment) {
             Column({ space: 6 }) {
               Text('AI 可行性评估')
                 .fontSize(12)
                 .fontColor(SUCCESS_GREEN)
                 .alignSelf(ItemAlign.Start)
-              Text(this.goal.aiAssessment)
+              Text(this.liveGoal.aiAssessment)
                 .fontSize(14)
                 .fontColor(SUCCESS_GREEN)
                 .alignSelf(ItemAlign.Start)
@@ -204,7 +296,7 @@ export struct LongGoalDetailSheet {
           }
 
           // 起止时间
-          Text(`开始 ${this.goal.startDate ?? '-'} · 目标 ${this.goal.endDate ?? '-'}`)
+          Text(`开始 ${this.liveGoal.startDate ?? '-'} · 目标 ${this.liveGoal.endDate ?? '-'}`)
             .fontSize(12)
             .fontColor(themeTokens(this.theme).textTertiary)
             .alignSelf(ItemAlign.Start)
@@ -218,14 +310,13 @@ export struct LongGoalDetailSheet {
       }
       .width('100%')
       .layoutWeight(1)
-      .scrollBar(BarState.Off)
+      .scrollBar(BarState.Auto)
       .align(Alignment.TopStart)
     }
     .width('100%')
-    .height('70%')
+    .height('100%')
     .backgroundColor(themeTokens(this.theme).sheetBg)
     .borderRadius({ topLeft: uiTokens.sheetRadius, topRight: uiTokens.sheetRadius })
-    .hitTestBehavior(HitTestMode.Block)
     .transition(TransitionEffect.translate({ y: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }))
   }
 }

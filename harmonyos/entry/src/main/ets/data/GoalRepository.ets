@@ -13,6 +13,7 @@ import {
   WeeklyReport,
   DeviationType,
   DeviationSeverity,
+  KRItem,
   buildGoalFromDraft,
   goals,
   parkItems,
@@ -61,6 +62,11 @@ export interface GoalRepository {
   // —— 今日打卡状态（源真相在仓库，本地 preferences 持久化）——
   getTodayStatus(goalId: string): TodayStatus;
   setTodayStatus(goalId: string, status: TodayStatus): void;
+  // —— 日检视卡片级联进度写入（Task#100 本地版；Task#101 改调 POST /api/goals/{id}/progress）——
+  // 叶子 m 进度：可变改 m.progress + notify（UI 经 snapshot 重渲刷新）
+  setMilestoneProgress(goalId: string, krIdx: number, mIdx: number, progress: number): void;
+  // 短期目标行动勾选：翻转 action.done + notify
+  toggleAction(goalId: string, actionIdx: number): void;
   // —— 今日打卡版本号（⑨：驱动快照 todayStatusVersion，替代消费者 tick hack）——
   getTodayVersion(): number;
   // —— 变更订阅（异步后端 / C2 打卡持久化刷新 UI 用）——
@@ -321,7 +327,7 @@ class MockGoalRepository implements GoalRepository {
   }
 
   getGoalById(id: string): Goal | undefined {
-    return this._goals.find((g: Goal) => g.id === id);
+    return this._goals.find((g: Goal) => String(g.id) === String(id));
   }
 
   async createGoal(draft: GoalDraftCreate): Promise<void> {
@@ -368,6 +374,35 @@ class MockGoalRepository implements GoalRepository {
   setTodayStatus(goalId: string, status: TodayStatus): void {
     this._today.set(goalId, status);
     this._todayVersion++;
+    this.notify();
+  }
+
+  setMilestoneProgress(goalId: string, krIdx: number, mIdx: number, progress: number): void {
+    // Task#100 本地版：可变改 m.progress + notify（UI 经 publishSnapshot 重建 RepoSnapshot 重渲）。
+    // Task#101 将改为调 POST /api/goals/{id}/progress 持久化。
+    const g: Goal | undefined = this._goals.find((x: Goal): boolean => String(x.id) === String(goalId));
+    if (!g || !g.krs || krIdx < 0 || krIdx >= g.krs.length) {
+      return;
+    }
+    const kr: KRItem = g.krs[krIdx];
+    if (!kr.milestones || mIdx < 0 || mIdx >= kr.milestones.length) {
+      return;
+    }
+    const clamped: number = Math.max(0, Math.min(100, Math.round(progress)));
+    // 圆点颜色随进度联动（用户选 C）：progress=0→todo(灰) / 0<progress<100→active(蓝) / =100→done(绿)
+    const m = kr.milestones[mIdx];
+    m.progress = clamped;
+    m.status = clamped >= 100 ? 'done' : clamped > 0 ? 'active' : 'todo';
+    this.notify();
+  }
+
+  toggleAction(goalId: string, actionIdx: number): void {
+    // 短期目标行动勾选：翻转 done + notify（computePlanProgress 据此重算目标进度）。
+    const g: Goal | undefined = this._goals.find((x: Goal): boolean => String(x.id) === String(goalId));
+    if (!g || !g.actions || actionIdx < 0 || actionIdx >= g.actions.length) {
+      return;
+    }
+    g.actions[actionIdx].done = !g.actions[actionIdx].done;
     this.notify();
   }
 
@@ -480,7 +515,7 @@ class HttpGoalRepository implements GoalRepository {
   }
 
   getGoalById(id: string): Goal | undefined {
-    return this._goals.find((g: Goal) => g.id === id);
+    return this._goals.find((g: Goal) => String(g.id) === String(id));
   }
 
   async createGoal(draft: GoalDraftCreate): Promise<void> {
@@ -531,6 +566,35 @@ class HttpGoalRepository implements GoalRepository {
   setTodayStatus(goalId: string, status: TodayStatus): void {
     this._today.set(goalId, status);
     this._todayVersion++;
+    this.notify();
+  }
+
+  setMilestoneProgress(goalId: string, krIdx: number, mIdx: number, progress: number): void {
+    // Task#100 本地版：可变改 m.progress + notify（UI 经 publishSnapshot 重建 RepoSnapshot 重渲）。
+    // Task#101 将改为调 POST /api/goals/{id}/progress 持久化。
+    const g: Goal | undefined = this._goals.find((x: Goal): boolean => String(x.id) === String(goalId));
+    if (!g || !g.krs || krIdx < 0 || krIdx >= g.krs.length) {
+      return;
+    }
+    const kr: KRItem = g.krs[krIdx];
+    if (!kr.milestones || mIdx < 0 || mIdx >= kr.milestones.length) {
+      return;
+    }
+    const clamped: number = Math.max(0, Math.min(100, Math.round(progress)));
+    // 圆点颜色随进度联动（用户选 C）：progress=0→todo(灰) / 0<progress<100→active(蓝) / =100→done(绿)
+    const m = kr.milestones[mIdx];
+    m.progress = clamped;
+    m.status = clamped >= 100 ? 'done' : clamped > 0 ? 'active' : 'todo';
+    this.notify();
+  }
+
+  toggleAction(goalId: string, actionIdx: number): void {
+    // 短期目标行动勾选：翻转 done + notify（computePlanProgress 据此重算目标进度）。
+    const g: Goal | undefined = this._goals.find((x: Goal): boolean => String(x.id) === String(goalId));
+    if (!g || !g.actions || actionIdx < 0 || actionIdx >= g.actions.length) {
+      return;
+    }
+    g.actions[actionIdx].done = !g.actions[actionIdx].done;
     this.notify();
   }
 
@@ -589,6 +653,8 @@ class BridgeGoalRepository implements GoalRepository {
   getAllBadges(): ReadonlyArray<string> { return this.active().getAllBadges(); }
   getTodayStatus(goalId: string): TodayStatus { return this.active().getTodayStatus(goalId); }
   setTodayStatus(goalId: string, status: TodayStatus): void { this.active().setTodayStatus(goalId, status); }
+  setMilestoneProgress(goalId: string, krIdx: number, mIdx: number, progress: number): void { this.active().setMilestoneProgress(goalId, krIdx, mIdx, progress); }
+  toggleAction(goalId: string, actionIdx: number): void { this.active().toggleAction(goalId, actionIdx); }
   getTodayVersion(): number { return this.active().getTodayVersion(); }
   subscribe(listener: RepositoryListener): () => void { return this.active().subscribe(listener); }
 }

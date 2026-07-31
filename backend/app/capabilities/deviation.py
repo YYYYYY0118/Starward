@@ -66,12 +66,38 @@ def _expected_progress(start_date, end_date, due_days, today) -> float:
 
 
 def _kr_progress(kr) -> float:
-    """单个 KR 进度 = (current-start)/(target-start)，缺值返回 0；镜像前端 goalLogic.ets。"""
+    """单个 KR 进度：
+    - 有 milestones → 取 mean(m.progress)（m 正式并进进度，progress 缺省时由 status 派生）
+    - 无 m 有 kr 量化值 → (current-start)/(target-start)
+    - 均无 → 0
+    镜像前端 goalLogic.ets:krProgress。
+    """
     if not isinstance(kr, dict):
         return 0.0
-    s = kr.get("start_value") or 0
-    c = kr.get("current_value")
-    t = kr.get("target_value")
+    ms = kr.get("milestones")
+    if isinstance(ms, list) and ms:
+        vals: list[float] = []
+        for m in ms:
+            if not isinstance(m, dict):
+                continue
+            p = m.get("progress")
+            if p is None:
+                # 旧数据兼容:status → progress（done=100/active=50/todo=0）
+                p = {"done": 100, "active": 50, "todo": 0}.get(m.get("status"), 0)
+            try:
+                vals.append(float(p))
+            except (TypeError, ValueError):
+                vals.append(0.0)
+        if vals:
+            return round(sum(vals) / len(vals))
+        return 0.0
+    # 量化 KR（无 m）
+    kv = kr.get("kr")
+    if not isinstance(kv, dict):
+        return 0.0
+    s = kv.get("start_value") or 0
+    c = kv.get("current_value")
+    t = kv.get("target_value")
     if c is None or t is None:
         return 0.0
     if t == s:
@@ -96,7 +122,7 @@ def _compute_plan_progress(goal) -> float:
     if not krs:
         return float(goal.progress if goal.progress is not None else 0)
     progs = [
-        _kr_progress(k.get("kr")) if isinstance(k, dict) else 0.0 for k in krs
+        _kr_progress(k) if isinstance(k, dict) else 0.0 for k in krs
     ]
     return round(sum(progs) / len(progs))
 

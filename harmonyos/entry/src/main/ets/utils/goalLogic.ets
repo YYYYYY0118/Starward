@@ -4,7 +4,7 @@
 // 本文件不依赖 @Component / @ohos 系统 API，可在 Hypium 单元测试中直接调用。
 // 路径：entry/src/main/ets/utils/goalLogic.ets
 
-import { Goal, Health, KRMilestoneStatus, KRItem, ActionItem, KRValues } from '../models';
+import { Goal, Health, KRMilestone, KRMilestoneStatus, KRItem, ActionItem, KRValues } from '../models';
 
 // 健康三色唯一真相源（与 resources/base/element/color.json 的
 // health_green / health_yellow / health_red 保持一致；代码用十六进制而非 $r，
@@ -92,6 +92,22 @@ export function milestoneLabel(s: KRMilestoneStatus): string {
   }
 }
 
+// 关键步骤状态由 progress 派生（单一真相）：避免种子/后端遗留的 m.status 与 progress 不一致
+// （如 progress=0 却被标 active 蓝点）。progress>=100→done(绿) / 0<progress<100→active(蓝) / =0→todo(灰)
+export function deriveMilestoneStatus(m: KRMilestone | undefined): KRMilestoneStatus {
+  if (!m) {
+    return 'todo';
+  }
+  const p: number = typeof m.progress === 'number' ? m.progress : 0;
+  if (p >= 100) {
+    return 'done';
+  }
+  if (p > 0) {
+    return 'active';
+  }
+  return 'todo';
+}
+
 // ===== 语义强调色（详情 Sheet 内类型标签 / AI 评估块共用，集中防漂移） =====
 export const ACCENT_WARN = '#E6A53C';              // 类型标签（长期/短期）、警示橙
 export const SUCCESS_GREEN = '#57A64B';            // AI 可行性评估绿
@@ -124,12 +140,42 @@ function isoToTime(iso?: string): number {
   return new Date(y, mo, d).getTime();
 }
 
-// 单个 KR 进度 0-100：纯由 (current-start)/(target-start) 推导，夹到 0-100
-export function krProgress(kr: KRValues | undefined): number {
-  if (!kr || kr.targetValue === kr.startValue) {
-    return kr && kr.currentValue >= kr.targetValue ? 100 : 0;
+// 单个里程碑进度 0-100：优先取显式 progress，缺省由 status 派生(done=100/active=50/todo=0)
+function milestoneProgress(m: KRMilestone | undefined): number {
+  if (!m) {
+    return 0;
   }
-  const p: number = ((kr.currentValue - kr.startValue) / (kr.targetValue - kr.startValue)) * 100;
+  if (typeof m.progress === 'number') {
+    return clampPct(m.progress);
+  }
+  // ArkTS 禁对象字面量(arkts-no-untyped-obj-literals)，用 switch 派生
+  const s: KRMilestoneStatus = m.status ?? 'todo';
+  switch (s) {
+    case 'done': return 100;
+    case 'active': return 50;
+    default: return 0;
+  }
+}
+
+// 单个 KR 进度 0-100：
+// - 有 milestones → 取 mean(m.progress)（m 正式并进进度，status 派生 progress）
+// - 无 m 有 kr 量化值 → (current-start)/(target-start)
+// - 均无 → 0
+// 镜像后端 capabilities.deviation._kr_progress。
+export function krProgress(kr: KRItem | undefined): number {
+  if (!kr) {
+    return 0;
+  }
+  const ms: KRMilestone[] = kr.milestones ?? [];
+  if (ms.length > 0) {
+    const sum: number = ms.reduce((acc: number, m: KRMilestone): number => acc + milestoneProgress(m), 0);
+    return Math.round(sum / ms.length);
+  }
+  const kv: KRValues | undefined = kr.kr;
+  if (!kv || kv.targetValue === kv.startValue) {
+    return kv && kv.currentValue >= kv.targetValue ? 100 : 0;
+  }
+  const p: number = ((kv.currentValue - kv.startValue) / (kv.targetValue - kv.startValue)) * 100;
   return clampPct(p);
 }
 
@@ -151,7 +197,7 @@ export function computePlanProgress(goal: Goal): number {
   }
   let acc: number = 0;
   for (const kr of krs) {
-    acc += krProgress(kr.kr);
+    acc += krProgress(kr);
   }
   return Math.round(acc / krs.length);
 }

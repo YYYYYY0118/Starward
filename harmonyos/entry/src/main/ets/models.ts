@@ -21,7 +21,8 @@ export type KRMilestoneStatus = 'todo' | 'active' | 'done';
 // KR 关键步骤（对齐后端 KRMilestoneCreate）
 export interface KRMilestone {
   title: string;
-  status?: KRMilestoneStatus;  // 后端默认 'todo'
+  progress?: number;           // 0-100,新增:m 正式并进进度(滑块直接写);status 由它派生
+  status?: KRMilestoneStatus;  // 旧字段,逐渐由 progress 派生(done=100/active=50/todo=0)
   note?: string;
   orderIndex?: number;
 }
