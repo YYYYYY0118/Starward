@@ -3,6 +3,7 @@
 对齐前端 GoalRepository.goals 的数据形态；HttpGoalRepository 未来按此接口对接，页面零改。
 长目标用 krs（KR+关键步骤），短目标用 actions（行动清单），均为 JSON 列，无需关系预加载。
 """
+import copy
 from datetime import date as _date
 from typing import List, Optional
 
@@ -206,6 +207,50 @@ def _progress_upsert_conds(
     ]
 
 
+def _derive_milestone_status(progress: int) -> str:
+    """进度 → 圆点状态（对齐前端 deriveMilestoneStatus / 详情页交互约定）。"""
+    if progress >= 100:
+        return "done"
+    if progress > 0:
+        return "active"
+    return "todo"
+
+
+def _apply_milestone_progress(goal: "Goal", kr_idx: int, m_idx: int, progress: int) -> bool:
+    """里程碑级进度回写 Goal.krs JSON（Task#101 核心）：让重拉目标不再丢失拖动值。
+
+    - 仅在 kr_index / milestone_index 都合法时写入；越界/类型错返回 False 跳过回写
+      （日进度快照 ProgressRecord 仍照常落库，互不干扰）。
+    - ⚠️ 必须 deepcopy 后再改再赋值：若原地改 goal.krs 嵌套 dict 再 list() 重赋值，
+      "当前值"已含改动 → SQLAlchemy 判"赋值前后相等" → 漏发 UPDATE → 落库失败。
+    - 同步回写整体进度 goal.progress（防偏离 / 看板依赖），失败不影响里程碑主写入。
+    """
+    krs = goal.krs
+    if not isinstance(krs, list) or not (0 <= kr_idx < len(krs)):
+        return False
+    kr = krs[kr_idx]
+    if not isinstance(kr, dict):
+        return False
+    ms = kr.get("milestones")
+    if not isinstance(ms, list) or not (0 <= m_idx < len(ms)):
+        return False
+    if not isinstance(ms[m_idx], dict):
+        return False
+    # 深拷贝后再改：新值与"当前值"内容不同，触发 SQLAlchemy 脏跟踪 → 实发 UPDATE
+    krs = copy.deepcopy(krs)
+    krs[kr_idx]["milestones"][m_idx]["progress"] = progress
+    krs[kr_idx]["milestones"][m_idx]["status"] = _derive_milestone_status(progress)
+    goal.krs = krs
+    try:
+        from app.capabilities.deviation import _compute_plan_progress
+
+        goal.progress = int(_compute_plan_progress(goal))
+    except Exception:
+        # 整体进度回写为增强项；里程碑进度已落，绝不因附加计算失败回滚
+        pass
+    return True
+
+
 @router.post("/{goal_id}/progress", response_model=ProgressRecordOut, status_code=status.HTTP_201_CREATED)
 async def record_progress(
     goal_id: int,
@@ -217,12 +262,19 @@ async def record_progress(
 
     upsert 键：(user_id, goal_id, kr_index, milestone_index, date) —— 同日重复写入覆盖
     progress/note，不堆多行；不同日期自然累积。kr_index/milestone_index 可空（目标级进度）。
+
+    Task#101：当 kr_index 与 milestone_index 同时给出（里程碑级拖动手势），额外把进度回写
+    Goal.krs 的对应里程碑「当前状态」，使 HTTP 模式重拉目标时拖动值不再被旧 JSON 覆盖。
     """
     goal = await _get_owned_goal(goal_id, current_user, db)
     # 索引非负校验（None = 目标级，合法）
     for name, val in (("kr_index", payload.kr_index), ("milestone_index", payload.milestone_index)):
         if val is not None and val < 0:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"{name} 不能为负")
+
+    # —— Task#101：里程碑级写入回写 Goal.krs（当前进度真相）——
+    if payload.kr_index is not None and payload.milestone_index is not None:
+        _apply_milestone_progress(goal, payload.kr_index, payload.milestone_index, payload.progress)
 
     rec_date = _parse_progress_date(payload.date)
     conds = _progress_upsert_conds(

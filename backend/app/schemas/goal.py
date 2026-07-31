@@ -44,9 +44,17 @@ class KRValues(BaseSchema):
 
 
 class KRMilestoneCreate(BaseSchema):
-    """KR 下的关键步骤（里程碑）。status 仅用于 UI 勾选，不计入 KR 进度。"""
+    """KR 下的关键步骤（里程碑）。
+
+    - progress：0-100 滑块直接写的值；缺省 None 时由 status 派生（done=100/active=50/todo=0），
+      前端同理（models.ts KRMilestone.progress 可选）。
+    - status：圆点颜色（todo 灰/active 蓝/done 绿），由 progress 派生；保留以支持旧数据 / 纯勾选交互。
+    - ⚠️ 必须声明 progress 字段：BaseSchema 未开 extra='allow'，缺字段会在 GET 序列化时被吞掉
+      （Task#101：详情页拖动进度落库后重拉变回 status 派生值的根因之一）。
+    """
 
     title: str
+    progress: Optional[int] = None
     status: str = "todo"  # todo | active | paused | done
     note: Optional[str] = None
     order_index: int = 0

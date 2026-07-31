@@ -1,8 +1,11 @@
 // 数据抽象层：页面只依赖本仓库接口，不直接耦合 models 的具体常量与可变数组。
-// P1.3：新增 HttpGoalRepository 对接真实后端 /api/board，页面零改；
-//       goalRepository 单例切到 Http 实现，启动门控由 Index.ets 负责（aboutToAppear 异步 bootstrap）。
+// P1.3：HttpGoalRepository 对接真实后端 /api/board，页面零改；goalRepository 单例切到 Http 实现，
+//       启动门控由 Index.ets 负责（aboutToAppear 异步 bootstrap）。
 // 合并 C2：今日打卡状态迁入仓库 + 本地 preferences 持久化（init/getTodayStatus/setTodayStatus），
-//        由抽出的 TodayStatusStore 承载，Mock 与 Http 两种实现共用，避免重复。
+//        由抽出的 TodayStatusStore 承载（见 todayStatusStore.ets），Mock 与 Http 两种实现共用。
+// 重构（Task#101 后续）：HTTP/DTO/周报合成外移到 goalApi.ets，快照类外移到 goalSnapshot.ets，
+//       今日打卡外移到 todayStatusStore.ets；本文件仅做编排，对外 API 完全不变（见文件末尾 re-export）。
+import { common } from '@kit.AbilityKit';
 import {
   Goal,
   ParkItem,
@@ -11,8 +14,6 @@ import {
   GoalDraftCreate,
   Deviation,
   WeeklyReport,
-  DeviationType,
-  DeviationSeverity,
   KRItem,
   buildGoalFromDraft,
   goals,
@@ -21,12 +22,14 @@ import {
   allBadges,
   reminderOptions
 } from '../models';
-import { get, post, del } from './http';
 import { ensureAuthToken } from './auth';
-import { preferences } from '@kit.ArkData';
-import { common } from '@kit.AbilityKit';
+import { TodayStatusStore } from './todayStatusStore';
+import { RepoSnapshot, EMPTY_REPO_SNAPSHOT } from './goalSnapshot';
+import { GoalApiClient, mondayOfThisWeekIso, synthesizeWeeklyReport } from './goalApi';
 
-const PREF_NAME: string = 'starward';
+// Mock/Http 模式开关：测试经 setMockMode(true) 切 Mock（无后端本地种子）；生产恒 false 走 Http。
+// 声明上提至类定义之前，供 MockGoalRepository/HttpGoalRepository 的 setMilestoneProgress 直接引用。
+let _useMock: boolean = false;
 
 // 订阅回调：仓库数据变更时通知监听方（驱动 UI 刷新）
 export type RepositoryListener = () => void;
@@ -76,50 +79,6 @@ export interface GoalRepository {
 // ⑨ 应用级快照 Store：仓库独占写、消费者经 @StorageLink('repoSnapshot') 单向读（I6）。
 // 不可变快照：每次 notify 新建实例 + AppStorage.setOrCreate 换引用触发消费者重渲染；
 // 派生（long/short/totalStardust/alertCount）只算一次，收口 BoardPage/StarMap 重复计算。
-@Observed
-export class RepoSnapshot {
-  goals: ReadonlyArray<Goal>;
-  longCount: number;
-  shortCount: number;
-  totalStardust: number;
-  alertCount: number;
-  deviations: ReadonlyArray<Deviation>;
-  parkItems: ReadonlyArray<ParkItem>;
-  alerts: ReadonlyArray<AlertItem>;
-  allBadges: ReadonlyArray<string>;
-  reminderOptions: ReadonlyArray<string>;
-  todayStatusVersion: number;
-
-  constructor(
-    goals: ReadonlyArray<Goal>,
-    longCount: number,
-    shortCount: number,
-    totalStardust: number,
-    alertCount: number,
-    deviations: ReadonlyArray<Deviation>,
-    parkItems: ReadonlyArray<ParkItem>,
-    alerts: ReadonlyArray<AlertItem>,
-    allBadges: ReadonlyArray<string>,
-    reminderOptions: ReadonlyArray<string>,
-    todayStatusVersion: number
-  ) {
-    this.goals = goals;
-    this.longCount = longCount;
-    this.shortCount = shortCount;
-    this.totalStardust = totalStardust;
-    this.alertCount = alertCount;
-    this.deviations = deviations;
-    this.parkItems = parkItems;
-    this.alerts = alerts;
-    this.allBadges = allBadges;
-    this.reminderOptions = reminderOptions;
-    this.todayStatusVersion = todayStatusVersion;
-  }
-}
-
-// 空快照：消费者 @StorageLink 初始默认值（init 已 publishSnapshot，首帧非 undefined，此值仅语法兜底）
-export const EMPTY_REPO_SNAPSHOT: RepoSnapshot = new RepoSnapshot([], 0, 0, 0, 0, [], [], [], [], [], 0);
-
 const REPO_SNAPSHOT_KEY: string = 'repoSnapshot';
 
 // 从仓库读源数据 + 算派生，构造不可变快照（派生只算一次）
@@ -128,7 +87,7 @@ function buildSnapshot(repo: GoalRepository): RepoSnapshot {
   const longCount: number = goals.filter((g: Goal): boolean => g.type === 'long').length;
   const shortCount: number = goals.filter((g: Goal): boolean => g.type === 'short').length;
   const totalStardust: number = goals.reduce((sum: number, g: Goal): number => sum + (g.stardust ?? 0), 0);
-    return new RepoSnapshot(
+  return new RepoSnapshot(
     goals, longCount, shortCount, totalStardust, repo.getAlerts().length, repo.getDeviations(),
     repo.getParkItems(), repo.getAlerts(), repo.getAllBadges(), repo.getReminderOptions(),
     repo.getTodayVersion()
@@ -140,142 +99,9 @@ function publishSnapshot(repo: GoalRepository): void {
   AppStorage.setOrCreate(REPO_SNAPSHOT_KEY, buildSnapshot(repo));
 }
 
-// 后端 /api/board 响应契约（camelCase，字段与 Goal/ParkItem/AlertItem 完全一致，故可直接断言）
-interface GoalBoardDTO {
-  goals: Goal[];
-  parkItems: ParkItem[];
-  alerts: AlertItem[];
-  allBadges: string[];
-  reminderOptions: string[];
-}
-
-// 后端 /api/chat/deviations 响应契约（camelCase，与真实 HTTP 输出及项目其他 DTO 基准一致）
-// 注意：goalId 为 int，前端收口为 string 以对齐 Goal.id
-interface DeviationDTO {
-  goalId: number;
-  deviationType: string;
-  severity: string;
-  message: string;
-  expectedProgress?: number | null;
-  actualProgress?: number | null;
-}
-
-// 字符串 → DeviationType 字面量联合（ArkTS 严格模式禁用 string 直接断言到字面量，逐字面量收窄）
-function normDeviationType(s: string): DeviationType {
-  if (s === 'lag') { return 'lag'; }
-  if (s === 'stagnant') { return 'stagnant'; }
-  if (s === 'starving') { return 'starving'; }
-  if (s === 'silent') { return 'silent'; }
-  return 'lag';
-}
-
-// 字符串 → DeviationSeverity 字面量联合
-function normDeviationSeverity(s: string): DeviationSeverity {
-  if (s === 'low') { return 'low'; }
-  if (s === 'mid') { return 'mid'; }
-  if (s === 'high') { return 'high'; }
-  return 'mid';
-}
-
-// 本周一 ISO 日期（YYYY-MM-DD）：与后端 week_start 计算对齐（周一为一周起点）
-export function mondayOfThisWeekIso(): string {
-  const d: Date = new Date();
-  const day: number = d.getDay(); // 0=周日..6=周六
-  const diff: number = (day === 0) ? -6 : 1 - day;
-  d.setDate(d.getDate() + diff);
-  d.setHours(0, 0, 0, 0);
-  const y: number = d.getFullYear();
-  const m: number = d.getMonth() + 1;
-  const dayNum: number = d.getDate();
-  const mm: string = (m < 10 ? '0' : '') + m.toString();
-  const dd: string = (dayNum < 10 ? '0' : '') + dayNum.toString();
-  return y.toString() + '-' + mm + '-' + dd;
-}
-
-// Mock 降级合成周报（无后端时本地生成，语义与后端降级一致：基于真实目标进度均值 + 偏离数，不造数）
-function synthesizeWeeklyReport(goals: ReadonlyArray<Goal>, deviations: ReadonlyArray<Deviation>): WeeklyReport {
-  const total: number = goals.length;
-  const avg: number = total > 0 ? Math.round(goals.reduce((s: number, g: Goal): number => s + g.progress, 0) / total) : 0;
-  const devN: number = deviations.length;
-  const monday: string = mondayOfThisWeekIso();
-  const summary: string =
-    '本周共 ' + total.toString() + ' 项目标，平均完成率约 ' + avg.toString() + '%。' +
-    (devN === 0 ? '整体在推进。' : '其中 ' + devN.toString() + ' 项出现偏离，需关注。');
-  const gaps: string = devN > 0 ? '本周检测到 ' + devN.toString() + ' 项偏离（滞后/停滞/饥饿）。' : '';
-  const plan: string = devN > 0
-    ? '回顾偏离目标并拆小步行动；保持节奏继续推进。'
-    : '保持当前节奏，继续推进各目标。';
-  return {
-    id: 'wr_' + Date.now().toString(),
-    weekStart: monday,
-    completionRate: avg,
-    summary: summary,
-    gaps: gaps,
-    nextWeekPlan: plan,
-    createdAt: new Date().toISOString()
-  };
-}
-
-// 今日打卡状态管理：内存 Map 为源真相，preferences 落盘（与后端无关的前端本地行为）。
-// 用单个 key(checkin_state) 存储整个 Map 的 JSON 数组，规避 getAll() 返回 Object 无法遍历 + obj[key] 索引禁用。
-interface CheckinRecord {
-  goalId: string;
-  status: TodayStatus;
-}
-
-class TodayStatusStore {
-  private _pref: preferences.Preferences | undefined = undefined;
-  private _todayStatus: Map<string, TodayStatus> = new Map<string, TodayStatus>();
-
-  init(context: common.Context): void {
-    if (this._pref !== undefined) {
-      return; // 仅首次生效
-    }
-    // getPreferences 是异步的（返回 Promise<Preferences>），必须在 .then 内取实例
-    preferences.getPreferences(context, PREF_NAME)
-      .then((pref: preferences.Preferences) => {
-        this._pref = pref;
-        const raw: string = pref.getSync('checkin_state', '[]') as string;
-        this.restore(raw);
-      })
-      .catch(() => {
-        // 首次无数据或读取失败：忽略，使用内存默认值
-      });
-  }
-
-  private restore(raw: string): void {
-    if (raw.length === 0) {
-      return;
-    }
-    const parsed: CheckinRecord[] = JSON.parse(raw) as CheckinRecord[];
-    for (const rec of parsed) {
-      this._todayStatus.set(rec.goalId, rec.status);
-    }
-  }
-
-  get(goalId: string): TodayStatus {
-    return this._todayStatus.get(goalId) ?? 'none';
-  }
-
-  set(goalId: string, status: TodayStatus): void {
-    this._todayStatus.set(goalId, status);
-    if (this._pref !== undefined) {
-      const arr: CheckinRecord[] = [];
-      this._todayStatus.forEach((st: TodayStatus, gid: string) => {
-        const rec: CheckinRecord = { goalId: gid, status: st };
-        arr.push(rec);
-      });
-      const payload: string = JSON.stringify(arr);
-      this._pref.put('checkin_state', payload)
-        .then(() => {
-          this._pref?.flush();
-        })
-        .catch(() => {});
-    }
-  }
-}
-
 class MockGoalRepository implements GoalRepository {
+  // HTTP 客户端（仅 Http 模式实际发请求；Mock 模式被 _useMock 短路，永不调用）
+  private _api: GoalApiClient = new GoalApiClient();
   // 私有持有，外部只能通过查询方法拿到只读视图
   private _goals: Goal[] = goals;
   private _parkItems: ParkItem[] = parkItems;
@@ -285,6 +111,12 @@ class MockGoalRepository implements GoalRepository {
   ];
   private _weeklyReport: WeeklyReport | null = null;
   private _weeklyMarkedWeekStart: string = ''; // 本周是否已生成（内存防重，配合后端同周 upsert）
+  private _allBadges: string[] = allBadges;
+  private _reminderOptions: string[] = reminderOptions;
+  private _today: TodayStatusStore = new TodayStatusStore();
+  private _listeners: RepositoryListener[] = [];
+  private _todayVersion: number = 0; // ⑨：打卡版本号，驱动快照 todayStatusVersion
+
   getDeviations(): ReadonlyArray<Deviation> {
     return this._deviations;
   }
@@ -307,11 +139,6 @@ class MockGoalRepository implements GoalRepository {
   async fetchWeeklyReport(): Promise<WeeklyReport | null> {
     return this._weeklyReport;
   }
-  private _allBadges: string[] = allBadges;
-  private _reminderOptions: string[] = reminderOptions;
-  private _today: TodayStatusStore = new TodayStatusStore();
-  private _listeners: RepositoryListener[] = [];
-  private _todayVersion: number = 0; // ⑨：打卡版本号，驱动快照 todayStatusVersion
 
   init(context: common.Context): void {
     this._today.init(context);
@@ -378,8 +205,7 @@ class MockGoalRepository implements GoalRepository {
   }
 
   setMilestoneProgress(goalId: string, krIdx: number, mIdx: number, progress: number): void {
-    // Task#100 本地版：可变改 m.progress + notify（UI 经 publishSnapshot 重建 RepoSnapshot 重渲）。
-    // Task#101 将改为调 POST /api/goals/{id}/progress 持久化。
+    // 本地立即改 m.progress + notify（拖动即时反馈，与 Mock 一致）
     const g: Goal | undefined = this._goals.find((x: Goal): boolean => String(x.id) === String(goalId));
     if (!g || !g.krs || krIdx < 0 || krIdx >= g.krs.length) {
       return;
@@ -394,6 +220,15 @@ class MockGoalRepository implements GoalRepository {
     m.progress = clamped;
     m.status = clamped >= 100 ? 'done' : clamped > 0 ? 'active' : 'todo';
     this.notify();
+    // Task#101：HTTP 模式落库（POST /api/goals/{id}/progress 回写 Goal.krs），重拉不再被覆盖。
+    // 后台 best-effort：本地已即时更新，网络失败下次 bootstrap 由服务端真值覆盖，不阻塞 UI。
+    // 仅 Http 模式发请求（Mock 模式无后端，用 _useMock 短路避免无效网络调用）。
+    if (!_useMock) {
+      this._api.postMilestoneProgress(String(goalId), krIdx, mIdx, clamped)
+        .catch((_e: Object): void => {
+          // 落库失败不影响即时交互；留待下次启动 / 下拉刷新与后端真值对齐
+        });
+    }
   }
 
   toggleAction(goalId: string, actionIdx: number): void {
@@ -425,30 +260,27 @@ class MockGoalRepository implements GoalRepository {
 }
 
 class HttpGoalRepository implements GoalRepository {
+  private _api: GoalApiClient = new GoalApiClient();
   private _goals: Goal[] = [];
   private _parkItems: ParkItem[] = [];
   private _alerts: AlertItem[] = [];
   private _deviations: Deviation[] = [];
   private _weeklyReport: WeeklyReport | null = null;
   private _weeklyMarkedWeekStart: string = '';
+  private _allBadges: string[] = [];
+  // 收星时刻候选是固定产品配置：用种子常量初始化，保证首帧就有选项、不依赖网络/后端；
+  // 后端若返回非空的用户自定义列表才覆盖（见 bootstrap）。
+  private _reminderOptions: string[] = reminderOptions;
+  private _today: TodayStatusStore = new TodayStatusStore();
+  private _listeners: RepositoryListener[] = [];
+  private _todayVersion: number = 0; // ⑨：打卡版本号，驱动快照 todayStatusVersion
+
   getDeviations(): ReadonlyArray<Deviation> {
     return this._deviations;
   }
   async fetchDeviations(): Promise<void> {
-    try {
-      const list: DeviationDTO[] = await get<DeviationDTO[]>('/api/chat/deviations', 15000);
-      this._deviations = list.map((d: DeviationDTO): Deviation => ({
-        goalId: String(d.goalId),
-        type: normDeviationType(d.deviationType),
-        severity: normDeviationSeverity(d.severity),
-        message: d.message,
-        expectedProgress: d.expectedProgress ?? undefined,
-        actualProgress: d.actualProgress ?? undefined,
-      }));
-    } catch (_e) {
-      // 偏离为增强信息，拉取失败不影响主流程（看板/对话照常）
-      this._deviations = [];
-    }
+    // 偏离为增强信息，拉取失败已在 GoalApiClient 内部降级为空，不影响主流程
+    this._deviations = await this._api.fetchDeviations();
     this.notify();
   }
   getWeeklyReport(): WeeklyReport | null {
@@ -460,7 +292,7 @@ class HttpGoalRepository implements GoalRepository {
       return null; // 本周已生成，防重复
     }
     try {
-      const wr: WeeklyReport = await post<WeeklyReport>('/api/chat/weekly-review');
+      const wr: WeeklyReport = await this._api.postWeeklyReport();
       this._weeklyReport = wr;
       this._weeklyMarkedWeekStart = monday;
       return wr;
@@ -469,24 +301,13 @@ class HttpGoalRepository implements GoalRepository {
     }
   }
   async fetchWeeklyReport(): Promise<WeeklyReport | null> {
-    try {
-      const wr: WeeklyReport | null = await get<WeeklyReport>('/api/chat/weekly-report', 15000);
-      if (wr !== null) {
-        this._weeklyReport = wr;
-        this._weeklyMarkedWeekStart = wr.weekStart;
-      }
-      return wr;
-    } catch (_e) {
-      return null;
+    const wr: WeeklyReport | null = await this._api.fetchWeeklyReport();
+    if (wr !== null) {
+      this._weeklyReport = wr;
+      this._weeklyMarkedWeekStart = wr.weekStart;
     }
+    return wr;
   }
-  private _allBadges: string[] = [];
-  // 收星时刻候选是固定产品配置：用种子常量初始化，保证首帧就有选项、不依赖网络/后端；
-  // 后端若返回非空的用户自定义列表才覆盖（见 bootstrap）。
-  private _reminderOptions: string[] = reminderOptions;
-  private _today: TodayStatusStore = new TodayStatusStore();
-  private _listeners: RepositoryListener[] = [];
-  private _todayVersion: number = 0; // ⑨：打卡版本号，驱动快照 todayStatusVersion
 
   init(context: common.Context): void {
     this._today.init(context);
@@ -497,7 +318,7 @@ class HttpGoalRepository implements GoalRepository {
     // 1) 设备号登录换 token（内部持久化到 preferences）
     await ensureAuthToken();
     // 2) 拉取真实看板数据（http 自动带 Bearer token）
-    const board: GoalBoardDTO = await get<GoalBoardDTO>('/api/board');
+    const board = await this._api.getBoard();
     this._goals = board.goals;
     this._parkItems = board.parkItems;
     this._alerts = board.alerts;
@@ -520,7 +341,7 @@ class HttpGoalRepository implements GoalRepository {
 
   async createGoal(draft: GoalDraftCreate): Promise<void> {
     // 后端返回完整 Goal（含 id / progress=0 / health=green 等默认值），直接入本地缓存
-    const created: Goal = await post<Goal>('/api/goals', draft);
+    const created: Goal = await this._api.postGoal(draft);
     // 不可变更新：生成新数组引用，保证 ArkUI ForEach 可靠感知新增（与 refresh/bootstrap 一致）
     this._goals = [...this._goals, created];
     this.notify();
@@ -528,7 +349,7 @@ class HttpGoalRepository implements GoalRepository {
 
   async deleteGoal(id: string): Promise<void> {
     // 后端硬删（DELETE /api/goals/{id}，204 无响应体）；本地同样过滤掉并 notify 驱动各页刷新
-    await del('/api/goals/' + String(id));
+    await this._api.deleteGoal(id);
     this._goals = this._goals.filter((g: Goal): boolean => g.id !== id);
     this.notify();
   }
@@ -570,8 +391,7 @@ class HttpGoalRepository implements GoalRepository {
   }
 
   setMilestoneProgress(goalId: string, krIdx: number, mIdx: number, progress: number): void {
-    // Task#100 本地版：可变改 m.progress + notify（UI 经 publishSnapshot 重建 RepoSnapshot 重渲）。
-    // Task#101 将改为调 POST /api/goals/{id}/progress 持久化。
+    // 本地立即改 m.progress + notify（拖动即时反馈，与 Mock 一致）
     const g: Goal | undefined = this._goals.find((x: Goal): boolean => String(x.id) === String(goalId));
     if (!g || !g.krs || krIdx < 0 || krIdx >= g.krs.length) {
       return;
@@ -586,6 +406,15 @@ class HttpGoalRepository implements GoalRepository {
     m.progress = clamped;
     m.status = clamped >= 100 ? 'done' : clamped > 0 ? 'active' : 'todo';
     this.notify();
+    // Task#101：HTTP 模式落库（POST /api/goals/{id}/progress 回写 Goal.krs），重拉不再被覆盖。
+    // 后台 best-effort：本地已即时更新，网络失败下次 bootstrap 由服务端真值覆盖，不阻塞 UI。
+    // 仅 Http 模式发请求（Mock 模式无后端，用 _useMock 短路避免无效网络调用）。
+    if (!_useMock) {
+      this._api.postMilestoneProgress(String(goalId), krIdx, mIdx, clamped)
+        .catch((_e: Object): void => {
+          // 落库失败不影响即时交互；留待下次启动 / 下拉刷新与后端真值对齐
+        });
+    }
   }
 
   toggleAction(goalId: string, actionIdx: number): void {
@@ -622,7 +451,6 @@ class HttpGoalRepository implements GoalRepository {
 // 页面 import 的仍是 `goalRepository` 单例（Bridge 实现 GoalRepository 接口），调用点零改。
 const httpRepo: GoalRepository = new HttpGoalRepository();
 const mockRepo: GoalRepository = new MockGoalRepository();
-let _useMock: boolean = false;
 
 // 测试注入点：仅当 Instrument UI 测试 Want 带 mockData='true' 时切 Mock（本地种子数据，确定性基准）。
 // 生产环境无此参数，_useMock 恒为 false → 始终走 HttpGoalRepository。
@@ -660,3 +488,8 @@ class BridgeGoalRepository implements GoalRepository {
 }
 
 export const goalRepository: GoalRepository = new BridgeGoalRepository();
+
+// —— 对外 API 兼容：重新导出被外部文件直接 import 的符号（BoardPage / ChatPage / LongGoalDetailSheet /
+// StarMap / Index 等 7 处），保证本次拆分不改动任何引用方的 import 语句。
+export { RepoSnapshot, EMPTY_REPO_SNAPSHOT };
+export { mondayOfThisWeekIso };

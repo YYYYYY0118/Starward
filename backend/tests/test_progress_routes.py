@@ -132,3 +132,52 @@ def test_list_progress_filters_by_date(client, auth_headers):
     rows = recent.json()
     assert len(rows) == 1
     assert rows[0]["progress"] == 60
+
+
+def test_record_progress_writes_back_to_goal_krs(client, auth_headers):
+    """Task#101：里程碑级写入回写 Goal.krs，重拉目标时拖动值不丢（不再被旧 JSON 覆盖）。"""
+    gid = _create_long_goal(client, auth_headers)
+    resp = client.post(
+        f"/api/goals/{gid}/progress",
+        headers=auth_headers,
+        json={"krIndex": 0, "milestoneIndex": 0, "progress": 68},
+    )
+    assert resp.status_code == 201, resp.text
+
+    got = client.get(f"/api/goals/{gid}", headers=auth_headers)
+    assert got.status_code == 200
+    body = got.json()
+    m0 = body["krs"][0]["milestones"][0]
+    assert m0["progress"] == 68
+    assert m0["status"] == "active"
+    # 单一里程碑：整体进度 = 该里程碑进度（与前端 computePlanProgress 口径一致）
+    assert body["progress"] == 68
+
+
+def test_record_progress_100_sets_done_and_full(client, auth_headers):
+    gid = _create_long_goal(client, auth_headers)
+    resp = client.post(
+        f"/api/goals/{gid}/progress",
+        headers=auth_headers,
+        json={"krIndex": 0, "milestoneIndex": 0, "progress": 100},
+    )
+    assert resp.status_code == 201, resp.text
+    got = client.get(f"/api/goals/{gid}", headers=auth_headers)
+    m0 = got.json()["krs"][0]["milestones"][0]
+    assert m0["progress"] == 100
+    assert m0["status"] == "done"
+    assert got.json()["progress"] == 100
+
+
+def test_record_progress_goal_level_does_not_mutate_milestone(client, auth_headers):
+    """目标级写入（无 kr/m）只落 ProgressRecord，不得污染里程碑当前进度。"""
+    gid = _create_long_goal(client, auth_headers)
+    resp = client.post(
+        f"/api/goals/{gid}/progress", headers=auth_headers, json={"progress": 10}
+    )
+    assert resp.status_code == 201
+    got = client.get(f"/api/goals/{gid}", headers=auth_headers)
+    # 里程碑进度仍为空（未被 10 污染）；status 保持创建时的默认 todo
+    m0 = got.json()["krs"][0]["milestones"][0]
+    assert m0.get("progress") is None
+    assert m0["status"] == "todo"
