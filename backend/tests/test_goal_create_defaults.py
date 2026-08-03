@@ -4,6 +4,8 @@
 （如「年底前」）或缺失时间，落库后 start/end 也为确定性绝对 ISO，
 不再残留字面量（如「年底前」）或 null。
 """
+import calendar
+
 from datetime import date, timedelta
 
 
@@ -61,6 +63,13 @@ def test_long_goal_month_end_normalized(client, auth_headers):
             "krs": [{"title": "k1", "milestones": [{"title": "m1"}]}],
         },
     )
-    assert body["endDate"] == "2026-08-31" or body["endDate"].endswith("-31")
-    # 绝不可能是「下个月同日」（如 08-28）
-    assert not body["endDate"].endswith("-28")
+    # 动态计算「下个月底」：相对今天，而非写死月份（避免跨月运行测试时断言漂移）
+    today = date.today()
+    if today.month < 12:
+        ny, nm = today.year, today.month + 1
+    else:
+        ny, nm = today.year + 1, 1
+    expected = f"{ny:04d}-{nm:02d}-{calendar.monthrange(ny, nm)[1]:02d}"
+    assert body["endDate"] == expected
+    # 绝不可能是「下个月同日」（今天 + 31 天那种同日偏移，如 09-03）
+    assert body["endDate"] != (today + timedelta(days=31)).isoformat()

@@ -17,6 +17,7 @@ export struct LongGoalDetailSheet {
   @State editingKey: string = '';        // 详情页正在拖动设进度的 m（'km_<krIdx>_<mIdx>'）
   @State dragProgress: number = 0;       // 拖动中的临时进度 0-100
   @State dragging: boolean = false;      // 是否处于水平拖动中（解耦"松手退出放大态"与"松手保存"，避免时序竞争漏存）
+  @State expandedKrKeys: string[] = [];  // KR 折叠态：记录已展开的 KR key('kr_<idx>')，默认全折叠只展示 KR
   private panLastX: number = 0;           // 拖动差分基准 x（非 @State，仅手势回调内用）
 
   aboutToAppear(): void {
@@ -58,6 +59,26 @@ export struct LongGoalDetailSheet {
 
   hasKrs(): boolean {
     return this.liveGoal.krs !== undefined && this.liveGoal.krs.length > 0;
+  }
+
+  // KR 折叠：默认折叠，只展示 KR 标题/进度；点击头部切换展开/收起 m 列表
+  krKey(idx: number): string {
+    return 'kr_' + idx.toString();
+  }
+
+  isKrExpanded(idx: number): boolean {
+    return this.expandedKrKeys.indexOf(this.krKey(idx)) >= 0;
+  }
+
+  toggleKr(idx: number): void {
+    const key: string = this.krKey(idx);
+    const pos: number = this.expandedKrKeys.indexOf(key);
+    if (pos >= 0) {
+      // 收起：从数组移除（生成新引用，确保 @State 数组触发 ForEach/@Watch 重渲）
+      this.expandedKrKeys = this.expandedKrKeys.filter((k: string): boolean => k !== key);
+    } else {
+      this.expandedKrKeys = [...this.expandedKrKeys, key];
+    }
   }
 
   // 详情页 m 项：长按放大 + 左右拖动设进度
@@ -183,8 +204,21 @@ export struct LongGoalDetailSheet {
                         .fontWeight(FontWeight.Bold)
                         .fontColor(uiTokens.accentGold)
                     }
+                    // 有 m 才显示展开箭头（无 m 的 KR 无需折叠）
+                    if (kr.milestones && kr.milestones.length > 0) {
+                      SymbolGlyph($r('sys.symbol.chevron_down'))
+                        .fontSize(16)
+                        .fontColor([themeTokens(this.theme).textTertiary])
+                        .rotate({ angle: this.isKrExpanded(idx) ? 0 : -90 })
+                        .animation({ duration: 200, curve: Curve.EaseInOut })
+                    }
                   }
                   .width('100%')
+                  .onClick(() => {
+                    if (kr.milestones && kr.milestones.length > 0) {
+                      this.toggleKr(idx);
+                    }
+                  })
                   if (kr.kr) {
                     Row() {
                       Row()
@@ -199,8 +233,10 @@ export struct LongGoalDetailSheet {
                     .backgroundColor(themeTokens(this.theme).bubbleAi)
                     .borderRadius(2)
                   }
-                  if (kr.milestones && kr.milestones.length > 0) {
-                    ForEach(kr.milestones, (m: KRMilestone, i: number) => {
+                  // 默认折叠 m：仅 KR 已展开时渲染关键步骤列表（点击 KR 头部切换）
+                  if (this.isKrExpanded(idx) && kr.milestones && kr.milestones.length > 0) {
+                    Column({ space: 6 }) {
+                      ForEach(kr.milestones, (m: KRMilestone, i: number) => {
                       Stack({ alignContent: Alignment.Start }) {
                         // 进度填充：左侧深色、右侧留浅底，按完成度从左侧延展（不整体变色）
                         Row() {}
@@ -264,8 +300,12 @@ export struct LongGoalDetailSheet {
                           })
                       )
                     }, (m: KRMilestone, i: number) => 'km_' + idx.toString() + '_' + i.toString() + '_' + (m.progress ?? 0).toString())
+                    }
+                    .width('100%')
+                    .transition(TransitionEffect.OPACITY.combine(
+                      TransitionEffect.translate({ y: 8 })
+                    ).animation({ duration: 220, curve: Curve.EaseOut }))
                   }
-                }
                 .width('100%')
                 .padding(10)
                 .backgroundColor(themeTokens(this.theme).bubbleAi)

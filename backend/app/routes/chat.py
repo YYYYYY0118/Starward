@@ -1136,6 +1136,23 @@ async def get_deviations(db: AsyncSession = Depends(get_db), current_user: User 
                 detail=act.message,
                 level=level_map.get(act.severity, "yellow"),
             ))
+        # Phase1：Goal.health 实时反映综合偏离度。先全量置 green（无偏离基线），
+        # 再覆盖参与偏离的 goal 为计算 health（red/yellow）。UPDATE 不计 SELECT，
+        # 不影响 get_deviations 的 N+1 回归断言。
+        from sqlalchemy import update as _sa_update
+        await db.execute(
+            _sa_update(GoalModel).where(
+                GoalModel.user_id == current_user.id,
+                GoalModel.archived.is_(False),
+            ).values(health="green")
+        )
+        for act in actions:
+            if act.health:
+                await db.execute(
+                    _sa_update(GoalModel).where(GoalModel.id == act.goal_id).values(
+                        health=act.health
+                    )
+                )
         await db.commit()
     except Exception:
         logger.exception("deviation alert persist failed")
@@ -1148,6 +1165,9 @@ async def get_deviations(db: AsyncSession = Depends(get_db), current_user: User 
             message=a.message,
             expected_progress=a.expected_progress,
             actual_progress=a.actual_progress,
+            dominant_dimension=a.dominant_dimension,
+            overall_deviation=a.overall_deviation,
+            health=a.health,
         )
         for a in actions
     ]

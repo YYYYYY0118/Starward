@@ -38,6 +38,9 @@ class DeviationOut(BaseSchema):
     message: str
     expected_progress: Optional[float] = None
     actual_progress: Optional[float] = None
+    dominant_dimension: Optional[str] = None  # 主导偏离维度 'time'|'rhythm'|'action'
+    overall_deviation: Optional[float] = None  # 综合偏离分 D ∈ [0,1]
+    health: Optional[str] = None  # 目标实时健康度 'green'|'yellow'|'red'
 
 
 class WeeklyReportOut(BaseSchema):

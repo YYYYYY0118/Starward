@@ -90,6 +90,10 @@ class DeviationAction(StructuredAction):
     expected_progress: Optional[float] = None
     # 仅 lag 有：实际加权进度 0-100
     actual_progress: Optional[float] = None
+    # Phase1 多维引擎增强（向后兼容，旧字段保留）：
+    dominant_dimension: Optional[str] = None  # 主导偏离维度 'time'|'rhythm'|'action'
+    overall_deviation: Optional[float] = None  # 综合偏离分 D ∈ [0,1]
+    health: Optional[str] = None  # 目标实时健康度 'green'|'yellow'|'red'
 
 
 class WeeklyReportAction(StructuredAction):

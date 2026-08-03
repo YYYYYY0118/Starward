@@ -144,12 +144,17 @@ def test_default_dates_short_end_date_derives_due_days():
     """short 只给绝对终点未给时长 -> 反推 due_days，保证卡片倒计时展示解析到的时间。"""
     from app.capabilities.extract_goal import _default_dates
     from app.schemas.goal import GoalCreate
+    from datetime import date, timedelta
 
-    # start_date=2026-08-01，end_date=2026-08-15 -> 14 天（『两周内』）；用未来起点隔离 start 兜底
-    goal = GoalCreate(title="t", type="short", start_date="2026-08-01", end_date="2026-08-15")
+    # 用相对今天的未来日期作为起点，隔离「start 在过去 7 天内归正为今天」兜底，
+    # 从而稳定验证「只给绝对终点 -> 反推 due_days」；不写死 2026-08-01（跨月即过期）。
+    today = date.today()
+    start = today + timedelta(days=30)
+    end = start + timedelta(days=14)  # 两周
+    goal = GoalCreate(title="t", type="short", start_date=start.isoformat(), end_date=end.isoformat())
     _default_dates(goal)
     assert goal.due_days == 14
-    assert goal.start_date == "2026-08-01"
+    assert goal.start_date == start.isoformat()
 
     # 非法 end_date 不应崩，也不应误设 due_days
     bad = GoalCreate(title="t", type="short", end_date="not-a-date")
