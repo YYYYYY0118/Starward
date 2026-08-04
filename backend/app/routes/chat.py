@@ -727,10 +727,6 @@ class ChatRequest(BaseModel):
     # 方案 1：跳过主流式能力编排（如目标总结流等内部流，本就不该出卡）。
     # 不传视为 False（参与编排）。与前端 ChatSession.send 的 skipCaps 语义对齐。
     skip_caps: Optional[bool] = None
-    # A/B 调试开关（方案1 对比用）：覆盖全局 settings.LLM_MERGE_INTENT。
-    # 不传(None)用全局 flag；传 true 强制走合并链路、传 false 强制走旧链路。
-    # 便于同一后端进程内对同一 prompt 同时验证新旧两条路径，对比出卡/延迟。生产不依赖此字段。
-    force_merge: Optional[bool] = None
 
 
 class ChatResponse(BaseModel):
@@ -918,12 +914,10 @@ async def chat_stream(
     system_prompt = base_prompt + _GOAL_INTENT_GUIDANCE + _INJECTION_GUARD
     if memory_block:
         system_prompt += _MEMORY_HEADER + memory_block
-    # 方案 1（B）：主流式合并能力意图，省去流后第二轮 FC。
-    # force_merge 为 None 时用全局 flag；否则用其覆盖值（A/B 对比调试用）。
-    merge_on: bool = settings.LLM_MERGE_INTENT if body.force_merge is None else body.force_merge
+    # 方案 1（B）：主流式合并能力意图，已成为永久路径（省去流后第二轮 FC）。
     cap_tools = None
     cap_ctx = None
-    if merge_on and not body.skip_caps:
+    if not body.skip_caps:
         last_assistant = _last_assistant_from_history(body.history)
         goal_titles = await _fetch_active_goal_titles(current_user.id)
         cap_ctx = CapabilityContext(
@@ -963,9 +957,9 @@ async def chat_stream(
                         elif ctype == "tool_calls":
                             tool_buffer.extend(chunk.get("tool_calls") or [])
                 s.set_output(content="".join(accumulated)[:500])
-            # 方案 1（B）：流内编排（flag 开时省去流后第二轮 FC）。
+            # 方案 1（B）：流内编排（省去流后第二轮 FC）。
             # 编排失败不影响对话流：不 yield capabilities 块 → 前端 pendingCapabilities 仍 null → 降级旧链路。
-            if merge_on and cap_tools is not None:
+            if cap_tools is not None:
                 if tool_buffer:
                     try:
                         outcome = await CapabilityOrchestrator().run_streaming(
@@ -994,13 +988,11 @@ async def chat_stream(
             friendly = _friendly_fallback(exc)
             yield _text_delta(friendly)
         finally:
-            # A/B 观测：对比新旧链路量化指标。merge_on=True 本轮仅 1 次 LLM 调用；
-            # 旧链路(flag 关) chat_stream 内 1 次 + 前端流后再发 /api/chat/capabilities 第 2 次，共 2 次。
+            # 观测：本轮首字延迟(TTFT)与是否出卡（运营/排障用，合并路径每轮固定 1 次 LLM 调用）。
             ttft_ms: float = (first_token_ts - start_ts) * 1000 if first_token_ts is not None else -1.0
-            llm_calls: int = 1 if merge_on else 2
             logger.info(
-                "[CHAT][plan1][metrics] merge_on=%s cap_yielded=%s ttft_ms=%.1f llm_calls=%d",
-                merge_on, cap_yielded, ttft_ms, llm_calls,
+                "[CHAT][plan1][metrics] cap_yielded=%s ttft_ms=%.1f",
+                cap_yielded, ttft_ms,
             )
             # 始终补 [DONE]，保证前端 SSE 读取正常结束（无论正常/异常分支）
             yield "data: [DONE]\n\n"

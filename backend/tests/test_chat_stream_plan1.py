@@ -1,10 +1,13 @@
 """方案 1（B 落地）chat_stream 流内编排集成测试。
 
-覆盖：
+方案 1 已成为**永久路径**：chat_stream 默认在主流式里透传 tools，流末直接 run_streaming
+编排并下发 capabilities 块，省去流后第二轮 FC。本文件验证该合并路径的接线与边界：
+
 - 辅助纯函数（_last_assistant_from_history / _text_delta / _capabilities_block）格式正确；
-- flag 关：SSE 不含 capabilities 块（完全走旧链路，行为不变）；
-- flag 开 + 模型返回 tool_calls：SSE 含 capabilities 块且 run_streaming 被调用（省去第二轮 FC）；
-- flag 开 + run_streaming 异常：降级为不含块（前端 pendingCapabilities 仍 null → 走旧 /capabilities 兜底）。
+- 合并路径 + 模型返回 tool_calls：SSE 含 capabilities 块且 run_streaming 被调用；
+- run_streaming 异常：降级为不含块（前端 pendingCapabilities 仍 null → 走旧 /capabilities 兜底）；
+- 追问抑制硬门：本轮已作答不压卡、本轮仍在追问才压卡（避免边问边出卡）；
+- skip_caps=true：跳过合并编排（仅聊天，SSE 不含 capabilities 块）。
 
 真实 LLM 调用被 _FakeProvider 替代；DB / 记忆召回等副作用被 monkeypatch 为 noop，
 不依赖火山方舟账户余额。需本地 `pytest tests/test_chat_stream_plan1.py` 验证。
@@ -27,7 +30,7 @@ def _has_capabilities_block(text: str) -> bool:
     """判断 SSE 文本是否含 capabilities 块（解析而非字符串匹配，与序列化格式解耦）。
 
     后端 `_capabilities_block` 用默认 json.dumps（带空格），此处逐行解析 `data: ` 负载，
-    避免测试对 JSON 空格敏感而误判（见 test_flag_on_with_calls_emits_block 历史失败）。
+    避免测试对 JSON 空格敏感而误判。
     """
     for line in text.splitlines():
         line = line.strip()
@@ -43,7 +46,7 @@ def _has_capabilities_block(text: str) -> bool:
 
 
 class _FakeProvider:
-    """替代真实 provider：按 tools 是否为空决定 yield 文本字符串 还是 结构化 chunk。"""
+    """替代真实 provider：按 mode 决定 yield 文本字符串 还是 附带 tool_calls 块。"""
 
     model = "fake"
     available = True
@@ -175,25 +178,8 @@ def test_capabilities_block_format():
 # ---------------- 流内编排接线 ----------------
 
 
-def test_flag_off_no_capabilities_block(client, monkeypatch):
-    """flag 关：cap_tools=None，完全走旧链路，SSE 不得含 capabilities 块。"""
-    monkeypatch.setattr(chat_route.settings, "LLM_MERGE_INTENT", False)
-    prov = _FakeProvider("with_calls")
-    with patch.object(chat_route, "get_provider", return_value=prov), patch.object(
-        chat_route.CapabilityOrchestrator, "run_streaming", new=_fake_run_streaming
-    ):
-        resp = client.post(
-            "/api/chat/stream",
-            json={"content": "hi", "history": [], "persona": "gentle"},
-        )
-    assert resp.status_code == 200
-    assert not _has_capabilities_block(resp.text)
-    assert "你好" in resp.text
-
-
-def test_flag_on_with_calls_emits_block(client, monkeypatch):
-    """flag 开 + 模型返回 tool_calls：SSE 含 capabilities 块，且 run_streaming 被调用。"""
-    monkeypatch.setattr(chat_route.settings, "LLM_MERGE_INTENT", True)
+def test_plan1_with_calls_emits_block(client, monkeypatch):
+    """合并路径（默认）：模型返回 tool_calls → SSE 含 capabilities 块且 run_streaming 被调用。"""
     prov = _FakeProvider("with_calls")
     called: dict = {}
 
@@ -213,9 +199,8 @@ def test_flag_on_with_calls_emits_block(client, monkeypatch):
     assert called.get("yes") is True
 
 
-def test_flag_on_run_streaming_boom_degrades(client, monkeypatch):
-    """flag 开但流内编排异常：不 yield 块（前端 pendingCapabilities 仍 null → 走旧链路兜底）。"""
-    monkeypatch.setattr(chat_route.settings, "LLM_MERGE_INTENT", True)
+def test_plan1_run_streaming_boom_degrades(client, monkeypatch):
+    """合并路径流内编排异常：不 yield 块（前端 pendingCapabilities 仍 null → 走旧链路兜底）。"""
     prov = _FakeProvider("with_calls")
     with patch.object(chat_route, "get_provider", return_value=prov), patch.object(
         chat_route.CapabilityOrchestrator, "run_streaming", new=_fake_run_streaming_boom
@@ -228,41 +213,19 @@ def test_flag_on_run_streaming_boom_degrades(client, monkeypatch):
     assert not _has_capabilities_block(resp.text)
 
 
-def test_force_merge_true_overrides_flag_off(client, monkeypatch):
-    """A/B 开关：全局 flag=False 时 force_merge=true 仍走合并分支（SSE 含 capabilities 块）。"""
-    monkeypatch.setattr(chat_route.settings, "LLM_MERGE_INTENT", False)
-    prov = _FakeProvider("with_calls")
-    called: dict = {}
-
-    async def spy_run(self, trigger, ctx, tool_calls):
-        called["yes"] = True
-        return await _fake_run_streaming(self, trigger, ctx, tool_calls)
-
-    with patch.object(chat_route, "get_provider", return_value=prov), patch.object(
-        chat_route.CapabilityOrchestrator, "run_streaming", new=spy_run
-    ):
-        resp = client.post(
-            "/api/chat/stream",
-            json={"content": "我想学钢琴", "history": [], "persona": "gentle", "force_merge": True},
-        )
-    assert resp.status_code == 200
-    assert _has_capabilities_block(resp.text)
-    assert called.get("yes") is True
-
-
-def test_force_merge_false_overrides_flag_on(client, monkeypatch):
-    """A/B 开关：全局 flag=True 时 force_merge=false 走旧链路（SSE 不含 capabilities 块）。"""
-    monkeypatch.setattr(chat_route.settings, "LLM_MERGE_INTENT", True)
+def test_skip_caps_no_block(client, monkeypatch):
+    """skip_caps=true：跳过合并编排（纯聊天），SSE 不含 capabilities 块。"""
     prov = _FakeProvider("with_calls")
     with patch.object(chat_route, "get_provider", return_value=prov), patch.object(
         chat_route.CapabilityOrchestrator, "run_streaming", new=_fake_run_streaming
     ):
         resp = client.post(
             "/api/chat/stream",
-            json={"content": "x", "history": [], "persona": "gentle", "force_merge": False},
+            json={"content": "x", "history": [], "persona": "gentle", "skip_caps": True},
         )
     assert resp.status_code == 200
     assert not _has_capabilities_block(resp.text)
+    assert "你好" in resp.text
 
 
 def test_plan1_no_suppress_when_user_answered_prev_question(client, monkeypatch):
@@ -271,7 +234,6 @@ def test_plan1_no_suppress_when_user_answered_prev_question(client, monkeypatch)
     修复前：chat.py 用 cap_ctx.last_assistant（= body.history 的上一条追问）判门，
     即使用户已回答，本轮 draft 仍被压制。修复后：改查本轮回复，门不再误杀。
     """
-    monkeypatch.setattr(chat_route.settings, "LLM_MERGE_INTENT", True)
     # body.history 含上一轮追问（末尾是本轮 user 消息，不含本周 AI 回复）
     history = [
         {"role": "user", "content": "想学首歌"},
@@ -294,7 +256,6 @@ def test_plan1_no_suppress_when_user_answered_prev_question(client, monkeypatch)
 
 def test_plan1_suppress_when_current_reply_is_question(client, monkeypatch):
     """对照：本轮回复仍是追问 → 硬门方向正确，仍应压卡（避免边问边出卡）。"""
-    monkeypatch.setattr(chat_route.settings, "LLM_MERGE_INTENT", True)
     prov = _FakeProviderReply("你想练多久呢？每天能花多少时间？")
     with patch.object(chat_route, "get_provider", return_value=prov), patch.object(
         chat_route.CapabilityOrchestrator, "run_streaming", new=_fake_run_streaming_with_draft
