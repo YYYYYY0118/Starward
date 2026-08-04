@@ -80,6 +80,8 @@ export interface GoalRepository {
 // 不可变快照：每次 notify 新建实例 + AppStorage.setOrCreate 换引用触发消费者重渲染；
 // 派生（long/short/totalStardust/alertCount）只算一次，收口 BoardPage/StarMap 重复计算。
 const REPO_SNAPSHOT_KEY: string = 'repoSnapshot';
+// 进度变更后防抖刷新 health 的毫秒数：拖动 / 连续勾选合并为一次后台刷新，避免高频请求
+const HEALTH_REFRESH_DEBOUNCE_MS: number = 800;
 
 // 从仓库读源数据 + 算派生，构造不可变快照（派生只算一次）
 function buildSnapshot(repo: GoalRepository): RepoSnapshot {
@@ -164,6 +166,10 @@ class MockGoalRepository implements GoalRepository {
     this.notify();
   }
 
+  // Mock 模式无后端，health 由种子数据决定，进度变更无需刷新（空操作，与 Http 版保持方法对称）
+  private scheduleHealthRefresh(): void {
+  }
+
   async deleteGoal(id: string): Promise<void> {
     this._goals = this._goals.filter((g: Goal): boolean => g.id !== id);
     this.notify();
@@ -225,6 +231,7 @@ class MockGoalRepository implements GoalRepository {
     // 仅 Http 模式发请求（Mock 模式无后端，用 _useMock 短路避免无效网络调用）。
     if (!_useMock) {
       this._api.postMilestoneProgress(String(goalId), krIdx, mIdx, clamped)
+        .then((): void => { this.scheduleHealthRefresh(); })
         .catch((_e: Object): void => {
           // 落库失败不影响即时交互；留待下次启动 / 下拉刷新与后端真值对齐
         });
@@ -274,6 +281,7 @@ class HttpGoalRepository implements GoalRepository {
   private _today: TodayStatusStore = new TodayStatusStore();
   private _listeners: RepositoryListener[] = [];
   private _todayVersion: number = 0; // ⑨：打卡版本号，驱动快照 todayStatusVersion
+  private _healthRefreshTimer: number = 0; // 进度变更后防抖刷新 health 的定时器句柄（0=空闲）
 
   getDeviations(): ReadonlyArray<Deviation> {
     return this._deviations;
@@ -317,7 +325,16 @@ class HttpGoalRepository implements GoalRepository {
   async bootstrap(): Promise<void> {
     // 1) 设备号登录换 token（内部持久化到 preferences）
     await ensureAuthToken();
-    // 2) 拉取真实看板数据（http 自动带 Bearer token）
+    // 1.5) 触发防偏离引擎扫描：后端计算多维偏差并回写 Goal.health，
+    //      同时拉取偏离列表供今日页预警卡片/星图亮度联动；失败已在 client 降级为空，不阻塞主流程
+    await this.fetchDeviations();
+    // 2) 拉取真实看板数据（此时 Goal.health 已由上一步刷新）
+    await this.refreshBoardFromServer();
+  }
+
+  // 从服务端重拉看板并覆盖本地内存（含已回写的 Goal.health），驱动 UI 变色。
+  // 与 bootstrap 共用：落库进度变更后调用即可让 health 实时刷新。
+  private async refreshBoardFromServer(): Promise<void> {
     const board = await this._api.getBoard();
     this._goals = board.goals;
     this._parkItems = board.parkItems;
@@ -329,6 +346,20 @@ class HttpGoalRepository implements GoalRepository {
     }
     // 通知订阅者（C2 打卡持久化刷新 UI 也走此 seam）
     this.notify();
+  }
+
+  // 进度变更后防抖刷新 health：拖动 / 连续勾选合并为一次后台刷新，避免高频请求；
+  // 松手 800ms 后由后端重算偏差并回写 Goal.health，再重拉看板把新 health 刷进本地内存。
+  private scheduleHealthRefresh(): void {
+    if (this._healthRefreshTimer !== 0) {
+      clearTimeout(this._healthRefreshTimer);
+    }
+    this._healthRefreshTimer = setTimeout(() => {
+      this._healthRefreshTimer = 0;
+      this.fetchDeviations()
+        .then((): Promise<void> => this.refreshBoardFromServer())
+        .catch((_e: Object): void => { /* 刷新失败不影响已落库的进度 */ });
+    }, HEALTH_REFRESH_DEBOUNCE_MS);
   }
 
   getGoals(): ReadonlyArray<Goal> {
@@ -411,6 +442,7 @@ class HttpGoalRepository implements GoalRepository {
     // 仅 Http 模式发请求（Mock 模式无后端，用 _useMock 短路避免无效网络调用）。
     if (!_useMock) {
       this._api.postMilestoneProgress(String(goalId), krIdx, mIdx, clamped)
+        .then((): void => { this.scheduleHealthRefresh(); })
         .catch((_e: Object): void => {
           // 落库失败不影响即时交互；留待下次启动 / 下拉刷新与后端真值对齐
         });
