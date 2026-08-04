@@ -105,7 +105,7 @@ class Settings(BaseSettings):
     # 默认关闭 —— 关闭时 chat_stream 行为与历史完全一致（流后仍由前端发 /api/chat/capabilities）。
     # 开启后：chat_stream 在主流式里透传 tools，流末直接 run_streaming 编排并下发 capabilities 块，
     # 前端不再发第二轮 HTTP + 第二轮 LLM。出问题秒切回（旧 /api/chat/capabilities 端点始终保留兜底）。
-    LLM_MERGE_INTENT: bool = False
+    LLM_MERGE_INTENT: bool = True
 
     # 上下文压缩（Q39，P0）：组装 LLM 上下文时按「估算 token」做确定性滑动窗口截断，
     # 防止长对话超出模型上下文窗口（爆窗 4xx）或无效烧钱。估算 token 超此阈值即压缩：

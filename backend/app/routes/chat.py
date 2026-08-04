@@ -727,6 +727,10 @@ class ChatRequest(BaseModel):
     # 方案 1：跳过主流式能力编排（如目标总结流等内部流，本就不该出卡）。
     # 不传视为 False（参与编排）。与前端 ChatSession.send 的 skipCaps 语义对齐。
     skip_caps: Optional[bool] = None
+    # A/B 调试开关（方案1 对比用）：覆盖全局 settings.LLM_MERGE_INTENT。
+    # 不传(None)用全局 flag；传 true 强制走合并链路、传 false 强制走旧链路。
+    # 便于同一后端进程内对同一 prompt 同时验证新旧两条路径，对比出卡/延迟。生产不依赖此字段。
+    force_merge: Optional[bool] = None
 
 
 class ChatResponse(BaseModel):
@@ -914,10 +918,12 @@ async def chat_stream(
     system_prompt = base_prompt + _GOAL_INTENT_GUIDANCE + _INJECTION_GUARD
     if memory_block:
         system_prompt += _MEMORY_HEADER + memory_block
-    # 方案 1（B）：主流式合并能力意图，省去流后第二轮 FC。仅在开关开且非 skip_caps 时计算。
+    # 方案 1（B）：主流式合并能力意图，省去流后第二轮 FC。
+    # force_merge 为 None 时用全局 flag；否则用其覆盖值（A/B 对比调试用）。
+    merge_on: bool = settings.LLM_MERGE_INTENT if body.force_merge is None else body.force_merge
     cap_tools = None
     cap_ctx = None
-    if settings.LLM_MERGE_INTENT and not body.skip_caps:
+    if merge_on and not body.skip_caps:
         last_assistant = _last_assistant_from_history(body.history)
         goal_titles = await _fetch_active_goal_titles(current_user.id)
         cap_ctx = CapabilityContext(
@@ -931,6 +937,10 @@ async def chat_stream(
 
     async def generate():
         tool_buffer: List[Dict[str, Any]] = []  # 方案 1：主流式透传下来的 tool_calls 聚合块
+        # A/B 观测：记录首字延迟(TTFT)与本轮是否出卡，对比新旧链路量化收益。
+        start_ts: float = time.perf_counter()
+        first_token_ts: Optional[float] = None
+        cap_yielded: bool = False
         try:
             async with span(name="chat_stream", kind="chat", user_id=current_user.id, model=provider.model) as s:
                 s.set_input(messages=messages)
@@ -938,6 +948,8 @@ async def chat_stream(
                     if isinstance(chunk, str):
                         # 向后兼容：无 tools 时 stream_chat 仍 yield 纯文本字符串
                         accumulated.append(chunk)
+                        if first_token_ts is None:
+                            first_token_ts = time.perf_counter()
                         yield _text_delta(chunk)
                     else:
                         # StreamChunk 结构化：text 增量 或 tool_calls 聚合块
@@ -945,19 +957,26 @@ async def chat_stream(
                         if ctype == "text":
                             text = chunk.get("content") or ""
                             accumulated.append(text)
+                            if first_token_ts is None:
+                                first_token_ts = time.perf_counter()
                             yield _text_delta(text)
                         elif ctype == "tool_calls":
                             tool_buffer.extend(chunk.get("tool_calls") or [])
                 s.set_output(content="".join(accumulated)[:500])
             # 方案 1（B）：流内编排（flag 开时省去流后第二轮 FC）。
             # 编排失败不影响对话流：不 yield capabilities 块 → 前端 pendingCapabilities 仍 null → 降级旧链路。
-            if settings.LLM_MERGE_INTENT and cap_tools is not None:
+            if merge_on and cap_tools is not None:
                 if tool_buffer:
                     try:
                         outcome = await CapabilityOrchestrator().run_streaming(
                             "STREAM_END", cap_ctx, tool_buffer
                         )
-                        _suppress_drafts_if_questioning(outcome, cap_ctx.last_assistant)
+                        # 修复追问抑制误杀：方案1 必须检查【本轮】回复(accumulated)，
+                        # 而非 cap_ctx.last_assistant（= body.history 的上一条、不含本轮）。
+                        # 否则用户已回答上一轮追问时，仍会因旧追问被判压制、该出的卡被压住。
+                        # 与旧 /api/chat/capabilities 路径对齐（前端 finishStream 后取本周回复作 last_assistant）。
+                        _suppress_drafts_if_questioning(outcome, "".join(accumulated))
+                        cap_yielded = True
                         yield _capabilities_block(outcome)
                     except Exception:
                         logger.exception("[CHAT][plan1] 流内编排失败，降级前端旧链路")
@@ -975,6 +994,14 @@ async def chat_stream(
             friendly = _friendly_fallback(exc)
             yield _text_delta(friendly)
         finally:
+            # A/B 观测：对比新旧链路量化指标。merge_on=True 本轮仅 1 次 LLM 调用；
+            # 旧链路(flag 关) chat_stream 内 1 次 + 前端流后再发 /api/chat/capabilities 第 2 次，共 2 次。
+            ttft_ms: float = (first_token_ts - start_ts) * 1000 if first_token_ts is not None else -1.0
+            llm_calls: int = 1 if merge_on else 2
+            logger.info(
+                "[CHAT][plan1][metrics] merge_on=%s cap_yielded=%s ttft_ms=%.1f llm_calls=%d",
+                merge_on, cap_yielded, ttft_ms, llm_calls,
+            )
             # 始终补 [DONE]，保证前端 SSE 读取正常结束（无论正常/异常分支）
             yield "data: [DONE]\n\n"
             # 流结束后持久化 assistant 消息（仅有内容时）
@@ -1081,7 +1108,14 @@ async def _fetch_active_goal_titles(user_id: int) -> List[str]:
 def _suppress_drafts_if_questioning(
     result: CapabilityResult, last_assistant: Optional[str]
 ) -> None:
-    """确定性硬门：上一条 AI 回复仍在追问 → 强制抑制出卡，避免「问句 + 卡片」并陈。"""
+    """确定性硬门：传入的 AI 回复仍在追问 → 强制抑制出卡，避免「问句 + 卡片」并陈。
+
+    ``last_assistant`` 语义为「待判定的那条 AI 回复」：
+    - 方案1（chat_stream）：调用方应传入本轮已生成的回复（``"".join(accumulated)``），
+      切勿传入 ``cap_ctx.last_assistant``（那是 body.history 的上一条、不含本轮），否则用户已
+      回答上一轮追问时仍会被误杀。
+    - 旧路径（/api/chat/capabilities）：由前端在 finishStream 后传入本周回复。
+    """
     if result.drafts and _looks_like_question(last_assistant):
         logger.info(
             "[CAP] 上一条 AI 回复仍含追问，强制抑制出卡（drafts=%d）",

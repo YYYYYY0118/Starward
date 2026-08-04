@@ -68,6 +68,7 @@ def test_cap_route_recovers_draft(client, auth_headers, monkeypatch, args, expec
     fake = FakeProvider(args)
     monkeypatch.setattr("app.routes.chat.get_provider", lambda: fake)
     monkeypatch.setattr("app.services.llm.get_provider", lambda: fake)
+    monkeypatch.setattr("app.services.llm.get_lightweight_provider", lambda: fake)
 
     resp = client.post(
         "/api/chat/capabilities",

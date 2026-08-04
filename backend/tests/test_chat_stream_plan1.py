@@ -79,6 +79,51 @@ async def _fake_run_streaming_boom(self, trigger, ctx, tool_calls):
     raise RuntimeError("boom")
 
 
+class _FakeProviderReply:
+    """替代真实 provider：yield 指定「本轮回复」文本 + 一个 create_goal tool_calls 块。"""
+
+    model = "fake"
+    available = True
+
+    def __init__(self, reply: str) -> None:
+        self.reply = reply
+
+    async def stream_chat(self, messages, tools=None):
+        yield {"type": "text", "content": self.reply}
+        yield {
+            "type": "tool_calls",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "create_goal", "arguments": "{}"},
+                }
+            ],
+        }
+
+
+async def _fake_run_streaming_with_draft(self, trigger, ctx, tool_calls):
+    """模拟 extract_goal 成功：返回一条目标草稿（title 必填）。"""
+    from app.schemas.goal import GoalCreate
+
+    return CapabilityResult(drafts=[GoalCreate(title="三个月学会弹《稻香》")])
+
+
+def _extract_capabilities_payload(text: str) -> dict:
+    """从 SSE 文本提取 capabilities 块的 payload（与 _has_capabilities_block 同解析口径）。"""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("data: "):
+            continue
+        try:
+            payload = json.loads(line[6:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict) and payload.get("type") == "capabilities":
+            return payload["payload"]
+    return {}
+
+
 @pytest.fixture
 def client(monkeypatch):
     def fake_user():
@@ -181,3 +226,84 @@ def test_flag_on_run_streaming_boom_degrades(client, monkeypatch):
         )
     assert resp.status_code == 200
     assert not _has_capabilities_block(resp.text)
+
+
+def test_force_merge_true_overrides_flag_off(client, monkeypatch):
+    """A/B 开关：全局 flag=False 时 force_merge=true 仍走合并分支（SSE 含 capabilities 块）。"""
+    monkeypatch.setattr(chat_route.settings, "LLM_MERGE_INTENT", False)
+    prov = _FakeProvider("with_calls")
+    called: dict = {}
+
+    async def spy_run(self, trigger, ctx, tool_calls):
+        called["yes"] = True
+        return await _fake_run_streaming(self, trigger, ctx, tool_calls)
+
+    with patch.object(chat_route, "get_provider", return_value=prov), patch.object(
+        chat_route.CapabilityOrchestrator, "run_streaming", new=spy_run
+    ):
+        resp = client.post(
+            "/api/chat/stream",
+            json={"content": "我想学钢琴", "history": [], "persona": "gentle", "force_merge": True},
+        )
+    assert resp.status_code == 200
+    assert _has_capabilities_block(resp.text)
+    assert called.get("yes") is True
+
+
+def test_force_merge_false_overrides_flag_on(client, monkeypatch):
+    """A/B 开关：全局 flag=True 时 force_merge=false 走旧链路（SSE 不含 capabilities 块）。"""
+    monkeypatch.setattr(chat_route.settings, "LLM_MERGE_INTENT", True)
+    prov = _FakeProvider("with_calls")
+    with patch.object(chat_route, "get_provider", return_value=prov), patch.object(
+        chat_route.CapabilityOrchestrator, "run_streaming", new=_fake_run_streaming
+    ):
+        resp = client.post(
+            "/api/chat/stream",
+            json={"content": "x", "history": [], "persona": "gentle", "force_merge": False},
+        )
+    assert resp.status_code == 200
+    assert not _has_capabilities_block(resp.text)
+
+
+def test_plan1_no_suppress_when_user_answered_prev_question(client, monkeypatch):
+    """回归（#追问误杀）：上一轮 AI 含追问，但本轮回复已不含追问（用户已作答）→ 不该压卡。
+
+    修复前：chat.py 用 cap_ctx.last_assistant（= body.history 的上一条追问）判门，
+    即使用户已回答，本轮 draft 仍被压制。修复后：改查本轮回复，门不再误杀。
+    """
+    monkeypatch.setattr(chat_route.settings, "LLM_MERGE_INTENT", True)
+    # body.history 含上一轮追问（末尾是本轮 user 消息，不含本周 AI 回复）
+    history = [
+        {"role": "user", "content": "想学首歌"},
+        {"role": "ai", "content": "你想学哪首歌？多久能学会？"},
+        {"role": "user", "content": "三个月学会弹《稻香》"},
+    ]
+    prov = _FakeProviderReply("用三个月锁定一首歌，目标特别清晰，这个动力会很足 ✨")
+    with patch.object(chat_route, "get_provider", return_value=prov), patch.object(
+        chat_route.CapabilityOrchestrator, "run_streaming", new=_fake_run_streaming_with_draft
+    ):
+        resp = client.post(
+            "/api/chat/stream",
+            json={"content": "三个月学会弹《稻香》", "history": history, "persona": "gentle"},
+        )
+    assert resp.status_code == 200
+    assert _has_capabilities_block(resp.text)
+    payload = _extract_capabilities_payload(resp.text)
+    assert len(payload.get("drafts", [])) == 1, "用户已作答，本轮草稿不应被追问硬门压制"
+
+
+def test_plan1_suppress_when_current_reply_is_question(client, monkeypatch):
+    """对照：本轮回复仍是追问 → 硬门方向正确，仍应压卡（避免边问边出卡）。"""
+    monkeypatch.setattr(chat_route.settings, "LLM_MERGE_INTENT", True)
+    prov = _FakeProviderReply("你想练多久呢？每天能花多少时间？")
+    with patch.object(chat_route, "get_provider", return_value=prov), patch.object(
+        chat_route.CapabilityOrchestrator, "run_streaming", new=_fake_run_streaming_with_draft
+    ):
+        resp = client.post(
+            "/api/chat/stream",
+            json={"content": "想学钢琴", "history": [], "persona": "gentle"},
+        )
+    assert resp.status_code == 200
+    assert _has_capabilities_block(resp.text)
+    payload = _extract_capabilities_payload(resp.text)
+    assert len(payload.get("drafts", [])) == 0, "本轮仍在追问，草稿应被硬门压制"
