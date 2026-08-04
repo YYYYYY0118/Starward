@@ -8,7 +8,7 @@
 - ``function_call``   Function Calling，返回模型选择的工具调用（F1/F2/F3 编排用）
 """
 from abc import ABC, abstractmethod
-from typing import AsyncGenerator, Dict, List, Optional
+from typing import Any, AsyncGenerator, Dict, List, Optional, Union
 
 
 class ProviderUnavailableError(RuntimeError):
@@ -21,6 +21,14 @@ class ProviderUnavailableError(RuntimeError):
     def __init__(self, message: str, status_code: Optional[int] = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+# 结构化流式块（工具调用透传场景）：
+#   {"type": "text", "content": "<增量文本>"}
+#   {"type": "tool_calls", "tool_calls": [OpenAI 标准格式...]}
+# 注意：stream_chat 在 tools=None 时仍 yield 纯 str（向后兼容旧 chat.py 消费端），
+# 仅在传入 tools 时才产出结构化 StreamChunk。
+StreamChunk = Dict[str, Any]
 
 
 class LLMProvider(ABC):
@@ -37,8 +45,15 @@ class LLMProvider(ABC):
     @abstractmethod
     async def stream_chat(
         self, messages: List[Dict[str, str]], **kwargs
-    ) -> AsyncGenerator[str, None]:
-        """流式返回回复（逐块），用于前端 SSE。"""
+    ) -> AsyncGenerator[Union[str, StreamChunk], None]:
+        """流式返回回复（逐块），用于前端 SSE。
+
+        默认（不传 tools）逐块 yield 纯文本 ``str``，向后兼容旧消费端；
+        传入 ``tools`` 时，除 yield 文本块外，流结束前再 yield 一个
+        ``{"type": "tool_calls", "tool_calls": [...]}`` 结构化块——
+        其 tool_calls 聚合结果严格等价于 ``function_call`` 一次性返回的
+        ``msg["tool_calls"]``（方案 1：主流式顺带透传意图，省去第二轮 FC）。
+        """
 
     @abstractmethod
     async def function_call(

@@ -17,7 +17,7 @@
 """
 import json
 import logging
-from typing import AsyncGenerator, Dict, List, Optional
+from typing import Any, AsyncGenerator, Dict, List, Optional
 
 import httpx
 
@@ -28,6 +28,38 @@ logger = logging.getLogger(__name__)
 
 _TIMEOUT = 120.0  # 原 30s 对 DeepSeek reasoning 模型偏紧（推理 token 波动大），调至 120s 兜底
 _PROBE_TIMEOUT = 10.0
+
+
+def aggregate_stream_tool_calls(deltas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """把 OpenAI 流式 ``delta.tool_calls`` 分片聚合为标准 ``tool_calls`` 列表。
+
+    严格等价于 ``function_call`` 一次性返回的 ``msg["tool_calls"]``——
+    这是方案 1「主流式透传意图，省去第二轮 FC」正确性保证的核心。
+
+    OpenAI 流式分片规则：
+    - 同一工具调用用 ``index`` 关联（可能跨多个 chunk）；
+    - ``id`` / ``type`` 仅在第一片出现，直接赋值；
+    - ``function.name`` / ``function.arguments`` 是**增量字符串**，需按 index 拼接；
+    - 最终每个 index 产出 ``{"id", "type": "function", "function": {"name", "arguments"}}``，
+      顺序按 index 升序（与非流式一致）。
+    """
+    acc: Dict[int, Dict[str, Any]] = {}
+    for tc in deltas:
+        idx = tc.get("index", 0)
+        slot = acc.setdefault(
+            idx,
+            {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+        )
+        if tc.get("id"):
+            slot["id"] = tc["id"]
+        if tc.get("type"):
+            slot["type"] = tc["type"]
+        fn = tc.get("function") or {}
+        if fn.get("name"):
+            slot["function"]["name"] += fn["name"]
+        if fn.get("arguments"):
+            slot["function"]["arguments"] += fn["arguments"]
+    return [acc[i] for i in sorted(acc)]
 
 
 class OpenAICompatibleProvider(LLMProvider):
@@ -85,11 +117,27 @@ class OpenAICompatibleProvider(LLMProvider):
             return data["choices"][0]["message"]["content"]
 
     async def stream_chat(
-        self, messages: List[Dict[str, str]], **kwargs
-    ) -> AsyncGenerator[str, None]:
+        self,
+        messages: List[Dict[str, str]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        **kwargs,
+    ) -> AsyncGenerator[Any, None]:
+        """流式回复；传入 ``tools`` 时顺带透传工具调用分片（方案 1）。
+
+        - ``tools=None``（默认）：行为与原版**完全兼容**——逐块 yield 纯文本 ``str``，
+          现有 chat.py 消费端无需改动。
+        - ``tools`` 提供：除 yield 文本块外，流结束前再 yield 一个
+          ``{"type": "tool_calls", "tool_calls": [...]}`` 块；其 tool_calls 由
+          :func:`aggregate_stream_tool_calls` 聚合，严格等价于 ``function_call``
+          一次性返回，供后端 ``run_streaming`` 直接编排、省去第二轮 FC。
+        """
         if not self.available:
             raise ProviderUnavailableError(f"{self.name} API Key 未配置")
         payload = {"model": self.model, "messages": messages, "stream": True}
+        if tools:
+            payload["tools"] = tools
+            # 火山方舟支持 stream_options.include_usage，便于采集 token 用量
+            payload["stream_options"] = {"include_usage": True}
         async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
             async with client.stream(
                 "POST",
@@ -99,6 +147,7 @@ class OpenAICompatibleProvider(LLMProvider):
             ) as resp:
                 self._check_resp(resp)
                 usage = None
+                tool_deltas: List[Dict[str, Any]] = []
                 async for line in resp.aiter_lines():
                     if not line or not line.startswith("data:"):
                         continue
@@ -112,11 +161,22 @@ class OpenAICompatibleProvider(LLMProvider):
                     # 注：DeepSeek-R1（reasoner）的 reasoning_content 流在此被忽略，
                     # 前端当前未做 reasoning 渲染；主模型建议用 V3（deepseek-chat）。
                     if delta.get("content"):
-                        yield delta["content"]
+                        # tools=None 时保持旧契约（纯 str）；tools 时包装为结构化块
+                        yield {"type": "text", "content": delta["content"]} if tools else delta["content"]
+                    # 工具调用分片：收集后由 aggregate_stream_tool_calls 统一聚合
+                    # （tools=None 时模型极少自发调用，即使有也按旧行为丢弃，与历史一致）
+                    for tc in delta.get("tool_calls") or []:
+                        tool_deltas.append(tc)
                     # 部分 server 在最后一块附带 usage（需请求带 stream_options），
                     # 尽力采集；缺失则为 None，tracer 不记录 usage。
                     if delta.get("usage"):
                         usage = delta["usage"]
+                # 流结束：若带 tools 且有工具调用分片，产出聚合后的结构化块
+                if tools and tool_deltas:
+                    yield {
+                        "type": "tool_calls",
+                        "tool_calls": aggregate_stream_tool_calls(tool_deltas),
+                    }
                 # 流式消费结束后再写入用量，确保 span 退出时能采到
                 set_last_usage(usage)
 

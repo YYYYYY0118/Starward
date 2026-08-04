@@ -8,7 +8,7 @@ import asyncio
 import logging
 import sys
 import time
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
 from pydantic import ValidationError
@@ -103,6 +103,56 @@ class CapabilityOrchestrator:
                 await ensure_plan_quality(draft)
                 logger.info(
                     "[CAP][timing] ensure_plan_quality 草稿#%d 完成 耗时=%.2fs",
+                    i, _dt(),
+                )
+            s.set_output(
+                num_drafts=len(outcome.drafts),
+                num_intents=len(outcome.intents),
+                num_reviews=len(outcome.reviews),
+                num_progress=len(outcome.progress_suggestions),
+                num_weekly=len(outcome.weekly_reports),
+            )
+            return outcome
+
+    async def run_streaming(
+        self,
+        trigger: str,
+        ctx: CapabilityContext,
+        tool_calls: List[Dict[str, Any]],
+        t_start: Optional[float] = None,
+    ) -> CapabilityResult:
+        """无 LLM 编排：消费主流式透传下来的 tool_calls（已聚合，等价 function_call 输出）。
+
+        与 :meth:`run` 的唯一区别是跳过 ``_build_messages`` + ``_invoke_llm``——
+        工具调用结果由 ``stream_chat`` 在主流式响应里顺带透传并聚合，
+        故此处直接构造等价 ``function_call`` 的 result 走 ``_collect_actions``。
+
+        能力分发结果（草稿 / 意图 / 周报等）与 ``run`` 在「相同 tool_calls 输入」
+        下完全一致；这是方案 1「主流式合并意图、省去第二轮 FC」效果不变差的保证。
+        """
+        t0 = t_start if t_start is not None else time.monotonic()
+
+        def _dt() -> float:
+            return time.monotonic() - t0
+
+        eligible = [c for c in CAPABILITIES.values() if c.trigger == trigger]
+        eligible = [c for c in eligible if c.precondition(ctx)]
+        if not eligible:
+            return CapabilityResult()
+
+        async with span(
+            name="capability_orchestrate_streaming",
+            kind="capability",
+            user_id=ctx.user_id,
+        ) as s:
+            s.set_input(trigger=trigger, eligible=[c.name for c in eligible])
+            # 构造等价 function_call 的 result：content 在编排中不被使用，置 None
+            result = {"content": None, "tool_calls": tool_calls}
+            outcome = self._collect_actions(eligible, result, ctx)
+            for i, draft in enumerate(outcome.drafts):
+                await ensure_plan_quality(draft)
+                logger.info(
+                    "[CAP][timing] run_streaming ensure_plan_quality 草稿#%d 耗时=%.2fs",
                     i, _dt(),
                 )
             s.set_output(
