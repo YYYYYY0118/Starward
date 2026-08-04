@@ -5,6 +5,7 @@
 //
 // 立体星空（v2）：鸿蒙 Canvas 为 2D，无 WebGL，故用「伪 3D 透视」模拟立体感——
 //   · 北极星锚定屏幕中心，位置永不随拖放改变；目标星盘也固定不动——拖放手势只平移宇宙背景（星云+星点），产生视差。
+//   · 北极星渲染为罗盘式方向锚点（暖金立体钻 + 外圈刻度环 + 金色发光），与目标星蓝水晶明显区分，点明"方向来源"语义。
 //   · 焦点 = 离北极星最近的节点星(静态放大+完整标题)，不随拖放移动；背景星点场环绕无缝滚动。
 //   · 星盘保持倾斜透视 → 前方(z 大)的星更大更亮、后方更小更暗(景深)。
 //   · 立体四角钻：每颗星由 4 个三角面(受光亮面/背光暗面) + 偏移暗色厚度底 + 中心高光构成。
@@ -45,11 +46,12 @@ function jitter(seed: number): number {
 
 // 星盘倾斜系数（y 方向透视压缩），1=正视圆盘，越小越"侧躺"（星轨呈倾斜椭圆）
 const DISK_TILT: number = 0.4;
-// 焦点邻近度缩放范围：越靠近焦点（星轨顶部）的星越大，往两侧/背面越小
-const SCALE_MIN: number = 0.55; // 星轨背面（离焦点最远）的最小尺寸系数
-const SCALE_MAX: number = 1.0;  // 焦点星的自然最大尺寸系数（渲染时再额外放大突出）
-const ALPHA_MIN: number = 0.5;  // 离焦点最远时的最低亮度
-const ALPHA_MAX: number = 1.0;  // 焦点处的最高亮度
+// 星轨景深缩放范围：按星轨深度 sz(前正后负) 驱动 —— 屏幕前方(近侧, sz 大)的星更大更亮，
+// 北极星后方(远侧, sz 小/负)的星更小更暗，中间 smoothstep 渐进（贴合"屏幕↔北极星"景深语义）
+const SCALE_MIN: number = 0.5;  // 北极星后方(远侧)最小尺寸系数
+const SCALE_MAX: number = 1.3;  // 屏幕前方(近侧)最大尺寸系数（焦点星再额外放大突出）
+const ALPHA_MIN: number = 0.35; // 北极星后方最低亮度
+const ALPHA_MAX: number = 1.0;  // 屏幕前方最高亮度
 // 左右滑动切换灵敏度：手指横向滑动 1px 对应星轨旋转弧度
 const ROT_PER_PX: number = 0.009;
 // 星轨焦点位的屏幕角度（正上方，北极星正上方）
@@ -101,24 +103,8 @@ export struct StarMap {
     const allGoals: ReadonlyArray<Goal> = this.snapshot.goals;
     const n = allGoals.length;
 
-    // 北极星发光（盘心锚点，固定屏幕中心，不随拖放平移）
-    const glow = ctx.createRadialGradient(pcx, pcy, 2, pcx, pcy, 26);
-    glow.addColorStop(0, 'rgba(232,212,158,0.9)');
-    glow.addColorStop(0.5, 'rgba(232,212,158,0.22)');
-    glow.addColorStop(1, 'rgba(232,212,158,0)');
-    ctx.fillStyle = glow;
-    ctx.beginPath();
-    ctx.arc(pcx, pcy, 26, 0, 2 * Math.PI);
-    ctx.fill();
-
-    // 北极星本体（立体四角钻）
-    this.drawNodeStar(ctx, pcx, pcy, 12, 1);
-
-    // 北极星标签
-    ctx.fillStyle = '#E8D49E';
-    ctx.font = '14px sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('北极星', pcx, pcy + 30);
+    // 北极星：罗盘式方向锚点（区别于环绕的目标星纯净水晶），含刻度环 + 指北标记 + 暖金立体钻
+    this.drawPolaris(ctx, pcx, pcy, 12);
 
     if (n === 0) {
       return;
@@ -149,10 +135,13 @@ export struct StarMap {
         focusIdx = i;
       }
 
-      // 焦点邻近度：与顶部焦点位角度差越小越靠近焦点（1=焦点，0=星轨背面），驱动尺寸与亮度
-      const prox: number = 1 - delta / Math.PI; // [0,1]
-      const nodeScale: number = SCALE_MIN + (SCALE_MAX - SCALE_MIN) * prox; // 越靠焦点越大
-      const depthAlpha: number = ALPHA_MIN + (ALPHA_MAX - ALPHA_MIN) * prox; // 越靠焦点越亮
+      // 星轨景深：sz 为深度坐标(前正后负，范围 [-orbitR,+orbitR])，归一化 depthT[0,1]
+      // （0=北极星后方/远侧，1=屏幕前方/近侧），smoothstep 缓动让中段过渡自然；
+      // 前方(屏幕侧)的星更大更亮，后方(北极星后)更小更暗，焦点星仍由下方 *1.25 额外突出。
+      const depthT: number = (sz + orbitR) / (2 * orbitR); // [-orbitR,+orbitR] → [0,1]
+      const easeD: number = depthT * depthT * (3 - 2 * depthT); // smoothstep
+      const nodeScale: number = SCALE_MIN + (SCALE_MAX - SCALE_MIN) * easeD; // 前方大、后方小
+      const depthAlpha: number = ALPHA_MIN + (ALPHA_MAX - ALPHA_MIN) * easeD; // 前方亮、后方暗
 
       const deviating: boolean = this.snapshot.deviations.some((d: Deviation): boolean => d.goalId === g.id);
       const shownProgress: number = (i < this.displayProgress.length) ? this.displayProgress[i] : g.progress;
@@ -308,7 +297,7 @@ export struct StarMap {
 
   // 绘制 3D 浮雕水晶星（四角星，对齐用户参考样式）：4 外尖 z 凸起 + 4 内凹 z 凹下 + 中心 z=0 →
   // 透视投影(近大远小) → 逐三角面 3D 法线 Lambert 光照(flat shading) → 悬浮投影 + 棱线 + 镜面高光
-  private drawNodeStar(ctx: CanvasRenderingContext2D, x: number, y: number, R: number, bright: number): void {
+  private drawNodeStar(ctx: CanvasRenderingContext2D, x: number, y: number, R: number, bright: number, baseColor: number[] = [150, 205, 255]): void {
     ctx.save();
 
     // —— 3D 几何参数 ——
@@ -356,7 +345,7 @@ export struct StarMap {
     ctx.restore();
 
     // 4) 逐三角面 flat shading（每外尖 2 三角：外尖→中心→内凹_before / 外尖→内凹_after→中心）
-    const base: number[] = [150, 205, 255]; // 水晶蓝基色
+    const base: number[] = baseColor; // 水晶基色（目标星默认蓝；北极星传暖金以区分方向锚点）
     for (let i = 0; i < 4; i++) {
       const outer: number = i * 2;
       const before: number = (outer - 1 + 8) % 8;
@@ -400,6 +389,63 @@ export struct StarMap {
     ctx.fill();
 
     ctx.restore();
+  }
+
+  // 北极星：罗盘式方向锚点（与目标星纯净蓝水晶明显区分）
+  //   · 外圈罗盘刻度环（内/外双环 + 8 向刻度，金色细线）→ 营造"导航仪"语义
+  //   · 顶部指北三角标记（指向"上=星轨焦点方向"）→ 明确北极星是方向来源
+  //   · 中心暖金立体钻（drawNodeStar 传金色基色，与目标星蓝色水晶拉开色相）
+  //   · 金色发光晕 + 标签「北极星 · 方向」
+  private drawPolaris(ctx: CanvasRenderingContext2D, x: number, y: number, R: number): void {
+    const GOLD: string = '232,212,158';
+
+    // 1) 发光晕（比普通目标星更大更亮，强化"中心锚"地位）
+    const glow: CanvasGradient = ctx.createRadialGradient(x, y, 2, x, y, R * 2.8);
+    glow.addColorStop(0, `rgba(${GOLD},0.9)`);
+    glow.addColorStop(0.5, `rgba(${GOLD},0.22)`);
+    glow.addColorStop(1, `rgba(${GOLD},0)`);
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(x, y, R * 2.8, 0, 2 * Math.PI);
+    ctx.fill();
+
+    // 2) 罗盘刻度环（内/外双环 + 8 向刻度；四正位更亮，四隅位更暗）
+    const innerR: number = R * 1.55;
+    const outerR: number = R * 1.95;
+    ctx.strokeStyle = `rgba(${GOLD},0.32)`;
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    ctx.arc(x, y, innerR, 0, 2 * Math.PI);
+    ctx.stroke();
+    ctx.strokeStyle = `rgba(${GOLD},0.5)`;
+    ctx.beginPath();
+    ctx.arc(x, y, outerR, 0, 2 * Math.PI);
+    ctx.stroke();
+    for (let k = 0; k < 8; k++) {
+      const a: number = -Math.PI / 2 + k * Math.PI / 4; // 首刻度朝上
+      const c: number = Math.cos(a);
+      const s: number = Math.sin(a);
+      const isCardinal: boolean = (k % 2 === 0);
+      ctx.strokeStyle = isCardinal ? `rgba(${GOLD},0.6)` : `rgba(${GOLD},0.28)`;
+      ctx.lineWidth = isCardinal ? 1 : 0.7;
+      ctx.beginPath();
+      ctx.moveTo(x + c * innerR, y + s * innerR);
+      ctx.lineTo(x + c * outerR, y + s * outerR);
+      ctx.stroke();
+    }
+
+    // 3) 中心暖金立体钻（与目标星蓝水晶拉开色相；指北语义由上方罗盘刻度环的"四正位更亮"传达，
+    //    不再单独画指北三角——焦点星恒定落星轨顶部，独立三角会被其水晶遮挡且显拥挤）
+    this.drawNodeStar(ctx, x, y, R, 1, [232, 212, 158]);
+
+    // 4) 标签「北极星」+ 方向副标（金色，明确"方向锚点"语义）
+    ctx.fillStyle = '#E8D49E';
+    ctx.font = '14px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('北极星', x, y + R * 2.4);
+    ctx.fillStyle = 'rgba(232,212,158,0.6)';
+    ctx.font = '9px sans-serif';
+    ctx.fillText('方向', x, y + R * 2.4 + 11);
   }
 
   // 画一个星体三角面：算 3D 法线 → Lambert 漫反射 → flat shading 填充；朝向光的面额外叠镜面高光

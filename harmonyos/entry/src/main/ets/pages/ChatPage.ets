@@ -334,7 +334,7 @@ export struct ChatPage {
   @State isGoalGenerating: boolean = false; // 目标卡片生成中：顶部三点 loading + 禁言输入
   // 方案 1：主流式合并意图时，后端在流内直接下发的编排结果（drafts/intents 等）。
   // 非 @State：仅跨回调传递，不驱动 UI 重绘；finishStream 据此直接渲染、跳过旧第二轮 HTTP。
-  private pendingCapabilities: CapabilitiesResp | null = null;
+  pendingCapabilities: CapabilitiesResp | null = null;
   // P1：loading 三点(gd*/genTimer) 与骨架屏(skeletonOn/skeletonTimer) 已下沉到 ThreeDotLoading/GoalSkeleton 子组件
   @State showSkeleton: boolean = false;   // 是否渲染骨架屏：仅「确认要出卡」时为真（闲聊/澄清不出卡不渲染）
   private messageScroller: Scroller = new Scroller(); // 消息列表滚动控制器：发送消息 / AI 流式回复后滚到底部
@@ -2770,7 +2770,12 @@ class ChatPageSessionCallbacks implements ChatSessionCallbacks {
   onCapabilities(payload: Record<string, Object>): void {
     // 方案 1：流内编排带回的能力块（与 /api/chat/capabilities 响应同构），透传给 ChatPage 暂存，
     // 由 finishStream 直接渲染，省去旧路径的第二轮 HTTP + 第二轮 LLM。
-    this.page.pendingCapabilities = payload as unknown as CapabilitiesResp;
+    // payload 来自 JSON.parse，静态类型为 Record<string, Object>；逐字段从 Object 下转型后显式
+    // 构造 CapabilitiesResp，避免对 interface 直接 as（属性不重叠触发 10505001）或 as unknown（触发 10605008）。
+    const drafts: GoalDraftCreate[] | null = (payload['drafts'] as GoalDraftCreate[]) ?? null;
+    const intents: DeleteIntentItem[] | null = (payload['intents'] as DeleteIntentItem[]) ?? null;
+    const clarifications: Clarification[] = (payload['clarifications'] as Clarification[]) ?? [];
+    this.page.pendingCapabilities = { drafts: drafts, intents: intents, clarifications: clarifications };
   }
 
   onInterrupted(aiId: string, partialText: string, userText: string): void {

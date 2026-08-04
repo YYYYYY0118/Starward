@@ -26,6 +26,36 @@ let API_BASE_URL: string = 'http://101.133.239.7';
 // 本地开发保持 false，允许 http:// 明文联调（仅限内网/模拟器，勿用于公网）。
 const ENFORCE_HTTPS: boolean = false;
 
+// ───────────────────────────────────────────────────────────────────────────
+// 后端环境一键切换（开发便利）：集中列出服务器 / 本地 / 模拟器 / 局域网全部预设，
+// 改下方 ACTIVE_ENV 一行即可切换，无需反复改 string.json 或把地址硬编码散落各处。
+//  - ACTIVE_ENV = null  -> 沿用 string.json 的 api_base_url（生产/默认，保持 S2 安全模型）
+//  - 'LOCAL'    -> 本机预览 / 本地 Mac 起后端（localhost:8000）
+//  - 'EMULATOR' -> 模拟器访问宿主机（10.0.2.2:8000，注意不是 192.168.x.x）
+//  - 'LAN'      -> 真机连 Mac 局域网后端（改成你 Mac 实际局域网 IP；此处记 192.168.1.82）
+//  - 'REMOTE'   -> 部署服务器（101.133.239.7）
+// 注：预设均为 http:// 明文，仅限内网联调；上架前请将 ACTIVE_ENV 设回 null，由
+//     ENFORCE_HTTPS + string.json(https 域名) 接管，杜绝 JWT 明文。
+// ───────────────────────────────────────────────────────────────────────────
+interface ApiEnvMap {
+  LOCAL: string;
+  EMULATOR: string;
+  LAN: string;
+  REMOTE: string;
+}
+
+const API_ENVIRONMENTS: ApiEnvMap = {
+  LOCAL: 'http://localhost:8000',
+  EMULATOR: 'http://10.0.2.2:8000',
+  LAN: 'http://192.168.1.82:8000',
+  REMOTE: 'http://101.133.239.7'
+};
+
+type ApiEnvName = keyof ApiEnvMap;
+
+// 一键切换：设为 null 走 string.json（生产安全），或指定下列值覆盖为本地开发地址。
+const ACTIVE_ENV: ApiEnvName | null = 'LAN';
+
 // 按 ENFORCE_HTTPS 决定如何处理地址 scheme；http 且未强制时仅告警并返回原值（开发模式）。
 function resolveScheme(url: string): string {
   if (!url.startsWith('http://')) {
@@ -42,6 +72,12 @@ function resolveScheme(url: string): string {
 // 由 Ability 在 onCreate 阶段调用：从应用资源读取 api_base_url，并按 ENFORCE_HTTPS 处理 scheme。
 // 传入的 ctx 为 AbilityContext（UIAbility 的 this.context），用于访问 resourceManager。
 export function initApiBaseUrl(ctx: common.Context): void {
+  // 开发模式优先：ACTIVE_ENV 非空时直接用代码内预设环境，跳过 string.json，方便随时切换。
+  if (ACTIVE_ENV !== null) {
+    API_BASE_URL = resolveScheme(API_ENVIRONMENTS[ACTIVE_ENV]);
+    hilog.warn(DOMAIN, TAG, '使用代码预设环境 %{public}s: %{public}s（开发模式，非 string.json）', ACTIVE_ENV, API_BASE_URL);
+    return;
+  }
   try {
     const id: number = $r('app.string.api_base_url').id;
     const url: string = ctx.resourceManager.getStringSync(id);
