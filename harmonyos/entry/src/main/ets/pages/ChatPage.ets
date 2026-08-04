@@ -332,6 +332,9 @@ export struct ChatPage {
   }
   @State voiceInputBuffer: string = ''; // 语音识别实时结果缓冲：回调里逐步覆盖输入框文案
   @State isGoalGenerating: boolean = false; // 目标卡片生成中：顶部三点 loading + 禁言输入
+  // 方案 1：主流式合并意图时，后端在流内直接下发的编排结果（drafts/intents 等）。
+  // 非 @State：仅跨回调传递，不驱动 UI 重绘；finishStream 据此直接渲染、跳过旧第二轮 HTTP。
+  private pendingCapabilities: CapabilitiesResp | null = null;
   // P1：loading 三点(gd*/genTimer) 与骨架屏(skeletonOn/skeletonTimer) 已下沉到 ThreeDotLoading/GoalSkeleton 子组件
   @State showSkeleton: boolean = false;   // 是否渲染骨架屏：仅「确认要出卡」时为真（闲聊/澄清不出卡不渲染）
   private messageScroller: Scroller = new Scroller(); // 消息列表滚动控制器：发送消息 / AI 流式回复后滚到底部
@@ -1751,6 +1754,12 @@ export struct ChatPage {
     // skipCaps=true 的会话流（如目标总结流）已无需再判出卡，跳过能力聚合与硬门判断即可。
     if (skipCaps) {
       this.stopGoalLoading();
+    } else if (this.pendingCapabilities !== null) {
+      // 方案 1：流已带回 capabilities 块（含空块），直接渲染，无需再发旧 /capabilities 第二轮
+      const pending: CapabilitiesResp = this.pendingCapabilities;
+      this.pendingCapabilities = null;
+      this.startGoalLoading();
+      this.applyCapabilities(pending);
     } else {
       this.maybeRunCapabilities();
     }
@@ -1835,6 +1844,39 @@ export struct ChatPage {
 
   // A0：流结束后调用能力聚合端点，单次往返触发 STREAM_END 能力（目标抽取 + 删除意图识别）。
   // 命中目标草稿 → 追加确认卡；命中删除意图 → 本地模糊匹配后追加删除确认卡。
+  // 方案 1：能力编排结果统一渲染入口（流内带回的新路径 与 旧 /api/chat/capabilities 路径共用）。
+  // 命中草稿 → 骨架屏 + 延迟挂载确认卡；命中删除意图 → 本地模糊匹配追加删除卡；其余 → 直接停 loading。
+  private applyCapabilities(resp: CapabilitiesResp): void {
+    const drafts: GoalDraftCreate[] = resp.drafts ?? [];
+    const clarifs: Clarification[] = resp.clarifications ?? [];
+    if (drafts.length > 0) {
+      // 信息充分、确认要出卡：此时才渲染骨架屏（避免每次 AI 回复都闪一下又消失）。
+      // 三点 loading 仍在（isGoalGenerating 保持），骨架屏内嵌三点，挂载确认卡即停。
+      this.confirmGoalSkeleton();
+      const toAppend: GoalDraftCreate[] = drafts;
+      setTimeout((): void => {
+        for (const d of toAppend) {
+          this.appendGoalDraft(d, clarifs);
+        }
+        this.stopGoalLoading();
+      }, 400);
+    } else {
+      // 信息不充分（闲聊 / 仍需澄清）：判断完成即停 loading，放开输入继续对话
+      this.stopGoalLoading();
+    }
+    const intents: DeleteIntentItem[] = resp.intents ?? [];
+    for (const it of intents) {
+      const title: string = it.goalTitle ?? '';
+      if (title.length === 0) continue;
+      const matched: Goal | undefined = this.snapshot.goals.find(
+        (g: Goal): boolean => g.title.toLowerCase().includes(title.toLowerCase())
+      );
+      if (matched !== undefined) {
+        this.appendDeleteIntent(matched.id, matched.title);
+      }
+    }
+  }
+
   private maybeRunCapabilities(): void {
     const history: ChatHistoryItem[] = this.buildChatHistory();
     let lastUserIdx: number = -1;
@@ -1881,34 +1923,7 @@ export struct ChatPage {
     this.startGoalLoading();
     post<CapabilitiesResp>('/api/chat/capabilities', body, 150000)
       .then((resp: CapabilitiesResp): void => {
-        const drafts: GoalDraftCreate[] = resp.drafts ?? [];
-        const clarifs: Clarification[] = resp.clarifications ?? [];
-        if (drafts.length > 0) {
-          // 信息充分、确认要出卡：此时才渲染骨架屏（避免每次 AI 回复都闪一下又消失）。
-          // 三点 loading 仍在（isGoalGenerating 保持），骨架屏内嵌三点，挂载确认卡即停。
-          this.confirmGoalSkeleton();
-          const toAppend: GoalDraftCreate[] = drafts;
-          setTimeout((): void => {
-            for (const d of toAppend) {
-              this.appendGoalDraft(d, clarifs);
-            }
-            this.stopGoalLoading();
-          }, 400);
-        } else {
-          // 信息不充分（闲聊 / 仍需澄清）：判断完成即停 loading，放开输入继续对话
-          this.stopGoalLoading();
-        }
-        const intents: DeleteIntentItem[] = resp.intents ?? [];
-        for (const it of intents) {
-          const title: string = it.goalTitle ?? '';
-          if (title.length === 0) continue;
-          const matched: Goal | undefined = this.snapshot.goals.find(
-            (g: Goal): boolean => g.title.toLowerCase().includes(title.toLowerCase())
-          );
-          if (matched !== undefined) {
-            this.appendDeleteIntent(matched.id, matched.title);
-          }
-        }
+        this.applyCapabilities(resp);
       })
       .catch((): void => {
         // 能力聚合失败（provider 不可用 / 无目标）不影响正常对话
@@ -2750,6 +2765,12 @@ class ChatPageSessionCallbacks implements ChatSessionCallbacks {
 
   onComplete(aiId: string, accumulated: string, skipCaps: boolean): void {
     this.page.finishStream(aiId, accumulated, skipCaps);
+  }
+
+  onCapabilities(payload: Record<string, Object>): void {
+    // 方案 1：流内编排带回的能力块（与 /api/chat/capabilities 响应同构），透传给 ChatPage 暂存，
+    // 由 finishStream 直接渲染，省去旧路径的第二轮 HTTP + 第二轮 LLM。
+    this.page.pendingCapabilities = payload as unknown as CapabilitiesResp;
   }
 
   onInterrupted(aiId: string, partialText: string, userText: string): void {

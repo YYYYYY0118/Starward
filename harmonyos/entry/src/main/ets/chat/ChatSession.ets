@@ -41,6 +41,9 @@ export interface ChatSessionCallbacks {
   onToken(rawText: string): void;
   // 流式正常收尾：accumulated 为本次累积全文（可能为空），skipCaps 透传原语义
   onComplete(aiId: string, accumulated: string, skipCaps: boolean): void;
+  // 方案 1：主流式合并能力意图时，后端在流内直接下发的编排结果（drafts/intents 等）。
+  // payload 与 /api/chat/capabilities 的响应体同构；前端收到后由 ChatPage 直接渲染，不再发第二轮。
+  onCapabilities(payload: Record<string, Object>): void;
   // 流式中断但有半截内容：ChatPage 固化半截 + 显示重试提示条
   onInterrupted(aiId: string, partialText: string, userText: string): void;
   // 获取真实对话历史（historyOverride 场景由 send() 入参直接传，不走此回调）
@@ -107,6 +110,12 @@ export class ChatSession {
       }
       try {
         const chunk: Record<string, Object> = JSON.parse(rawData) as Record<string, Object>;
+        // 方案 1：流内能力编排块（与文本 delta 平级），交给 ChatPage 直接渲染，不再发第二轮
+        const chunkType: string = (chunk.type as string) ?? '';
+        if (chunkType === 'capabilities') {
+          this.cb.onCapabilities(chunk.payload as Record<string, Object>);
+          return;
+        }
         const choices: Array<Record<string, Object>> = chunk.choices as Array<Record<string, Object>>;
         if (!choices || choices.length === 0) {
           return;
@@ -148,7 +157,7 @@ export class ChatSession {
         'Authorization': 'Bearer ' + token,
         'Accept': 'text/event-stream',
       },
-      extraData: JSON.stringify({ content: userText, history: history, persona: this.cb.getPersona() }),
+      extraData: JSON.stringify({ content: userText, history: history, persona: this.cb.getPersona(), skipCaps: skipCaps }),
       readTimeout: 120000,
     } as http.HttpRequestOptions).catch((err: BusinessError): void => {
       httpRequest.destroy();

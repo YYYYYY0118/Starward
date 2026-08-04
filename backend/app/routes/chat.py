@@ -15,7 +15,7 @@ import sys
 import time
 import contextlib
 from datetime import date, datetime, timedelta, timezone
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
@@ -41,6 +41,7 @@ from app.capabilities import (
     DeviationOut,
     WeeklyReportResponse,
 )
+from app.capabilities.base import CAPABILITIES
 
 logger = logging.getLogger(__name__)
 
@@ -723,6 +724,9 @@ class ChatRequest(BaseModel):
     persona: Optional[str] = None  # 'gentle' | 'strict'
     # F12 会话持久化：指定会话（多会话 Q44 后续）；不传则使用默认会话。前端暂可不传。
     conversation_id: Optional[int] = None
+    # 方案 1：跳过主流式能力编排（如目标总结流等内部流，本就不该出卡）。
+    # 不传视为 False（参与编排）。与前端 ChatSession.send 的 skipCaps 语义对齐。
+    skip_caps: Optional[bool] = None
 
 
 class ChatResponse(BaseModel):
@@ -829,6 +833,35 @@ async def chat(
     return ChatResponse(content=reply, conversation_id=conv.id)
 
 
+def _text_delta(text: str) -> str:
+    """构造 OpenAI 兼容的 SSE 文本增量块。"""
+    return f"data: {json.dumps({'choices':[{'delta':{'content':text}}]}, ensure_ascii=False)}\n\n"
+
+
+def _capabilities_block(outcome: CapabilityResult) -> str:
+    """方案 1（B）：把能力编排结果包装为 SSE 块（与文本 delta 平级），前端据此直接渲染。
+
+    空 CapabilityResult 表示「本轮已处理、无意图」——前端收到后不渲染卡、也不发旧 /capabilities。
+    """
+    return f"data: {json.dumps({'type':'capabilities','payload':outcome.model_dump(mode='json')}, ensure_ascii=False)}\n\n"
+
+
+def _last_assistant_from_history(history: Optional[List[Any]]) -> str:
+    """从前端对话历史取最后一条 ai 文本（不含本轮，因本轮正在生成），供硬门判定是否追问。
+
+    与 run_capabilities 端点用 body.last_assistant 的来源完全一致，保证方案 1 路径与旧路径
+    在 _suppress_drafts_if_questioning 输入上相同 → 出卡/压卡结论不变差。
+    """
+    if not history:
+        return ""
+    for item in reversed(history):
+        if getattr(item, "role", None) == "ai":
+            t = (getattr(item, "content", "") or "").strip()
+            if t:
+                return t
+    return ""
+
+
 @router.post("/stream")
 @traced
 async def chat_stream(
@@ -881,39 +914,66 @@ async def chat_stream(
     system_prompt = base_prompt + _GOAL_INTENT_GUIDANCE + _INJECTION_GUARD
     if memory_block:
         system_prompt += _MEMORY_HEADER + memory_block
+    # 方案 1（B）：主流式合并能力意图，省去流后第二轮 FC。仅在开关开且非 skip_caps 时计算。
+    cap_tools = None
+    cap_ctx = None
+    if settings.LLM_MERGE_INTENT and not body.skip_caps:
+        last_assistant = _last_assistant_from_history(body.history)
+        goal_titles = await _fetch_active_goal_titles(current_user.id)
+        cap_ctx = CapabilityContext(
+            user_id=current_user.id, goal_titles=goal_titles, last_assistant=last_assistant
+        )
+        eligible = [c for c in CAPABILITIES.values() if c.trigger == "STREAM_END" and c.precondition(cap_ctx)]
+        cap_tools = [c.tool_schema for c in eligible]
+        logger.info("[CHAT][plan1] 启用主流式编排 cap_tools=%s", [c.name for c in eligible])
     messages = _build_messages(body, system_prompt, history_summary=history_summary)
     accumulated: List[str] = []
 
     async def generate():
+        tool_buffer: List[Dict[str, Any]] = []  # 方案 1：主流式透传下来的 tool_calls 聚合块
         try:
             async with span(name="chat_stream", kind="chat", user_id=current_user.id, model=provider.model) as s:
                 s.set_input(messages=messages)
-                async for delta in provider.stream_chat(messages):
-                    accumulated.append(delta)
-                    chunk = json.dumps(
-                        {"choices": [{"delta": {"content": delta}}]},
-                        ensure_ascii=False,
-                    )
-                    yield f"data: {chunk}\n\n"
+                async for chunk in provider.stream_chat(messages, tools=cap_tools):
+                    if isinstance(chunk, str):
+                        # 向后兼容：无 tools 时 stream_chat 仍 yield 纯文本字符串
+                        accumulated.append(chunk)
+                        yield _text_delta(chunk)
+                    else:
+                        # StreamChunk 结构化：text 增量 或 tool_calls 聚合块
+                        ctype = chunk.get("type")
+                        if ctype == "text":
+                            text = chunk.get("content") or ""
+                            accumulated.append(text)
+                            yield _text_delta(text)
+                        elif ctype == "tool_calls":
+                            tool_buffer.extend(chunk.get("tool_calls") or [])
                 s.set_output(content="".join(accumulated)[:500])
+            # 方案 1（B）：流内编排（flag 开时省去流后第二轮 FC）。
+            # 编排失败不影响对话流：不 yield capabilities 块 → 前端 pendingCapabilities 仍 null → 降级旧链路。
+            if settings.LLM_MERGE_INTENT and cap_tools is not None:
+                if tool_buffer:
+                    try:
+                        outcome = await CapabilityOrchestrator().run_streaming(
+                            "STREAM_END", cap_ctx, tool_buffer
+                        )
+                        _suppress_drafts_if_questioning(outcome, cap_ctx.last_assistant)
+                        yield _capabilities_block(outcome)
+                    except Exception:
+                        logger.exception("[CHAT][plan1] 流内编排失败，降级前端旧链路")
+                else:
+                    # 闲聊/无意图：发空块告知前端「本轮已处理」，无需再发旧 /capabilities
+                    yield _capabilities_block(CapabilityResult())
         except ProviderUnavailableError as exc:
             # 友好兜底：key 失效/未配置，推正常 delta 文案（前端按普通回复追加），而非 error chunk
             logger.warning("LLM 不可用，走友好兜底：%s", exc)
             friendly = _friendly_fallback(exc)
-            chunk = json.dumps(
-                {"choices": [{"delta": {"content": friendly}}]},
-                ensure_ascii=False,
-            )
-            yield f"data: {chunk}\n\n"
+            yield _text_delta(friendly)
         except Exception as exc:
             logger.exception("LLM stream chat failed")
             # 透传上游错误码（若异常携带 HTTP 状态码），避免裸 (无内容)
             friendly = _friendly_fallback(exc)
-            chunk = json.dumps(
-                {"choices": [{"delta": {"content": friendly}}]},
-                ensure_ascii=False,
-            )
-            yield f"data: {chunk}\n\n"
+            yield _text_delta(friendly)
         finally:
             # 始终补 [DONE]，保证前端 SSE 读取正常结束（无论正常/异常分支）
             yield "data: [DONE]\n\n"
