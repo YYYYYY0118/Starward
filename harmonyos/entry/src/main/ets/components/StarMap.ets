@@ -2,25 +2,60 @@
 // 从 BoardPage.ets 抽出，消除其 God file（原 drawStarMap 内联 135 行绘制 + Canvas 上下文字段）。
 // 组件自包含：经 @StorageLink('repoSnapshot') 读目标快照，不依赖外部传参，与页面解耦。
 // 星空卡背景恒为深色（跨主题固定），故内部配色硬编码视为该组件专属视觉，不在主题令牌体系内。
+//
+// 立体星空（v2）：鸿蒙 Canvas 为 2D，无 WebGL，故用「伪 3D 透视」模拟立体感——
+//   · 北极星锚定屏幕中心，位置永不随拖放改变；目标星盘也固定不动——拖放手势只平移宇宙背景（星云+星点），产生视差。
+//   · 焦点 = 离北极星最近的节点星(静态放大+完整标题)，不随拖放移动；背景星点场环绕无缝滚动。
+//   · 星盘保持倾斜透视 → 前方(z 大)的星更大更亮、后方更小更暗(景深)。
+//   · 立体四角钻：每颗星由 4 个三角面(受光亮面/背光暗面) + 偏移暗色厚度底 + 中心高光构成。
+//   · 背景宇宙感：深空径向底 + 加色混合的星云团(lighter) + 确定性散布星点场，重绘不乱跳。
 
 import { Goal, Deviation } from '../models';
 import { RepoSnapshot, EMPTY_REPO_SNAPSHOT } from '../data/GoalRepository';
-import { healthColor } from '../utils/goalLogic';
 import { themeTokens, uiTokens } from '../theme';
 import { CanvasChart } from './CanvasChart';
 
-// 星系装饰小星（显式类型，规避 arkts-no-untyped-obj-literals / arkts-no-noninferrable-arr-literals）
-interface DecorStar {
+// 星云团（加色混合叠加，营造宇宙弥漫感），位置/半径用相对画布比例，rgb 为团色
+interface NebulaCloud {
   x: number;
   y: number;
   r: number;
+  rgb: number[];
 }
 
-// 确定性伪随机（同一 seed 永远返回相同值，避免 onReady/onAreaChange 两次重绘时星星位置乱跳闪烁）
+// 单颗节点星的屏幕投影结果
+interface NodeProj {
+  idx: number;
+  sx: number;
+  sy: number;
+  sz: number;      // 深度（前正后负），用于排序与景深缩放
+  scale: number;   // 景深缩放（前大后小）
+  bright: number;  // 综合亮度（进度亮度 × 景深 × 偏离压暗）
+  title: string;
+  progress: number;
+  deviating: boolean;
+  isFocus: boolean;
+}
+
+// 确定性伪随机（同一 seed 永远返回相同值，避免重绘时星星位置乱跳闪烁）
 function jitter(seed: number): number {
   const x = Math.sin(seed * 127.1) * 43758.5453;
   return x - Math.floor(x);
 }
+
+// 星盘倾斜系数（y 方向透视压缩），1=正视圆盘，越小越"侧躺"（星轨呈倾斜椭圆）
+const DISK_TILT: number = 0.4;
+// 焦点邻近度缩放范围：越靠近焦点（星轨顶部）的星越大，往两侧/背面越小
+const SCALE_MIN: number = 0.55; // 星轨背面（离焦点最远）的最小尺寸系数
+const SCALE_MAX: number = 1.0;  // 焦点星的自然最大尺寸系数（渲染时再额外放大突出）
+const ALPHA_MIN: number = 0.5;  // 离焦点最远时的最低亮度
+const ALPHA_MAX: number = 1.0;  // 焦点处的最高亮度
+// 左右滑动切换灵敏度：手指横向滑动 1px 对应星轨旋转弧度
+const ROT_PER_PX: number = 0.009;
+// 星轨焦点位的屏幕角度（正上方，北极星正上方）
+const FOCUS_ANGLE: number = -Math.PI / 2;
+// 北极星在画布纵向的比例锚点（固定屏幕中心，星轨绕其旋转）
+const POLARIS_CY_RATIO: number = 0.5;
 
 @Component
 export struct StarMap {
@@ -28,8 +63,19 @@ export struct StarMap {
   private settings: RenderingContextSettings = new RenderingContextSettings(true);
   private context: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
   @State starW: number = 360; // 星系画布宽度，由 CanvasChart onAreaChange 回写真实值
-  private starH: number = 140;
+  private starH: number = 220; // 星空卡片画布高度，由根 Stack onAreaChange 动态回写真实值（铺满整卡）
   onCreate?: () => void; // 空状态 CTA 回调（由 BoardPage 传入，引导用户创建第一个目标）
+
+  // —— 星体亮度渐进动画状态（避免进度变化时生硬跳变）——
+  private displayProgress: number[] = []; // 各节点动画当前显示进度（按节点索引）
+  private animTargets: number[] = [];      // 各节点动画目标进度
+  private animRunning: boolean = false;    // 是否正在播放缓动动画
+  private animTimer: number = 0;           // setInterval 句柄，用于 aboutToDisappear 取消
+
+  // —— 星轨旋转切换状态（左右滑动旋转星轨，切换焦点目标）——
+  private rotation: number = 0;        // 星轨当前旋转弧度（跟手临时值）
+  private rotationTarget: number = 0;  // 吸附目标弧度，缓动收敛到此
+  private rotationStart: number = 0;   // 手势起点 rotation，用于跟手计算
 
   // ⑨ 应用级快照：仓库独占写，本组件经 @StorageLink 单向读（I6）；@Watch 在快照变更时触发 Canvas 重绘
   @StorageLink('repoSnapshot') @Watch('onSnapshotChange')
@@ -37,169 +83,479 @@ export struct StarMap {
   @StorageLink('theme')
   theme: string = 'liquid';
 
-  // 绘制星系：北极星 + 连线 + 所有计划节点
+  // 绘制星系：北极星固定屏幕中心 + 目标星环绕成倾斜星轨（rotation 旋转切换焦点）
   drawStarMap(): void {
-    this.context.clearRect(0, 0, this.starW, this.starH); // 每次重绘先清屏，避免 onReady/onAreaChange 两次绘制叠加
+    this.context.clearRect(0, 0, this.starW, this.starH);
     const w = this.starW;
     const h = this.starH;
     const ctx = this.context;
     const cx = w / 2;
-    const cy = h * 0.20;
-    // 节点尺寸 ringR 改为随目标数量自适应，于下方 n 计算后定义
+    const cy = h * POLARIS_CY_RATIO; // 北极星纵向锚点（固定屏幕中心）
+    // 北极星位置固定屏幕中心，星轨绕其旋转；背景/星轨均不随手势平移
+    const pcx: number = cx;
+    const pcy: number = cy;
 
-    // 装饰小星
-    ctx.fillStyle = 'rgba(255,255,255,0.35)';
-    const decorStars: DecorStar[] = [
-      { x: w * 0.12, y: h * 0.18, r: 1.2 },
-      { x: w * 0.88, y: h * 0.22, r: 1.5 },
-      { x: w * 0.75, y: h * 0.12, r: 1 },
-      { x: w * 0.18, y: h * 0.62, r: 1 },
-      { x: w * 0.92, y: h * 0.72, r: 1.3 },
-      { x: w * 0.06, y: h * 0.85, r: 1 }
-    ];
-    decorStars.forEach((s: DecorStar) => {
-      ctx.beginPath();
-      ctx.arc(s.x, s.y, s.r, 0, 2 * Math.PI);
-      ctx.fill();
-    });
+    // 宇宙背景：深空底 + 星云团 + 星点场（固定，不随手势变化）
+    this.drawNebula(ctx, w, h);
 
-    // 节点布局：分布在北极星下方的半圆，带确定性随机抖动避免重绘乱跳
-    // canvas 的 y 轴向下，极角 φ∈[0,π] 时 sin(φ)>0 即落在北极星正下方，cos(φ) 决定左右
     const allGoals: ReadonlyArray<Goal> = this.snapshot.goals;
     const n = allGoals.length;
 
-    // 北极星发光
-    const glow = ctx.createRadialGradient(cx, cy, 2, cx, cy, 22);
+    // 北极星发光（盘心锚点，固定屏幕中心，不随拖放平移）
+    const glow = ctx.createRadialGradient(pcx, pcy, 2, pcx, pcy, 26);
     glow.addColorStop(0, 'rgba(232,212,158,0.9)');
-    glow.addColorStop(0.5, 'rgba(232,212,158,0.25)');
+    glow.addColorStop(0.5, 'rgba(232,212,158,0.22)');
     glow.addColorStop(1, 'rgba(232,212,158,0)');
     ctx.fillStyle = glow;
     ctx.beginPath();
-    ctx.arc(cx, cy, 22, 0, 2 * Math.PI);
+    ctx.arc(pcx, pcy, 26, 0, 2 * Math.PI);
     ctx.fill();
 
-    // 北极星本体（四角星）
-    ctx.fillStyle = '#E8D49E';
-    ctx.shadowBlur = 16;
-    ctx.shadowColor = 'rgba(232,212,158,0.8)';
-    ctx.beginPath();
-    for (let i = 0; i < 8; i++) {
-      const angleDeg = i * 45;
-      const outer = i % 2 === 0;
-      const r = outer ? 11 : 4;
-      const rad = (90 - angleDeg) * Math.PI / 180;
-      const sx = cx + r * Math.cos(rad);
-      const sy = cy + r * Math.sin(rad);
-      if (i === 0) {
-        ctx.moveTo(sx, sy);
-      } else {
-        ctx.lineTo(sx, sy);
-      }
-    }
-    ctx.closePath();
-    ctx.fill();
-    ctx.shadowBlur = 0;
+    // 北极星本体（立体四角钻）
+    this.drawNodeStar(ctx, pcx, pcy, 12, 1);
 
     // 北极星标签
     ctx.fillStyle = '#E8D49E';
-    ctx.font = '24px sans-serif';
+    ctx.font = '14px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('北极星', cx, cy + 34);
+    ctx.fillText('北极星', pcx, pcy + 30);
 
     if (n === 0) {
       return;
     }
 
-    // 节点尺寸/字号随目标数量自适应：目标越多，星星越小、标题越短，避免半圆重叠压字
-    const titleFont: number = n <= 2 ? 24 : (n <= 4 ? 13 : 10);
-    const statusFont: number = n <= 2 ? 12 : (n <= 4 ? 10 : 8);
-    const ringR: number = n <= 2 ? 18 : (n <= 4 ? 13 : 10);
-    const labelMax: number = n <= 2 ? 99 : (n <= 4 ? 8 : 5);
-    const baseOrbitR = Math.min(w, h) * 0.46;
-    const angleArr: number[] = [];
-    const radiusArr: number[] = [];
+    // 节点基础尺寸随目标数量自适应
+    const baseR: number = n <= 3 ? 17 : (n <= 6 ? 13 : 10);
+    const orbitR: number = Math.min(w, h) * 0.38; // 星轨半径（正圆轨道，投影后倾斜成椭圆）
+
+    // 1) 计算每颗星沿星轨的屏幕投影 + 景深 + 亮度；几何判定焦点（离顶部焦点位最近者）
+    const items: NodeProj[] = [];
+    let focusIdx: number = 0;
+    let minDelta: number = Number.POSITIVE_INFINITY; // 与顶部焦点位角度差最小者即焦点
     for (let i = 0; i < n; i++) {
-      const basePhi = (i + 0.5) * Math.PI / n;
-      const j = (jitter(i + 3) - 0.5) * 0.6;
-      angleArr.push(basePhi + j);
-      radiusArr.push(baseOrbitR * (0.82 + jitter(i + 9) * 0.2));
+      const g: Goal = allGoals[i];
+      const baseAngle: number = FOCUS_ANGLE + (i / n) * 2 * Math.PI; // 偏移焦点角，使 i=0(rotation=0) 正好落在顶部焦点位(中间)
+      const angle: number = baseAngle + this.rotation;          // 当前旋转后的角
+      const sx: number = cx + orbitR * Math.cos(angle);
+      const sz: number = orbitR * Math.sin(angle);             // 深度：正前(+y 屏幕下方)为正
+      const sy: number = cy + sz * DISK_TILT;
+      // 焦点判定：角度与顶部焦点位(FOCUS_ANGLE)的归一化差最小者
+      let delta: number = (angle - FOCUS_ANGLE) % (2 * Math.PI);
+      if (delta > Math.PI) { delta = delta - 2 * Math.PI; }
+      if (delta < -Math.PI) { delta = delta + 2 * Math.PI; }
+      delta = Math.abs(delta);
+      if (delta < minDelta) {
+        minDelta = delta;
+        focusIdx = i;
+      }
+
+      // 焦点邻近度：与顶部焦点位角度差越小越靠近焦点（1=焦点，0=星轨背面），驱动尺寸与亮度
+      const prox: number = 1 - delta / Math.PI; // [0,1]
+      const nodeScale: number = SCALE_MIN + (SCALE_MAX - SCALE_MIN) * prox; // 越靠焦点越大
+      const depthAlpha: number = ALPHA_MIN + (ALPHA_MAX - ALPHA_MIN) * prox; // 越靠焦点越亮
+
+      const deviating: boolean = this.snapshot.deviations.some((d: Deviation): boolean => d.goalId === g.id);
+      const shownProgress: number = (i < this.displayProgress.length) ? this.displayProgress[i] : g.progress;
+      const p: number = shownProgress / 100;
+      let bright: number = (0.22 + 0.78 * p) * depthAlpha;
+      if (deviating) {
+        bright = bright * 0.6;
+      }
+      bright = Math.max(0.12, bright);
+
+      items.push({
+        idx: i,
+        sx: sx,
+        sy: sy,
+        sz: sz,
+        scale: nodeScale,
+        bright: bright,
+        title: g.title,
+        progress: shownProgress,
+        deviating: deviating,
+        isFocus: false
+      });
+    }
+    if (items.length > 0) {
+      items[focusIdx].isFocus = true;
     }
 
-    // 连线（虚线）从北极星到各节点
-    ctx.setLineDash([4, 4]);
-    ctx.strokeStyle = 'rgba(232,212,158,0.35)';
-    ctx.lineWidth = 1;
-    allGoals.forEach((_g: Goal, i: number) => {
-      const phi = angleArr[i];
-      const rr = radiusArr[i];
-      const nx = cx + rr * Math.cos(phi);
-      const ny = cy + rr * Math.sin(phi);
+    // 2) 深度排序：后方(sz 小)先画、前方(sz 大)后画覆盖；焦点星恒置顶确保不被遮挡
+    items.sort((a: NodeProj, b: NodeProj): number => {
+      if (a.isFocus !== b.isFocus) {
+        return a.isFocus ? 1 : -1;
+      }
+      return a.sz - b.sz;
+    });
+
+    // 2.5) 星轨：倾斜椭圆轨道线（虚线淡金），强化"环绕成星轨"的语义
+    ctx.setLineDash([2, 6]);
+    ctx.strokeStyle = 'rgba(232,212,158,0.18)';
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, orbitR, orbitR * DISK_TILT, 0, 0, 2 * Math.PI);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 3) 连线（虚线，从北极星到各节点，越靠后越淡）
+    ctx.setLineDash([3, 5]);
+    items.forEach((it: NodeProj) => {
+      const la: number = 0.15 + 0.2 * it.bright;
+      ctx.strokeStyle = `rgba(232,212,158,${la.toFixed(3)})`;
+      ctx.lineWidth = 0.6;
       ctx.beginPath();
-      ctx.moveTo(cx, cy);
-      ctx.lineTo(nx, ny);
+      ctx.moveTo(pcx, pcy);
+      ctx.lineTo(it.sx, it.sy);
       ctx.stroke();
     });
     ctx.setLineDash([]);
 
-    // 各计划节点
-    allGoals.forEach((g: Goal, i: number) => {
-      const phi = angleArr[i];
-      const rr = radiusArr[i];
-      const nx = cx + rr * Math.cos(phi);
-      const ny = cy + rr * Math.sin(phi);
-      const color = healthColor(g.health);
-      // F6 亮度联动：偏离目标对应星体变暗（alpha 降至约 33%），并加红色警示外环
-      const deviating: boolean = this.snapshot.deviations.some((d: Deviation): boolean => d.goalId === g.id);
-      const nodeColor: string = deviating ? color + '55' : color;
+    // 4) 绘制节点星（立体四角钻）
+    const labelMax: number = 6;
+    items.forEach((it: NodeProj) => {
+      // 焦点星在邻近度最大尺寸基础上再放大突出，其余按距焦点远近缩放
+      const baseScale: number = it.isFocus ? 1.25 : it.scale;
+      const r: number = baseR * baseScale;
+      const bb: number = it.isFocus ? Math.min(1, it.bright + 0.35) : it.bright; // 焦点星提亮
+      this.drawNodeStar(ctx, it.sx, it.sy, r, bb);
 
-      ctx.beginPath();
-      ctx.arc(nx, ny, ringR, 0, 2 * Math.PI);
-      ctx.strokeStyle = 'rgba(255,255,255,0.12)';
-      ctx.lineWidth = Math.max(1, ringR * 0.18);
-      ctx.stroke();
-
-      const progressAngle = -Math.PI / 2 + (2 * Math.PI * (g.progress / 100));
-      ctx.beginPath();
-      ctx.arc(nx, ny, ringR, -Math.PI / 2, progressAngle);
-      ctx.strokeStyle = nodeColor;
-      ctx.lineWidth = Math.max(2, ringR * 0.3);
-      ctx.stroke();
-
-      ctx.beginPath();
-      ctx.arc(nx, ny, ringR * 0.25, 0, 2 * Math.PI);
-      ctx.fillStyle = nodeColor;
-      ctx.fill();
-
-      if (deviating) {
+      if (it.deviating) {
         ctx.beginPath();
-        ctx.arc(nx, ny, ringR + 2, 0, 2 * Math.PI);
+        ctx.arc(it.sx, it.sy, r + 3, 0, 2 * Math.PI);
         ctx.strokeStyle = 'rgba(255,107,107,0.9)';
         ctx.lineWidth = 1.5;
         ctx.stroke();
       }
 
-      const t: string = g.title.length > labelMax ? g.title.slice(0, labelMax) + '…' : g.title;
-      ctx.fillStyle = deviating ? 'rgba(255,255,255,0.45)' : '#FFFFFF';
+      // 焦点星显示完整标题 + 进度，其余只显示截断短标题（景深弱化）
+      const t: string = it.isFocus
+        ? it.title
+        : (it.title.length > labelMax ? it.title.slice(0, labelMax) + '…' : it.title);
+      const titleFont: number = it.isFocus ? 13 : 9;
+      ctx.fillStyle = it.deviating ? 'rgba(255,255,255,0.5)' : '#FFFFFF';
       ctx.font = `${titleFont}px sans-serif`;
       ctx.textAlign = 'center';
-      ctx.fillText(t, nx, ny + ringR + 10);
+      ctx.fillText(t, it.sx, it.sy + r + 12);
 
-      ctx.fillStyle = deviating ? 'rgba(232,212,158,0.5)' : '#E8D49E';
+      const shownPct: number = Math.round(it.progress);
+      ctx.fillStyle = it.deviating ? 'rgba(232,212,158,0.55)' : '#E8D49E';
+      const statusFont: number = it.isFocus ? 11 : 8;
       ctx.font = `${statusFont}px sans-serif`;
-      const statusText: string = g.health === 'red' ? `${g.progress}% · 停滞` : `${g.progress}%`;
-      ctx.fillText(statusText, nx, ny + ringR + 10 + titleFont * 0.8);
+      const statusText: string = it.deviating ? `${shownPct}% · 停滞` : `${shownPct}%`;
+      ctx.fillText(statusText, it.sx, it.sy + r + 12 + titleFont * 0.9);
+
+      // 焦点星额外加一圈柔光聚焦环
+      if (it.isFocus) {
+        ctx.beginPath();
+        ctx.arc(it.sx, it.sy, r + 8, 0, 2 * Math.PI);
+        ctx.strokeStyle = 'rgba(232,212,158,0.35)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
     });
   }
 
-  // ⑨ 快照变更时触发 Canvas 重绘（@StorageLink 自动驱动 build 重渲染标题计数，但 Canvas 需手动调 drawStarMap）
+  // 宇宙背景：深空径向底 + 加色星云团 + 确定性星点场（背景固定，不随手势变化）
+  private drawNebula(ctx: CanvasRenderingContext2D, w: number, h: number): void {
+    // 1) 深空径向底：中心略亮深蓝紫 → 边缘近黑，奠定宇宙底色（不随拖放移动，作为恒定基底）
+    const bg: CanvasGradient = ctx.createRadialGradient(w / 2, h * 0.5, 8, w / 2, h * 0.5, Math.max(w, h) * 0.75);
+    bg.addColorStop(0, '#20243A');
+    bg.addColorStop(0.55, '#151827');
+    bg.addColorStop(1, '#0C0E16');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    // 2) 星云团：加色(lighter)混合叠加，随拖放平移（柔和大渐变移出边缘即融入深空）
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const clouds: NebulaCloud[] = [
+      { x: 0.26, y: 0.34, r: 0.46, rgb: [120, 80, 200] }, // 紫
+      { x: 0.74, y: 0.30, r: 0.40, rgb: [60, 110, 210] },  // 蓝
+      { x: 0.60, y: 0.74, r: 0.44, rgb: [185, 80, 150] },  // 品红
+      { x: 0.20, y: 0.76, r: 0.34, rgb: [50, 150, 150] }   // 青
+    ];
+    clouds.forEach((c: NebulaCloud): void => {
+      const ccx: number = c.x * w;
+      const ccy: number = c.y * h;
+      const cr: number = c.r * Math.max(w, h);
+      const g: CanvasGradient = ctx.createRadialGradient(ccx, ccy, 0, ccx, ccy, cr);
+      const rr: number = c.rgb[0];
+      const gg: number = c.rgb[1];
+      const bb: number = c.rgb[2];
+      g.addColorStop(0, `rgba(${rr},${gg},${bb},0.20)`);
+      g.addColorStop(0.4, `rgba(${rr},${gg},${bb},0.10)`);
+      g.addColorStop(1, `rgba(${rr},${gg},${bb},0)`);
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(ccx, ccy, cr, 0, 2 * Math.PI);
+      ctx.fill();
+    });
+    ctx.restore();
+
+    // 3) 星点场：确定性散布（jitter 同 seed 同位置），营造深空层次（固定，不随手势移动）
+    const starCount: number = 70;
+    for (let i = 0; i < starCount; i++) {
+      const sx: number = jitter(i * 1.7 + 3) * w;
+      const sy: number = jitter(i * 2.3 + 11) * h;
+      const sr: number = 0.4 + jitter(i * 3.1 + 5) * 1.1;
+      const sa: number = 0.25 + jitter(i * 4.7 + 9) * 0.55;
+      ctx.fillStyle = `rgba(255,255,255,${sa.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(sx, sy, sr, 0, 2 * Math.PI);
+      ctx.fill();
+    }
+  }
+
+  // 绘制 3D 浮雕水晶星（四角星，对齐用户参考样式）：4 外尖 z 凸起 + 4 内凹 z 凹下 + 中心 z=0 →
+  // 透视投影(近大远小) → 逐三角面 3D 法线 Lambert 光照(flat shading) → 悬浮投影 + 棱线 + 镜面高光
+  private drawNodeStar(ctx: CanvasRenderingContext2D, x: number, y: number, R: number, bright: number): void {
+    ctx.save();
+
+    // —— 3D 几何参数 ——
+    const INNER_RATIO: number = 0.34;    // 内凹/外尖比（参考图偏内凹较深，星芒更细长）
+    const TIP_Z: number = R * 0.55;      // 外尖朝相机凸起高度
+    const DIP_Z: number = R * 0.36;      // 内凹背向凹下深度
+    const CAM_D: number = R * 4.0;       // 相机距离（越大透视越温和）
+    const AMBIENT: number = 0.30;        // 环境光占比
+    const L: number[] = this.vecNorm([-0.35, -0.45, 0.82]); // 光源：左上前方（画布 y 向下）
+
+    // 1) 9 个 3D 顶点：0~7 边缘(偶数外尖 z=凸 / 奇数内凹 z=凹)、8 中心
+    const vx: number[] = new Array(9);
+    const vy: number[] = new Array(9);
+    const vz: number[] = new Array(9);
+    for (let i = 0; i < 8; i++) {
+      const angle: number = -Math.PI / 2 + i * Math.PI / 4; // 首顶点朝上
+      const rr: number = (i % 2 === 0) ? R : R * INNER_RATIO;
+      vx[i] = rr * Math.cos(angle);
+      vy[i] = rr * Math.sin(angle);
+      vz[i] = (i % 2 === 0) ? TIP_Z : -DIP_Z;
+    }
+    vx[8] = 0; vy[8] = 0; vz[8] = 0;
+
+    // 2) 透视投影到屏幕（f = D/(D-z)，z 大则放大外推=凸起感）
+    const sx: number[] = new Array(9);
+    const sy: number[] = new Array(9);
+    for (let i = 0; i < 9; i++) {
+      const f: number = CAM_D / (CAM_D - vz[i]);
+      sx[i] = x + vx[i] * f;
+      sy[i] = y + vy[i] * f;
+    }
+
+    // 3) 悬浮投影（星浮在星云之上：右下偏移的模糊暗椭圆阴影，先画被星盖住）
+    ctx.save();
+    ctx.translate(x + R * 0.22, y + R * 0.34);
+    ctx.scale(1, 0.62);
+    const shR: number = R * 1.2;
+    const shG: CanvasGradient = ctx.createRadialGradient(0, 0, R * 0.1, 0, 0, shR);
+    shG.addColorStop(0, `rgba(0,0,0,${(0.5 * bright).toFixed(3)})`);
+    shG.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = shG;
+    ctx.beginPath();
+    ctx.arc(0, 0, shR, 0, 2 * Math.PI);
+    ctx.fill();
+    ctx.restore();
+
+    // 4) 逐三角面 flat shading（每外尖 2 三角：外尖→中心→内凹_before / 外尖→内凹_after→中心）
+    const base: number[] = [150, 205, 255]; // 水晶蓝基色
+    for (let i = 0; i < 4; i++) {
+      const outer: number = i * 2;
+      const before: number = (outer - 1 + 8) % 8;
+      const after: number = (outer + 1) % 8;
+      this.fillStarFace(ctx, vx, vy, vz, sx, sy, outer, 8, before, base, L, AMBIENT, R, bright);
+      this.fillStarFace(ctx, vx, vy, vz, sx, sy, outer, after, 8, base, L, AMBIENT, R, bright);
+    }
+
+    // 5) 棱线（3D 投影后轮廓 + 外尖→中心内棱，白细线勾出立体切割）
+    ctx.globalAlpha = Math.max(0.3, bright * 0.75);
+    ctx.strokeStyle = 'rgba(255,255,255,1)';
+    ctx.lineWidth = 0.9;
+    ctx.lineJoin = 'miter';
+    ctx.beginPath();
+    ctx.moveTo(sx[0], sy[0]);
+    for (let i = 1; i < 8; i++) {
+      ctx.lineTo(sx[i], sy[i]);
+    }
+    ctx.closePath();
+    ctx.stroke();
+    for (let i = 0; i < 4; i++) {
+      const o: number = i * 2;
+      ctx.beginPath();
+      ctx.moveTo(sx[o], sy[o]);
+      ctx.lineTo(sx[8], sy[8]);
+      ctx.stroke();
+    }
+
+    // 6) 外尖尖端小亮点 + 中心反光点（强化棱尖/中心的晶体闪光）
+    ctx.globalAlpha = bright;
+    ctx.fillStyle = 'rgba(255,255,255,1)';
+    for (let i = 0; i < 4; i++) {
+      const o: number = i * 2;
+      ctx.beginPath();
+      ctx.arc(sx[o], sy[o], Math.max(0.6, R * 0.08), 0, 2 * Math.PI);
+      ctx.fill();
+    }
+    ctx.globalAlpha = Math.max(0.5, bright * 0.9);
+    ctx.beginPath();
+    ctx.arc(sx[8], sy[8], R * 0.13, 0, 2 * Math.PI);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  // 画一个星体三角面：算 3D 法线 → Lambert 漫反射 → flat shading 填充；朝向光的面额外叠镜面高光
+  private fillStarFace(
+    ctx: CanvasRenderingContext2D,
+    vx: number[], vy: number[], vz: number[],
+    sx: number[], sy: number[],
+    ia: number, ib: number, ic: number,
+    base: number[], L: number[], ambient: number, R: number, bright: number
+  ): void {
+    const A: number[] = [vx[ia], vy[ia], vz[ia]];
+    const B: number[] = [vx[ib], vy[ib], vz[ib]];
+    const C: number[] = [vx[ic], vy[ic], vz[ic]];
+    let n: number[] = this.vecNorm(this.vecCross(this.vecSub(B, A), this.vecSub(C, A)));
+    if (n[2] < 0) {
+      n = [-n[0], -n[1], -n[2]];
+    }
+    const diff: number = Math.max(0, this.vecDot(n, L));
+    const intensity: number = ambient + (1 - ambient) * diff;
+    const cr: number = Math.min(255, base[0] * intensity);
+    const cg: number = Math.min(255, base[1] * intensity);
+    const cb: number = Math.min(255, base[2] * intensity);
+    ctx.fillStyle = `rgba(${cr.toFixed(0)},${cg.toFixed(0)},${cb.toFixed(0)},${bright.toFixed(3)})`;
+    ctx.beginPath();
+    ctx.moveTo(sx[ia], sy[ia]);
+    ctx.lineTo(sx[ib], sy[ib]);
+    ctx.lineTo(sx[ic], sy[ic]);
+    ctx.closePath();
+    ctx.fill();
+    // 镜面高光：法线越朝向光，重心处越亮的小白光斑（晶体棱面反光）
+    if (diff > 0.82) {
+      const gx: number = (sx[ia] + sx[ib] + sx[ic]) / 3;
+      const gy: number = (sy[ia] + sy[ib] + sy[ic]) / 3;
+      const hr: number = R * 0.32;
+      const hg: CanvasGradient = ctx.createRadialGradient(gx, gy, 0, gx, gy, hr);
+      const ha: number = ((diff - 0.82) / 0.18) * bright;
+      hg.addColorStop(0, `rgba(255,255,255,${ha.toFixed(3)})`);
+      hg.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = hg;
+      ctx.beginPath();
+      ctx.arc(gx, gy, hr, 0, 2 * Math.PI);
+      ctx.fill();
+    }
+  }
+
+  // —— 3D 向量小工具（返回 number[]，arkts 显式标注） ——
+  private vecSub(a: number[], b: number[]): number[] {
+    return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  }
+  private vecCross(a: number[], b: number[]): number[] {
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  }
+  private vecDot(a: number[], b: number[]): number {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  }
+  private vecNorm(a: number[]): number[] {
+    const l: number = Math.sqrt(this.vecDot(a, a));
+    if (l < 1e-6) {
+      return [0, 0, 0];
+    }
+    return [a[0] / l, a[1] / l, a[2] / l];
+  }
+
+  // ⑨ 快照变更时触发星体亮度渐进动画（首帧/数量变化直接对齐，进度更新时缓动过渡，消除生硬跳变）
   onSnapshotChange(): void {
+    this.syncProgressAnimation();
+  }
+
+  // 同步动画目标并启动缓动：进度变化时显示进度平滑逼近真实进度
+  private syncProgressAnimation(): void {
+    const goals: ReadonlyArray<Goal> = this.snapshot.goals;
+    const n: number = goals.length;
+    if (n === 0) {
+      this.displayProgress = [];
+      this.animTargets = [];
+      this.drawStarMap();
+      return;
+    }
+    // 首次渲染或目标数量变化（增删）直接对齐，避免错位动画
+    if (this.displayProgress.length !== n) {
+      this.displayProgress = goals.map((g: Goal): number => g.progress);
+      this.animTargets = goals.map((g: Goal): number => g.progress);
+      this.rotation = 0;
+      this.rotationTarget = 0;
+      this.drawStarMap();
+      return;
+    }
+    // 数量一致（进度/健康变化）：仅更新目标值，动画循环会自动向新目标收敛
+    this.animTargets = goals.map((g: Goal): number => g.progress);
+    this.startAnimLoop();
+  }
+
+  // 启动/续跑帧循环：用 setInterval 逐帧缓动（ArkTS 全局 timer，类型确定，规避 rAF 全局声明风险）
+  private startAnimLoop(): void {
+    if (this.animRunning) {
+      return;
+    }
+    this.animRunning = true;
+    // ~60fps：每帧把显示进度向目标收敛，done 时自动停表
+    this.animTimer = setInterval((): void => {
+      this.animStep();
+    }, 16);
+  }
+
+  // 缓动帧：把显示进度向目标收敛，约 0.5s 内停表
+  private animStep(): void {
+    let done: boolean = true;
+    // 进度缓动
+    for (let i = 0; i < this.displayProgress.length; i++) {
+      const target: number = (i < this.animTargets.length) ? this.animTargets[i] : this.displayProgress[i];
+      const diff: number = target - this.displayProgress[i];
+      if (Math.abs(diff) > 0.4) {
+        this.displayProgress[i] = this.displayProgress[i] + diff * 0.15;
+        done = false;
+      } else {
+        this.displayProgress[i] = target;
+      }
+    }
+    // 星轨旋转吸附缓动（系数越小绕圈越慢；0.10 约 1.2s 走完一整圈）
+    const rdiff: number = this.rotationTarget - this.rotation;
+    if (Math.abs(rdiff) > 0.002) {
+      this.rotation = this.rotation + rdiff * 0.06;
+      done = false;
+    } else {
+      this.rotation = this.rotationTarget;
+    }
     this.drawStarMap();
+    if (done) {
+      this.animRunning = false;
+      clearInterval(this.animTimer);
+    }
+  }
+
+  // 组件销毁时停掉进行中的动画定时器，避免访问已释放上下文或后台空转
+  aboutToDisappear(): void {
+    if (this.animRunning) {
+      clearInterval(this.animTimer);
+      this.animRunning = false;
+    }
   }
 
   build() {
-    Column({ space: uiTokens.listSpace }) {
+    // 根 Stack：底层宇宙画布铺满整张卡片，header/空状态浮于星云之上
+    Stack({ alignContent: Alignment.TopStart }) {
+      // 底层画布（始终铺满）
+      CanvasChart({
+        context: this.context,
+        chartHeight: this.starH,
+        chartWidth: $starW,
+        onDraw: (): void => this.drawStarMap()
+      })
+        .width('100%')
+        .height(this.starH)
+
       if (this.snapshot.goals.length === 0) {
-        // 空状态（对齐 iOS 设计稿星图页 emptyMode）：小星形 + 提示文案 + CTA
+        // 空状态浮层：小星形 + 提示文案 + CTA（背景仍有星云）
         Column() {
           Polygon()
             .width(15).height(15)
@@ -219,10 +575,11 @@ export struct StarMap {
             .onClick(() => { if (this.onCreate) { this.onCreate(); } })
         }
         .width('100%')
+        .height(this.starH)
         .justifyContent(FlexAlign.Center)
         .alignItems(HorizontalAlign.Center)
-        .padding({ top: 56, bottom: 56 })
       } else {
+        // header 浮层（在星云之上）
         Row() {
           Text('我的星空')
             .fontSize(10)
@@ -232,19 +589,55 @@ export struct StarMap {
             .fontColor('#E8D49E')
         }
         .width('100%')
+        .padding({ left: 16, top: 12, right: 16 })
         .justifyContent(FlexAlign.SpaceBetween)
-
-        CanvasChart({
-          context: this.context,
-          chartHeight: this.starH,
-          chartWidth: $starW,
-          onDraw: (): void => this.drawStarMap()
-        })
       }
     }
     .width('100%')
-    .padding(16)
+    .height(this.starH)
     .backgroundColor('#1B1F2B')
     .borderRadius(24)
+    .clip(true)
+    .gesture(
+      PanGesture({ direction: PanDirection.Horizontal })
+        .onActionStart((): void => {
+          this.rotationStart = this.rotation;
+        })
+        .onActionUpdate((e: GestureEvent): void => {
+          // 跟手：左滑(offsetX<0) → rotation 增 → 星轨顺时针旋转（星星向左绕圈）；右滑则反向。
+          this.rotation = this.rotationStart - e.offsetX * ROT_PER_PX;
+          this.drawStarMap();
+        })
+        .onActionEnd((): void => {
+          const cnt: number = this.snapshot.goals.length;
+          if (cnt === 0) {
+            return;
+          }
+          if (cnt === 1) {
+            // 单星：向左/右滑动都让这颗星绕星轨一整圈回到顶部焦点位（中间）
+            const swipe: number = this.rotation - this.rotationStart; // 本次滑动净弧度（方向）
+            const eps: number = 0.02; // 约 2px 才判为有效滑动，避免误触抖动
+            if (Math.abs(swipe) < eps) {
+              this.rotationTarget = this.rotationStart; // 未明显滑动，停在当前（已是中间）
+            } else {
+              const dir: number = swipe > 0 ? 1 : -1;
+              this.rotationTarget = this.rotationStart + dir * 2 * Math.PI; // 绕一整圈回中间
+            }
+            this.startAnimLoop();
+            return;
+          }
+          // 多星：松手吸附到最近一格（2π/n），缓动把相邻目标转到星轨顶部焦点位
+          const step: number = 2 * Math.PI / cnt;
+          const k: number = Math.round(this.rotation / step);
+          this.rotationTarget = k * step;
+          this.startAnimLoop();
+        })
+    )
+    .onAreaChange((_area: SizeOptions, newArea: SizeOptions): void => {
+      const nextH: number = newArea.height as number;
+      if (nextH > 0 && Math.abs(nextH - this.starH) > 1) {
+        this.starH = nextH;
+      }
+    })
   }
 }
