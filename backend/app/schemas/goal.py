@@ -72,8 +72,10 @@ class ActionItemCreate(BaseSchema):
 
 
 class TodayTaskSchema(BaseSchema):
-    title: str
-    question: str
+    # ⚠️ title/question 必须可选：7 圆点打卡会应用到「所有」目标，含未配置今日任务问句的目标；
+    # checkin_goal 对这类目标会写出裸状态 {'status','streakDays'}，校验不过会 500（2026-08-05 真机事故）。
+    title: Optional[str] = None
+    question: Optional[str] = None
     options: List[str] = []
     status: str = "none"  # none | done | partial | skipped
     streak_days: int = 0
@@ -166,6 +168,25 @@ class ParkItemCreate(BaseSchema):
 class CheckinRequest(BaseSchema):
     status: str  # done | partial | skipped
     note: Optional[str] = None
+
+
+# —— 历史打卡聚合（GET /api/goals/checkin-history）——
+class CheckinDayGoal(BaseSchema):
+    goal_id: int
+    title: str
+    status: str  # none | done | partial | skipped（该目标当天打卡状态）
+
+
+class CheckinDay(BaseSchema):
+    date: str  # YYYY-MM-DD
+    status: str  # done（当天活跃目标全部完成）| partial（有打卡但非全部完成）| none（无打卡记录/无活跃目标）
+    goals: List[CheckinDayGoal] = []
+
+
+class CheckinHistoryResponse(BaseSchema):
+    from_date: str
+    to_date: str
+    days: List[CheckinDay] = []
 
 
 class ReminderOptionsUpdate(BaseSchema):

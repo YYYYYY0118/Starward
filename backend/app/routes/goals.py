@@ -4,7 +4,7 @@
 长目标用 krs（KR+关键步骤），短目标用 actions（行动清单），均为 JSON 列，无需关系预加载。
 """
 import copy
-from datetime import date as _date
+from datetime import date as _date, timedelta
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -14,8 +14,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_current_user
 from app.core.db import get_db
 from app.models import Checkin, Goal, ProgressRecord, User
-from app.schemas.goal import CheckinRequest, GoalCreate, GoalSchema, GoalUpdate
-from app.schemas.progress import ProgressRecordOut, ProgressWriteRequest
+from app.schemas.goal import (
+    CheckinDay,
+    CheckinDayGoal,
+    CheckinHistoryResponse,
+    CheckinRequest,
+    GoalCreate,
+    GoalSchema,
+    GoalUpdate,
+)
+from app.schemas.progress import ProgressRecordOut, ProgressWriteRequest, ProgressWriteResponse
 from app.capabilities.extract_goal import _default_dates
 
 router = APIRouter(prefix="/goals", tags=["goals"])
@@ -75,6 +83,99 @@ async def create_goal(
     await db.commit()
     await db.refresh(goal)
     return goal
+
+
+@router.get("/checkin-history", response_model=CheckinHistoryResponse)
+async def checkin_history(
+    from_date: str = Query(..., alias="from", description="起始日期 YYYY-MM-DD（含）"),
+    to_date: str = Query(..., alias="to", description="结束日期 YYYY-MM-DD（含）"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """历史打卡聚合（方案 Y 历史视图）：按天返回当天活跃目标的整体打卡状态 + 各目标明细。
+
+    - 分母 = 当天已存在（created_at <= 该日）且未归档的活跃目标，避免「目标创建前」的日期被误判未完成。
+    - 聚合口径：全部活跃目标都 done → done；有任意打卡但非全部 done → partial；当天无任何打卡 → none。
+    - 同一天同一目标多次打卡：取 id 最大（最新）一条的状态。
+    - 前端映射（与顶部圆点三态一致）：future→灰；done→绿；其余→黄。
+    - 注册顺序：必须早于 GET /{goal_id}，否则 'checkin-history' 会被当成 goal_id(int) 解析失败 422。
+    """
+    try:
+        f_d = _date.fromisoformat(from_date)
+        t_d = _date.fromisoformat(to_date)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="日期格式应为 YYYY-MM-DD",
+        )
+    if f_d > t_d:
+        f_d, t_d = t_d, f_d
+    if (t_d - f_d).days > 400:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="查询区间不得超过 400 天",
+        )
+
+    # 活跃目标（含创建日，用于历史口径分母）
+    # 注意：created_at 仅 Python 侧 default，生产库可能存在 NULL（历史数据/迁移），须判空，
+    # 否则 g[2].date() 会 AttributeError 冒泡成 500（deviation.py 已有同样的判空防护）。
+    goals = (
+        await db.execute(
+            select(Goal.id, Goal.title, Goal.created_at).where(
+                Goal.user_id == current_user.id, Goal.archived.is_(False)
+            )
+        )
+    ).all()
+    active: List[tuple] = [
+        (g[0], g[1], (g[2].date() if g[2] else _date.min)) for g in goals
+    ]
+
+    # 区间内打卡记录（按 id 升序，后者覆盖前者 = 当天最新状态）
+    recs = (
+        await db.execute(
+            select(Checkin)
+            .where(
+                Checkin.user_id == current_user.id,
+                Checkin.check_date >= f_d,
+                Checkin.check_date <= t_d,
+            )
+            .order_by(Checkin.id.asc())
+        )
+    ).scalars().all()
+    latest: dict = {}
+    for c in recs:
+        if c.goal_id is None:
+            continue
+        latest[(c.check_date.isoformat() if c.check_date else _date.today().isoformat(), c.goal_id)] = c.status
+
+    days: List[CheckinDay] = []
+    d = f_d
+    while d <= t_d:
+        d_iso = d.isoformat()
+        denom = [g for g in active if g[2] <= d]
+        if not denom:
+            days.append(CheckinDay(date=d_iso, status="none", goals=[]))
+            d = d + timedelta(days=1)
+            continue
+        done_all = True
+        any_check = False
+        detail: List[CheckinDayGoal] = []
+        for (gid, title, _c) in denom:
+            st = latest.get((d_iso, gid), "none")
+            if st != "none":
+                any_check = True
+            if st != "done":
+                done_all = False
+            detail.append(CheckinDayGoal(goal_id=gid, title=title, status=st))
+        if done_all:
+            st_agg = "done"
+        elif any_check:
+            st_agg = "partial"
+        else:
+            st_agg = "none"
+        days.append(CheckinDay(date=d_iso, status=st_agg, goals=detail))
+        d = d + timedelta(days=1)
+    return CheckinHistoryResponse(from_date=from_date, to_date=to_date, days=days)
 
 
 @router.get("/{goal_id}", response_model=GoalSchema)
@@ -166,6 +267,7 @@ def _progress_response(rec: ProgressRecord) -> ProgressRecordOut:
         note=rec.note,
         date=rec.date.isoformat(),
         created_at=rec.created_at.isoformat() if rec.created_at else "",
+        source=rec.source,
     )
 
 
@@ -251,20 +353,23 @@ def _apply_milestone_progress(goal: "Goal", kr_idx: int, m_idx: int, progress: i
     return True
 
 
-@router.post("/{goal_id}/progress", response_model=ProgressRecordOut, status_code=status.HTTP_201_CREATED)
+@router.post("/{goal_id}/progress", response_model=ProgressWriteResponse, status_code=status.HTTP_201_CREATED)
 async def record_progress(
     goal_id: int,
     payload: ProgressWriteRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """记录/更新一条日进度（日检视卡片滑块落库，Task #98）。
+    """记录/更新一条日进度（日检视卡片/详情页/聊天落库，Task #98 / 方案 Y）。
 
     upsert 键：(user_id, goal_id, kr_index, milestone_index, date) —— 同日重复写入覆盖
     progress/note，不堆多行；不同日期自然累积。kr_index/milestone_index 可空（目标级进度）。
 
     Task#101：当 kr_index 与 milestone_index 同时给出（里程碑级拖动手势），额外把进度回写
     Goal.krs 的对应里程碑「当前状态」，使 HTTP 模式重拉目标时拖动值不再被旧 JSON 覆盖。
+
+    方案 Y：source 标记进度来源（manual|chat|checkin），统一汇入 Goal.progress 单一真相；
+    响应携带更新后的 goal，供前端「写回即拿真相」根治乐观改本地后被快照覆盖的回退（#131）。
     """
     goal = await _get_owned_goal(goal_id, current_user, db)
     # 索引非负校验（None = 目标级，合法）
@@ -276,6 +381,7 @@ async def record_progress(
     if payload.kr_index is not None and payload.milestone_index is not None:
         _apply_milestone_progress(goal, payload.kr_index, payload.milestone_index, payload.progress)
 
+    src = payload.source or "manual"
     rec_date = _parse_progress_date(payload.date)
     conds = _progress_upsert_conds(
         current_user.id, goal.id, payload.kr_index, payload.milestone_index, rec_date
@@ -287,6 +393,7 @@ async def record_progress(
     if existing:
         existing.progress = payload.progress
         existing.note = payload.note
+        existing.source = src
         rec = existing
     else:
         rec = ProgressRecord(
@@ -297,11 +404,13 @@ async def record_progress(
             progress=payload.progress,
             note=payload.note,
             date=rec_date,
+            source=src,
         )
         db.add(rec)
     await db.commit()
     await db.refresh(rec)
-    return _progress_response(rec)
+    await db.refresh(goal)
+    return ProgressWriteResponse(record=_progress_response(rec), goal=goal)
 
 
 @router.get("/{goal_id}/progress", response_model=List[ProgressRecordOut])

@@ -1,15 +1,32 @@
 // 今日打卡状态管理：内存 Map 为源真相，preferences 落盘（与后端无关的前端本地行为）。
 // 用单个 key(checkin_state) 存储整个 Map 的 JSON 数组，规避 getAll() 返回 Object 无法遍历 + obj[key] 索引禁用。
 // 自包含模块：仅依赖 models + ArkData preferences，不依赖任何 Repository，可独立复用。
+//
+// 按天隔离（方案 Y 真机反馈修复②）：内存 key 为 `${goalId}@${今天}`，跨天自动区分——
+// 昨天打卡的"完成"今天打开不再高亮，符合"日检视"每天重置的语义。对外 get/set 签名不变。
 import { TodayStatus } from '../models';
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 
 const PREF_NAME: string = 'starward';
 
+// 本地日期（YYYY-MM-DD），用于打卡状态按天隔离：今天未打卡时默认不高亮。
+function todayStr(): string {
+  const d: Date = new Date();
+  const m: string = String(d.getMonth() + 1).padStart(2, '0');
+  const day: string = String(d.getDate()).padStart(2, '0');
+  return `${d.getFullYear()}-${m}-${day}`;
+}
+
+// 内存 Map key：goalId + 当天日期，跨天自动区分（昨天打卡不影响今天高亮）。
+function todayKey(goalId: string): string {
+  return `${goalId}@${todayStr()}`;
+}
+
 interface CheckinRecord {
   goalId: string;
   status: TodayStatus;
+  date: string;
 }
 
 export class TodayStatusStore {
@@ -37,21 +54,28 @@ export class TodayStatusStore {
       return;
     }
     const parsed: CheckinRecord[] = JSON.parse(raw) as CheckinRecord[];
+    const today: string = todayStr();
     for (const rec of parsed) {
-      this._todayStatus.set(rec.goalId, rec.status);
+      // 仅载入今天的记录（跨天自动隔离）；旧格式缺 date 视为历史，丢弃以符合日检视语义
+      if (rec.date === today) {
+        this._todayStatus.set(todayKey(rec.goalId), rec.status);
+      }
     }
   }
 
   get(goalId: string): TodayStatus {
-    return this._todayStatus.get(goalId) ?? 'none';
+    return this._todayStatus.get(todayKey(goalId)) ?? 'none';
   }
 
   set(goalId: string, status: TodayStatus): void {
-    this._todayStatus.set(goalId, status);
+    this._todayStatus.set(todayKey(goalId), status);
     if (this._pref !== undefined) {
+      const today: string = todayStr();
       const arr: CheckinRecord[] = [];
-      this._todayStatus.forEach((st: TodayStatus, gid: string) => {
-        const rec: CheckinRecord = { goalId: gid, status: st };
+      this._todayStatus.forEach((st: TodayStatus, key: string) => {
+        const parts: string[] = key.split('@');
+        const gid: string = parts[0];
+        const rec: CheckinRecord = { goalId: gid, status: st, date: today };
         arr.push(rec);
       });
       const payload: string = JSON.stringify(arr);

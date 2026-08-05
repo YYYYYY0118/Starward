@@ -31,11 +31,15 @@ def test_record_progress_creates(client, auth_headers):
     )
     assert resp.status_code == 201, resp.text
     body = resp.json()
-    assert body["progress"] == 40
-    assert body["krIndex"] == 0
-    assert body["milestoneIndex"] == 0
-    assert body["note"] == "今天跟读了"
-    assert body["date"] == date.today().isoformat()
+    rec = body["record"]
+    assert rec["progress"] == 40
+    assert rec["krIndex"] == 0
+    assert rec["milestoneIndex"] == 0
+    assert rec["note"] == "今天跟读了"
+    assert rec["date"] == date.today().isoformat()
+    # 方案 Y：默认 source=manual，响应回带更新后的 goal 供前端写回即拿真相
+    assert rec["source"] == "manual"
+    assert body["goal"]["id"] == gid
 
 
 def test_record_progress_upsert_same_day(client, auth_headers):
@@ -53,8 +57,8 @@ def test_record_progress_upsert_same_day(client, auth_headers):
     )
     assert r2.status_code == 201
     # 同日同键 upsert → 同 id，库内仅一条
-    assert r2.json()["id"] == r1.json()["id"]
-    assert r2.json()["progress"] == 70
+    assert r2.json()["record"]["id"] == r1.json()["record"]["id"]
+    assert r2.json()["record"]["progress"] == 70
     lst = client.get(f"/api/goals/{gid}/progress", headers=auth_headers)
     assert len(lst.json()) == 1
 
@@ -65,7 +69,7 @@ def test_record_progress_goal_level_and_milestone_separate(client, auth_headers)
         f"/api/goals/{gid}/progress", headers=auth_headers, json={"progress": 10}
     )
     assert goal_lvl.status_code == 201
-    assert goal_lvl.json()["krIndex"] is None
+    assert goal_lvl.json()["record"]["krIndex"] is None
     # 不同 kr 索引不互相覆盖
     client.post(
         f"/api/goals/{gid}/progress",
@@ -181,3 +185,24 @@ def test_record_progress_goal_level_does_not_mutate_milestone(client, auth_heade
     m0 = got.json()["krs"][0]["milestones"][0]
     assert m0.get("progress") is None
     assert m0["status"] == "todo"
+
+
+def test_record_progress_source_checkin_and_goal_echo(client, auth_headers):
+    """方案 Y：source 标记进度来源并落库；响应携带回写后的 goal（含 krs 进度）。
+
+    前端据此用服务端确认值直接回填本地，根治「乐观改本地 + 重拉快照覆盖」回退（#131）。
+    """
+    gid = _create_long_goal(client, auth_headers)
+    resp = client.post(
+        f"/api/goals/{gid}/progress",
+        headers=auth_headers,
+        json={"krIndex": 0, "milestoneIndex": 0, "progress": 68, "source": "checkin"},
+    )
+    assert resp.status_code == 201, resp.text
+    body = resp.json()
+    assert body["record"]["source"] == "checkin"
+    # 响应 goal 已含回写的里程碑进度（前端直接回填，不再依赖二次拉取）
+    m0 = body["goal"]["krs"][0]["milestones"][0]
+    assert m0["progress"] == 68
+    assert m0["status"] == "active"
+    assert body["goal"]["progress"] == 68

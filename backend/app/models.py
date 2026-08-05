@@ -175,6 +175,7 @@ class ProgressRecord(Base):
     note: Mapped[str | None] = mapped_column(String(512), nullable=True)
     date: Mapped[date] = mapped_column(Date, default=date.today, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    source: Mapped[str] = mapped_column(String(16), default="manual")  # manual|chat|checkin
 
 
 class WeeklyReport(Base):

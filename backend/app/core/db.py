@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
+from sqlalchemy import text
 from sqlalchemy.orm import DeclarativeBase
 
 from app.core.config import settings
@@ -84,3 +85,22 @@ async def init_db() -> None:
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await _migrate_schema(conn)
+
+
+async def _migrate_schema(conn) -> None:
+    """SQLite 增量迁移：create_all 不会 ALTER 已存在的表，新增列需手动补。
+
+    仅 sqlite 后端执行（PG 应走 Alembic；当前部署未启用 Alembic，非阻塞暂不支持）。
+    幂等：先 PRAGMA 查列，缺失才 ALTER ADD COLUMN（SQLite 不支持 ADD COLUMN IF NOT EXISTS）。
+    """
+    if not _DB_URL.startswith("sqlite"):
+        return
+    cols = (await conn.execute(text("PRAGMA table_info(progress_records)"))).fetchall()
+    existing = {row[1] for row in cols}
+    if "source" not in existing:
+        await conn.execute(
+            text(
+                "ALTER TABLE progress_records ADD COLUMN source VARCHAR(16) NOT NULL DEFAULT 'manual'"
+            )
+        )

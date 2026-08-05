@@ -1,8 +1,8 @@
 // 对话页（F1 创建 / F2 打开即达 / F4 纠偏 / 周检视 的统一入口，对齐手机版 2a/2c/2d/2e）
-import { ChatMessage, Clarification, DraftStep, Goal, GoalDraftCreate, Health, KRItem, ActionItem, KRMilestone, KRMilestoneStatus, TodayStatus, TodayTask } from '../models';
+import { ChatMessage, Clarification, DraftStep, Goal, GoalDraftCreate, Health, KRItem, ActionItem, KRMilestone, KRMilestoneStatus, TodayStatus, TodayTask, CheckinDayStatus, CheckinDayGoal } from '../models';
 import { themeTokens, uiTokens } from '../theme';
 import { healthColor, capsuleHealthColor, goalStatusText, formatDueDays, SUCCESS_GREEN, milestoneColor, krProgress, computePlanProgress } from '../utils/goalLogic';
-import { goalRepository, RepoSnapshot, EMPTY_REPO_SNAPSHOT } from '../data/GoalRepository';
+import { goalRepository, RepoSnapshot, EMPTY_REPO_SNAPSHOT, mondayOfThisWeekIso } from '../data/GoalRepository';
 import { post } from '../data/http';
 import { onSessionExpired } from '../data/auth';
 import { ChatSession, ChatHistoryItem, ChatSessionCallbacks } from '../chat/ChatSession';
@@ -14,6 +14,21 @@ import { abilityAccessCtrl, common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { audio } from '@kit.AudioKit';
 import { speechRecognizer } from '@kit.CoreSpeechKit';
+
+// 历史打卡月历单元格（Popover 用）
+interface CalendarCell {
+  dayNum: number; // 0 表示留白格（非本月）
+  dateStr: string; // YYYY-MM-DD，留白格为 ''
+  isFuture: boolean; // 是否未来日（灰显）
+  isToday: boolean;
+  hasGoal: boolean; // 当日是否存在活跃目标（区分「无目标」与「有目标未打卡」）
+  status: CheckinDayStatus; // 聚合状态（留白格恒 'none'）
+}
+
+// 历史月历 popup 显隐状态变更事件（ArkTS 10605040 禁内联对象类型，须具名 interface）
+interface PopupStateEvent {
+  isVisible: boolean;
+}
 
 
 // 对话请求/响应历史条目类型见 ../chat/ChatSession（已从该模块导入 ChatHistoryItem）。
@@ -318,6 +333,20 @@ export struct ChatPage {
   // 级联选择下拉面板（合并 KR/m 为单入口，减小卡片占用）
   @State pickerOpen: boolean = false;      // 下拉面板显隐
   @State pickerStep: string = 'kr';        // 面板当前步：'kr' 选关键结果 | 'm' 选里程碑
+  // 方案 Y（纯打卡）：当天所有目标都打卡后，日检视卡自动折叠为小结条；点按可重新展开
+  @State checkInCollapsed: boolean = false;
+  // 历史打卡月历（方案 Y 历史视图）：点顶部圆点条弹出 Popover 月历
+  @State calendarYear: number = new Date().getFullYear();
+  @State calendarMonth: number = new Date().getMonth() + 1; // 1-12
+  @State calendarMode: 'month' | 'year' = 'month';
+  @State calendarSelectedDate: string = ''; // 点选某天看明细（YYYY-MM-DD）
+  @State calendarPopupShow: boolean = false; // 历史月历浮层显隐（bindPopup 控制，mask 关闭）
+  @State calendarCells: CalendarCell[] = []; // 月历单元格（显式 State，切月/历史回库时整体换新引用强制重渲）
+  @State calendarVersion: number = 0; // 强制 Grid/ForEach 重建的版本计数器（popup 内嵌套 ForEach 键复用导致不刷新，见 ArkUI FAQ 场景3）
+  // 选中日明细：点选时同步从仓库拷贝进 @State，明细纯 State 驱动；
+  // 规避「popup 内裸 @Builder 紧跟 keyed Grid 兄弟」+ 外部仓库非响应式读取 → 内部 if 不重算 → 整段不显示。
+  @State calendarDayTitle: string = '';
+  @State calendarDayGoals: CheckinDayGoal[] = [];
   // ⑨ 应用级快照：仓库独占写，本页经 @StorageLink 单向读（I6）；todayStatusVersion 替代 checkInTick hack
   @StorageLink('repoSnapshot') @Watch('onSnapshotChange')
   snapshot: RepoSnapshot = EMPTY_REPO_SNAPSHOT;
@@ -750,6 +779,43 @@ export struct ChatPage {
     return this.getCheckInGoal()?.todayTask;
   }
 
+  // 方案 Y（纯打卡）：当天所有目标今日都已打卡（status != 'none'）则视为"今日已检视"
+  allCheckInCountedToday(): boolean {
+    const goals = this.snapshot.goals;
+    if (goals.length === 0) {
+      return false;
+    }
+    for (let i: number = 0; i < goals.length; i++) {
+      if (this.currentTodayStatus(goals[i].id) === 'none') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // 当天所有目标今日都"完成"（status == 'done'）则视为当天打卡完成 → 点亮本周圆圈
+  allCheckInDoneToday(): boolean {
+    const goals = this.snapshot.goals;
+    if (goals.length === 0) {
+      return false;
+    }
+    for (let i: number = 0; i < goals.length; i++) {
+      if (this.currentTodayStatus(goals[i].id) !== 'done') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // 日检视三按钮点击——纯打卡状态标记（不关联进度）。打卡后若当天全部目标都已打卡，自动折叠日检视卡
+  onCheckInOptionTap(idx: number): void {
+    const status: TodayStatus = this.optionStatus(idx);
+    this.setTodayStatus(this.getCheckInGoal().id, status);
+    if (this.allCheckInCountedToday()) {
+      this.checkInCollapsed = true;
+    }
+  }
+
   // 日检视快捷进度三选项：固定前端常量，不依赖后端 todayTask.options（后端常缺该字段导致按钮不显示）
   private readonly todayOptions: string[] = ['完成', '做了一部分', '没做'];
 
@@ -1069,7 +1135,7 @@ export struct ChatPage {
               : (themeTokens(this.theme).isDark ? uiTokens.btnBorderDark : uiTokens.btnBorderLight)
           })
           .onClick(() => {
-            this.setTodayStatus(this.getCheckInGoal().id, this.optionStatus(idx));
+            this.onCheckInOptionTap(idx);
           })
         }, (opt: string, idx: number) => 'opt_' + idx.toString())
       }
@@ -1098,37 +1164,369 @@ export struct ChatPage {
     }
 
   // 今日周打卡情况 + 连续 + 星尘（设计稿今日页时间条下方一行）
-  // 左：7 个圆点（已打卡=金，未打卡=灰）+ 下方"一 二 三 四 五 六 今"星期
+  // 左：7 个圆点（打卡完成=绿，未打卡=黄，未来星期=灰）+ 下方"一 二 三 四 五 六 日"星期，今天那格显示"今"
   // 右：连续 N 天 · 星尘 N
   // 多目标轮播时跟随 getCheckInTask() 切换；缺 weekCheckIns 时回退为全灰占位（不报错）
-  // ⚠️ @Builder 体内不允许 const/let，下面 4 个方法为 weeklyCheckInRow 内部调用而外提
+  // ⚠️ @Builder 体内不允许 const/let，下面方法为 weeklyCheckInRow 内部调用而外提
+  // 周一为起点：0=一 … 6=日；把"今"放到今天真正对应的星期位（而非固定周日）
+  getTodayWeekIndex(): number {
+    const d: number = new Date().getDay(); // 0=周日 … 6=周六
+    return (d + 6) % 7; // 转成周一为 0
+  }
+
   getWeekCheckIn(): boolean[] {
-    return this.getCheckInTask()?.weekCheckIns ?? [false, false, false, false, false, false, false];
+    const todayIdx: number = this.getTodayWeekIndex();
+    // 顶部 7 圆点：历史天走服务端聚合（checkin-history），今天用本地实时状态。
+    // 过去星期位 = 该天聚合 done → 点亮；未来星期恒 false（配色层灰显）。
+    const base: boolean[] = [false, false, false, false, false, false, false];
+    for (let p: number = 0; p < 7; p++) {
+      const offset: number = todayIdx - p; // 该星期位距今天的天数（正=过去，负=未来）
+      if (offset < 0) {
+        base[p] = false; // 未来
+        continue;
+      }
+      if (offset === 0) {
+        base[p] = this.allCheckInDoneToday(); // 今天用本地实时状态
+        continue;
+      }
+      const dateStr: string = this.dateDaysAgo(offset); // offset 天前的 YYYY-MM-DD
+      base[p] = goalRepository.getCheckinDayStatus(dateStr) === 'done';
+    }
+    return base;
   }
 
   getWeekDotLabels(): string[] {
-    return ['一', '二', '三', '四', '五', '六', '今'];
+    const labels: string[] = ['一', '二', '三', '四', '五', '六', '日'];
+    labels[this.getTodayWeekIndex()] = '今'; // 今天那格替换成"今"
+    return labels;
   }
 
-  getWeekDotColor(): string {
-    return uiTokens.accentGold;
+  // 该星期位是否在未来（今天之后）→ 灰显
+  isFutureWeekday(idx: number): boolean {
+    return this.getTodayWeekIndex() - idx < 0;
   }
 
-  getWeekMutedColor(): string {
-    return themeTokens(this.theme).isDark ? uiTokens.btnBorderDark : uiTokens.btnBorderLight;
+  // 圆点配色：打卡完成=绿，未打卡(过去/今天)=黄，未来星期=灰
+  getWeekDotColor(idx: number): ResourceColor {
+    if (this.isFutureWeekday(idx)) {
+      return themeTokens(this.theme).isDark ? uiTokens.btnBorderDark : uiTokens.btnBorderLight; // 未来=灰
+    }
+    return this.getWeekCheckIn()[idx] ? $r('app.color.health_green') : $r('app.color.health_yellow');
+  }
+
+  // —— 历史打卡月历（方案 Y 历史视图）——
+  // 顶部 7 圆点条对应的本周历史拉取（服务端为真相，跨设备一致）
+  refreshWeekCheckinHistory(): void {
+    const mon: string = mondayOfThisWeekIso();
+    const sun: string = this.dateAddDays(mon, 6);
+    goalRepository.fetchCheckinHistory(mon, sun);
+  }
+
+  // 当前月历所显月份的历史拉取
+  fetchMonthHistory(): void {
+    const start: string = this.dateOnly(new Date(this.calendarYear, this.calendarMonth - 1, 1));
+    const end: string = this.dateOnly(new Date(this.calendarYear, this.calendarMonth, 0));
+    goalRepository.fetchCheckinHistory(start, end)
+      .then((): void => { this.applyCalendarMonth(); })
+      .catch((): void => {});
+  }
+
+  // —— 日期工具 ——
+  dateOnly(d: Date): string {
+    const y: number = d.getFullYear();
+    const m: number = d.getMonth() + 1;
+    const day: number = d.getDate();
+    const mm: string = (m < 10 ? '0' : '') + m;
+    const dd: string = (day < 10 ? '0' : '') + day;
+    return y + '-' + mm + '-' + dd;
+  }
+
+  dateAddDays(dateStr: string, n: number): string {
+    const parts: string[] = dateStr.split('-');
+    const d: Date = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+    d.setDate(d.getDate() + n);
+    return this.dateOnly(d);
+  }
+
+  dateDaysAgo(n: number): string {
+    const d: Date = new Date();
+    d.setDate(d.getDate() - n);
+    return this.dateOnly(d);
+  }
+
+  isFutureDate(d: Date): boolean {
+    const today: Date = new Date();
+    today.setHours(0, 0, 0, 0);
+    const cmp: Date = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+    return cmp.getTime() > today.getTime();
+  }
+
+  // 由 YYYY-MM-DD 字符串判断是否为未来日（供「未来日隐藏明细」使用）
+  isFutureDateStr(dateStr: string): boolean {
+    const parts: string[] = dateStr.split('-');
+    if (parts.length !== 3) {
+      return false;
+    }
+    const d: Date = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+    return this.isFutureDate(d);
+  }
+
+  calendarTitle(): string {
+    return this.calendarYear + ' 年 ' + this.calendarMonth + ' 月';
+  }
+
+  // 月历 6×7 单元格（行优先，留白格 dayNum=0）
+  getMonthCells(): CalendarCell[] {
+    const cells: CalendarCell[] = [];
+    const year: number = this.calendarYear;
+    const month: number = this.calendarMonth;
+    const first: Date = new Date(year, month - 1, 1);
+    const firstDow: number = (first.getDay() + 6) % 7; // 周一为 0
+    const daysInMonth: number = new Date(year, month, 0).getDate();
+    const todayStr: string = this.dateOnly(new Date());
+    for (let i: number = 0; i < 42; i++) {
+      const dayIndex: number = i - firstDow;
+      if (dayIndex >= 1 && dayIndex <= daysInMonth) {
+        const d: Date = new Date(year, month - 1, dayIndex);
+        const ds: string = this.dateOnly(d);
+        const st = goalRepository.getCheckinDayStatus(ds);
+        cells.push({
+          dayNum: dayIndex,
+          dateStr: ds,
+          isFuture: this.isFutureDate(d),
+          isToday: ds === todayStr,
+          hasGoal: goalRepository.getCheckinDayGoals(ds).length > 0,
+          status: st ?? 'none'
+        });
+      } else {
+        cells.push({ dayNum: 0, dateStr: '', isFuture: false, isToday: false, hasGoal: false, status: 'none' });
+      }
+    }
+    return cells;
+  }
+
+  // 把当前年/月的单元格算好写进 @State calendarCells（新引用强制 Grid 重渲）。
+  // 切月、选年、历史回库后都调它；不读 getMonthCells 的懒计算结果，避免 popup builder 不重渲。
+  applyCalendarMonth(): void {
+    this.calendarVersion++;
+    this.calendarCells = this.getMonthCells();
+  }
+
+  getYearList(): number[] {
+    const cur: number = new Date().getFullYear();
+    const list: number[] = [];
+    for (let y: number = cur - 5; y <= cur + 1; y++) {
+      list.push(y);
+    }
+    return list;
+  }
+
+  changeMonth(delta: number): void {
+    let m: number = this.calendarMonth + delta;
+    let y: number = this.calendarYear;
+    if (m < 1) {
+      m = 12;
+      y -= 1;
+    } else if (m > 12) {
+      m = 1;
+      y += 1;
+    }
+    this.calendarYear = y;
+    this.calendarMonth = m;
+    this.calendarSelectedDate = '';
+    this.calendarDayTitle = '';
+    this.calendarDayGoals = [];
+    this.applyCalendarMonth();
+    this.fetchMonthHistory();
+  }
+
+  getCellColor(cell: CalendarCell): ResourceColor {
+    if (cell.isFuture) {
+      return themeTokens(this.theme).isDark ? uiTokens.btnBorderDark : uiTokens.btnBorderLight; // 未来=灰
+    }
+    if (!cell.hasGoal) {
+      return themeTokens(this.theme).isDark ? uiTokens.btnBorderDark : uiTokens.btnBorderLight; // 过去且无目标=灰
+    }
+    return cell.status === 'done' ? $r('app.color.health_green') : $r('app.color.health_yellow');
+  }
+
+  statusLabel(s: TodayStatus): string {
+    if (s === 'done') { return '已打卡'; }
+    if (s === 'partial') { return '做了一部分'; }
+    if (s === 'skipped') { return '没做'; }
+    return '未打卡';
+  }
+
+  statusColor(s: TodayStatus): ResourceColor {
+    if (s === 'done') { return $r('app.color.health_green'); }
+    if (s === 'none') { return $r('app.color.health_yellow'); } // 未打卡=黄（与顶部圆点口径一致）
+    return $r('app.color.health_yellow');
+  }
+
+  // 历史月历 Popover（点顶部圆点条弹出）：月视图（‹ 标题 › 翻月，标题可点跳年）+ 日格明细
+  @Builder
+  calendarPopover() {
+    Column() {
+      if (this.calendarMode === 'month') {
+        Row() {
+          Text('‹')
+            .fontSize(20)
+            .fontColor(themeTokens(this.theme).textSecondary)
+            .padding(6)
+            .onClick(() => { this.changeMonth(-1); })
+          Text(this.calendarTitle())
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(themeTokens(this.theme).textPrimary)
+            .padding(6)
+            .onClick(() => { this.calendarMode = 'year'; })
+          Text('›')
+            .fontSize(20)
+            .fontColor(themeTokens(this.theme).textSecondary)
+            .padding(6)
+            .onClick(() => { this.changeMonth(1); })
+        }
+        .justifyContent(FlexAlign.SpaceBetween)
+        .width('100%')
+
+        Row() {
+          ForEach(['一', '二', '三', '四', '五', '六', '日'], (w: string) => {
+            Text(w)
+              .fontSize(11)
+              .fontColor(themeTokens(this.theme).textTertiary)
+              .layoutWeight(1)
+              .textAlign(TextAlign.Center)
+          })
+        }
+        .width('100%')
+        .margin({ top: 6 })
+
+        Grid() {
+          ForEach(this.calendarCells, (cell: CalendarCell) => {
+            GridItem() {
+              Column({ space: 3 }) {
+                if (cell.dayNum > 0) {
+                  Text(cell.dayNum.toString())
+                    .fontSize(12)
+                    .fontColor(
+                      cell.isToday
+                        ? uiTokens.accentGold
+                        : (cell.isFuture ? themeTokens(this.theme).textTertiary : themeTokens(this.theme).textPrimary)
+                    )
+                  Circle()
+                    .width(6)
+                    .height(6)
+                    .fill(this.getCellColor(cell))
+                }
+              }
+              .width('100%')
+              .height('100%')
+              .justifyContent(FlexAlign.Center)
+              .alignItems(HorizontalAlign.Center)
+              .borderRadius(8)
+              .backgroundColor(
+                cell.dayNum > 0 && cell.dateStr === this.calendarSelectedDate
+                  ? (themeTokens(this.theme).isDark ? '#3A3A3C' : '#E8E8ED')
+                  : Color.Transparent
+              )
+              .padding({ top: 4, bottom: 4 })
+              .onClick(() => {
+                if (cell.dayNum > 0) {
+                  this.calendarSelectedDate = cell.dateStr;
+                  // 同步把选中日明细拷贝进 @State（打开时已 fetchMonthHistory，此刻 _history 已就绪）；
+                  // 明细纯 State 驱动，规避 popup 内裸 @Builder 读外部仓库不重算的坑。
+                  this.calendarDayTitle = cell.dateStr;
+                  this.calendarDayGoals = goalRepository.getCheckinDayGoals(cell.dateStr).slice();
+                  this.calendarVersion++; // 选中日期也强制 popup 整体重渲（与切月同机制），根治已打卡/未打卡日之间切换时明细不刷新
+                }
+              })
+            }
+          }, (_cell: CalendarCell, idx: number) => 'cal-' + this.calendarVersion + '-' + idx)
+        }
+        .key('calGrid-' + this.calendarVersion) // 切月强制重建 Grid，根治 popup 内嵌套 ForEach 键复用不刷新
+        .columnsTemplate('1fr 1fr 1fr 1fr 1fr 1fr 1fr')
+        .rowsTemplate('1fr 1fr 1fr 1fr 1fr 1fr')
+        .width('100%')
+        .height(220)
+
+        // 直接稳定调用 calendarDayDetail（无参、纯 @State 驱动）：明细数据已在日格点击时
+        // 拷贝进 calendarDayTitle/calendarDayGoals，避免 popup 内裸 @Builder 读外部仓库不重算。
+        this.calendarDayDetail()
+      } else {
+        Scroll() {
+          Column() {
+            ForEach(this.getYearList(), (y: number) => {
+              Text(y + ' 年')
+                .fontSize(16)
+                .fontColor(themeTokens(this.theme).textPrimary)
+                .width('100%')
+                .textAlign(TextAlign.Center)
+                .padding(10)
+                .onClick(() => {
+                  this.calendarYear = y;
+                  this.calendarMode = 'month';
+                  this.calendarSelectedDate = '';
+                  this.calendarDayTitle = '';
+                  this.calendarDayGoals = [];
+                  this.applyCalendarMonth();
+                  this.fetchMonthHistory();
+                })
+            })
+          }
+          .width('100%')
+        }
+        .height(280)
+        .scrollBar(BarState.Auto)
+      }
+    }
+    .padding(12)
+  }
+
+  // 某天各目标打卡明细（点日格展开）；纯 @State 驱动（calendarDayTitle/calendarDayGoals 在点击时拷贝），
+  // 不读外部仓库，规避 popup 内裸 @Builder 内部 if 不重算导致整段不显示。
+  @Builder
+  calendarDayDetail() {
+    Column() {
+      // 守卫：未选日 / 未来日 / 无目标 直接渲染空（不显示状态区）
+      if (this.calendarDayTitle.length > 0
+          && !this.isFutureDateStr(this.calendarDayTitle)
+          && this.calendarDayGoals.length > 0) {
+        Text(this.calendarDayTitle)
+          .fontSize(12)
+          .fontColor(themeTokens(this.theme).textTertiary)
+          .margin({ top: 8 })
+        ForEach(this.calendarDayGoals, (g: CheckinDayGoal) => {
+          Row() {
+            Text(g.title)
+              .fontSize(13)
+              .fontColor(themeTokens(this.theme).textPrimary)
+              .layoutWeight(1)
+            Text(this.statusLabel(g.status))
+              .fontSize(12)
+              .fontColor(this.statusColor(g.status))
+          }
+          .width('100%')
+          .margin({ top: 4 })
+        }, (g: CheckinDayGoal, idx: number) => 'cg-' + this.calendarDayTitle + '-' + idx)
+      }
+    }
+    .alignItems(HorizontalAlign.Start)
+    .width('100%')
   }
 
   @Builder
   weeklyCheckInRow() {
     Row() {
-      // 左：7 圆点 + 星期（固定 20vp 槽宽 + 小 gap，避免均分撑太开）
-      Row({ space: 6 }) {
+      // 内层水平 Row：左圆点 + 右连续/星尘（保持原左右布局）
+      Row() {
+        // 左：7 圆点 + 星期（固定 20vp 槽宽 + 小 gap，避免均分撑太开）；点此弹出历史月历
+        Row({ space: 6 }) {
         ForEach(this.getWeekCheckIn().slice(0, 7), (done: boolean, idx: number) => {
           Column({ space: 3 }) {
             Circle()
               .width(8)
               .height(8)
-              .fill(done ? this.getWeekDotColor() : this.getWeekMutedColor())
+              .fill(this.getWeekDotColor(idx))
             Text(this.getWeekDotLabels()[idx] ?? '')
               .fontSize(10)
               .fontColor(themeTokens(this.theme).textTertiary)
@@ -1139,6 +1537,29 @@ export struct ChatPage {
       }
       .layoutWeight(1)
       .alignItems(VerticalAlign.Center)
+        // 打开时复位到当前月/年（默认月视图、清空已选日）并拉当月历史；关闭交由 popup mask → onStateChange 回写 calendarPopupShow=false
+        .onClick((): void => {
+          if (!this.calendarPopupShow) {
+            this.calendarYear = new Date().getFullYear();
+            this.calendarMonth = new Date().getMonth() + 1;
+            this.calendarMode = 'month';
+            this.calendarSelectedDate = '';
+            this.calendarDayTitle = '';
+            this.calendarDayGoals = [];
+            this.applyCalendarMonth();
+            this.fetchMonthHistory();
+          }
+          this.calendarPopupShow = true;
+        })
+        .bindPopup(this.calendarPopupShow, {
+          builder: this.calendarPopover,
+          placement: Placement.Bottom,
+          width: '90%',
+          mask: true,
+          onStateChange: (e: PopupStateEvent): void => {
+            this.calendarPopupShow = e.isVisible;
+          }
+        })
 
       // 右：连续 + 星尘（字号整体调小：标签/单位 11、数字 11）
       Row({ space: 5 }) {
@@ -1161,9 +1582,13 @@ export struct ChatPage {
       }
       .alignItems(VerticalAlign.Center)
     }
+
+    // 历史月历浮层（已改回 bindPopup）：圆点条 .bindPopup 挂 calendarPopover，@State 完全响应 → 切月/选日/显隐刷新可靠（保留 calendarVersion 强制重渲机制）。
+    }
     .width('100%')
     .padding({ left: 16, right: 16, top: 4, bottom: 10 })
-  }
+    .alignItems(VerticalAlign.Center)
+    }
 
   // 所有计划进度条：横向滑动，每个计划一个胶囊
   @Builder
@@ -1384,13 +1809,33 @@ export struct ChatPage {
           .width('100%')
           .padding({ left: 16, right: 16 })
 
-        // 今日打卡卡片（日检视）：上下滑动切换计划
-        Row() {
-          this.checkInCard()
+        // 今日打卡卡片（日检视）：当天全部目标打卡后自动折叠为小结条（方案 Y 纯打卡）
+        if (this.checkInCollapsed && this.allCheckInCountedToday()) {
+          Row({ space: 6 }) {
+            Text('✓')
+              .fontSize(14)
+              .fontColor($r('app.color.health_green'))
+            Text('今日已检视')
+              .fontSize(14)
+              .fontColor(themeTokens(this.theme).textPrimary)
+            Text('· 点按展开')
+              .fontSize(12)
+              .fontColor(themeTokens(this.theme).textTertiary)
+          }
+          .width('100%')
+          .margin({ top: 12 })
+          .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+          .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
+          .borderRadius(uiTokens.cardRadius)
+          .onClick(() => { this.checkInCollapsed = false; })
+        } else {
+          Row() {
+            this.checkInCard()
+          }
+          .width('100%')
+          .margin({ top: 12 })
+          .padding({ left: 16, right: 16 })
         }
-        .width('100%')
-        .margin({ top: 12 })
-        .padding({ left: 16, right: 16 })
 
 
         // 所有计划进度条：横向滑动查看全部计划（滚动区铺满宽度，两侧无外间距，pill 可滑到贴边）

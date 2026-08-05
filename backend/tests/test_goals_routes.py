@@ -65,3 +65,57 @@ def test_get_and_update_goal_krs(client, auth_headers):
     body = upd.json()
     assert body["krs"][0]["title"] == "口语"
     assert body["krs"][0]["milestones"][0]["title"] == "每日跟读"
+
+
+def test_checkin_goal_without_today_task_does_not_500(client, auth_headers):
+    """回归：7 圆点打卡会应用到所有目标，含未配置今日任务问句的目标。
+
+    checkin_goal 对这类目标写出裸状态 {'status','streakDays'}，原 TodayTaskSchema
+    要求 title/question 必填 → ResponseValidationError 500（2026-08-05 真机事故）。
+    """
+    create = client.post(
+        "/api/goals",
+        headers=auth_headers,
+        json={"title": "没有今日任务的普通目标", "type": "short",
+              "actions": [{"title": "随便做点"}]},
+    )
+    assert create.status_code == 201
+    gid = create.json()["id"]
+
+    resp = client.post(
+        f"/api/goals/{gid}/checkin",
+        headers=auth_headers,
+        json={"status": "done"},
+    )
+    # 关键断言：不再 500
+    assert resp.status_code == 200
+    body = resp.json()
+    # 打卡状态与连胜应正确回填
+    assert body["todayTask"]["status"] == "done"
+    assert body["todayTask"]["streakDays"] >= 1
+    # 无 today_task 的目标，title/question 可为 null（前端 ?? 兜底）
+    assert body["todayTask"]["title"] is None
+    assert body["streakDays"] >= 1
+
+
+def test_checkin_goal_with_today_task_preserves_fields(client, auth_headers):
+    """回归：已配置今日任务的目标，打卡后 title/question 应被保留（不被裸状态覆盖）。"""
+    create = client.post(
+        "/api/goals",
+        headers=auth_headers,
+        json={"title": "每日背单词", "type": "short",
+              "todayTask": {"title": "单词", "question": "背了没有？", "status": "none"},
+              "actions": [{"title": "背 20 个"}]},
+    )
+    gid = create.json()["id"]
+
+    resp = client.post(
+        f"/api/goals/{gid}/checkin",
+        headers=auth_headers,
+        json={"status": "done"},
+    )
+    assert resp.status_code == 200
+    tt = resp.json()["todayTask"]
+    assert tt["title"] == "单词"
+    assert tt["question"] == "背了没有？"
+    assert tt["status"] == "done"

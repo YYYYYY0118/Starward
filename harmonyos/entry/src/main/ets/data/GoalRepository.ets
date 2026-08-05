@@ -11,6 +11,9 @@ import {
   ParkItem,
   AlertItem,
   TodayStatus,
+  CheckinDayStatus,
+  CheckinDayGoal,
+  CheckinDay,
   GoalDraftCreate,
   Deviation,
   WeeklyReport,
@@ -65,6 +68,13 @@ export interface GoalRepository {
   // —— 今日打卡状态（源真相在仓库，本地 preferences 持久化）——
   getTodayStatus(goalId: string): TodayStatus;
   setTodayStatus(goalId: string, status: TodayStatus): void;
+  // —— 历史打卡聚合（方案 Y 历史视图）：服务端为真相，按月拉取供顶部圆点条与日历使用 ——
+  // 拉取 [from, to] 区间（YYYY-MM-DD）的每日聚合 + 各目标明细，落本地缓存并通知刷新。
+  fetchCheckinHistory(from: string, to: string): Promise<void>;
+  // 取某天聚合状态（'done'|'partial'|'none'）；未拉取/无记录返回 undefined
+  getCheckinDayStatus(dateStr: string): CheckinDayStatus | undefined;
+  // 取某天各目标打卡明细（点开日格看详情）；无记录返回空数组
+  getCheckinDayGoals(dateStr: string): CheckinDayGoal[];
   // —— 日检视卡片级联进度写入（Task#100 本地版；Task#101 改调 POST /api/goals/{id}/progress）——
   // 叶子 m 进度：可变改 m.progress + notify（UI 经 snapshot 重渲刷新）
   setMilestoneProgress(goalId: string, krIdx: number, mIdx: number, progress: number): void;
@@ -113,6 +123,8 @@ class MockGoalRepository implements GoalRepository {
   ];
   private _weeklyReport: WeeklyReport | null = null;
   private _weeklyMarkedWeekStart: string = ''; // 本周是否已生成（内存防重，配合后端同周 upsert）
+  // 历史打卡缓存（dateStr -> CheckinDay）；Mock 无后端，保持空，前端降级为全 'none'
+  private _history: Map<string, CheckinDay> = new Map<string, CheckinDay>();
   private _allBadges: string[] = allBadges;
   private _reminderOptions: string[] = reminderOptions;
   private _today: TodayStatusStore = new TodayStatusStore();
@@ -208,6 +220,56 @@ class MockGoalRepository implements GoalRepository {
     this._today.set(goalId, status);
     this._todayVersion++;
     this.notify();
+    // 方案 Y（A 路线）：接通后端打卡落库（POST /{id}/checkin），服务端为真相、跨设备一致。
+    // 仅 Http 模式发请求（Mock 模式 _useMock 短路）；失败不影响即时交互。
+    if (!_useMock) {
+      this._api.postCheckin(String(goalId), status)
+        .then((serverGoal: Goal): void => { this._applyCheckinGoal(goalId, serverGoal); })
+        .catch((_e: Object): void => {
+          // 落库失败留待下次启动与后端真值对齐
+        });
+    }
+  }
+
+  // 历史打卡聚合：Mock 无后端，缓存恒空（前端降级全 'none'）；Http 实现会真实拉取回填。
+  async fetchCheckinHistory(from: string, to: string): Promise<void> {
+    if (_useMock) {
+      return; // Mock 无后端
+    }
+    try {
+      const dto = await this._api.getCheckinHistory(from, to);
+      this._history.clear();
+      for (const d of dto.days) {
+        this._history.set(d.date, {
+          date: d.date,
+          status: d.status as CheckinDayStatus,
+          goals: d.goals as CheckinDayGoal[]
+        });
+      }
+      this.notify();
+    } catch (_e) {
+      // 拉取失败不阻塞主流程
+    }
+  }
+
+  getCheckinDayStatus(dateStr: string): CheckinDayStatus | undefined {
+    return this._history.get(dateStr)?.status;
+  }
+
+  getCheckinDayGoals(dateStr: string): CheckinDayGoal[] {
+    return this._history.get(dateStr)?.goals ?? [];
+  }
+
+  // 打卡落库后回填打卡相关字段（streakDays / todayTask），避免覆盖本地其它状态。
+  private _applyCheckinGoal(goalId: string, serverGoal: Goal): void {
+    const idx: number = this._goals.findIndex((x: Goal): boolean => String(x.id) === String(goalId));
+    if (idx < 0) {
+      return;
+    }
+    const base: Goal = this._goals[idx];
+    base.streakDays = typeof serverGoal.streakDays === 'number' ? serverGoal.streakDays : base.streakDays;
+    base.todayTask = serverGoal.todayTask ?? base.todayTask;
+    this.notify();
   }
 
   setMilestoneProgress(goalId: string, krIdx: number, mIdx: number, progress: number): void {
@@ -275,6 +337,8 @@ class HttpGoalRepository implements GoalRepository {
   private _weeklyReport: WeeklyReport | null = null;
   private _weeklyMarkedWeekStart: string = '';
   private _allBadges: string[] = [];
+  // 历史打卡缓存（dateStr -> CheckinDay）：fetchCheckinHistory 拉取后回填，供圆点条/日历读
+  private _history: Map<string, CheckinDay> = new Map<string, CheckinDay>();
   // 收星时刻候选是固定产品配置：用种子常量初始化，保证首帧就有选项、不依赖网络/后端；
   // 后端若返回非空的用户自定义列表才覆盖（见 bootstrap）。
   private _reminderOptions: string[] = reminderOptions;
@@ -419,6 +483,56 @@ class HttpGoalRepository implements GoalRepository {
     this._today.set(goalId, status);
     this._todayVersion++;
     this.notify();
+    // 方案 Y（A 路线）：接通后端打卡落库（POST /{id}/checkin），服务端为真相、跨设备一致。
+    // 仅 Http 模式发请求（Mock 模式 _useMock 短路）；失败不影响即时交互。
+    if (!_useMock) {
+      this._api.postCheckin(String(goalId), status)
+        .then((serverGoal: Goal): void => { this._applyCheckinGoal(goalId, serverGoal); })
+        .catch((_e: Object): void => {
+          // 落库失败留待下次启动与后端真值对齐
+        });
+    }
+  }
+
+  // 历史打卡聚合：Mock 无后端，缓存恒空（前端降级全 'none'）；Http 实现会真实拉取回填。
+  async fetchCheckinHistory(from: string, to: string): Promise<void> {
+    if (_useMock) {
+      return; // Mock 无后端
+    }
+    try {
+      const dto = await this._api.getCheckinHistory(from, to);
+      this._history.clear();
+      for (const d of dto.days) {
+        this._history.set(d.date, {
+          date: d.date,
+          status: d.status as CheckinDayStatus,
+          goals: d.goals as CheckinDayGoal[]
+        });
+      }
+      this.notify();
+    } catch (_e) {
+      // 拉取失败不阻塞主流程
+    }
+  }
+
+  getCheckinDayStatus(dateStr: string): CheckinDayStatus | undefined {
+    return this._history.get(dateStr)?.status;
+  }
+
+  getCheckinDayGoals(dateStr: string): CheckinDayGoal[] {
+    return this._history.get(dateStr)?.goals ?? [];
+  }
+
+  // 打卡落库后回填打卡相关字段（streakDays / todayTask），避免覆盖本地其它状态。
+  private _applyCheckinGoal(goalId: string, serverGoal: Goal): void {
+    const idx: number = this._goals.findIndex((x: Goal): boolean => String(x.id) === String(goalId));
+    if (idx < 0) {
+      return;
+    }
+    const base: Goal = this._goals[idx];
+    base.streakDays = typeof serverGoal.streakDays === 'number' ? serverGoal.streakDays : base.streakDays;
+    base.todayTask = serverGoal.todayTask ?? base.todayTask;
+    this.notify();
   }
 
   setMilestoneProgress(goalId: string, krIdx: number, mIdx: number, progress: number): void {
@@ -442,12 +556,47 @@ class HttpGoalRepository implements GoalRepository {
     // 仅 Http 模式发请求（Mock 模式无后端，用 _useMock 短路避免无效网络调用）。
     if (!_useMock) {
       this._api.postMilestoneProgress(String(goalId), krIdx, mIdx, clamped)
-        .then((): void => { this.scheduleHealthRefresh(); })
+        .then((serverGoal: Goal): void => { this._applyServerGoal(goalId, serverGoal); })
         .catch((_e: Object): void => {
           // 落库失败不影响即时交互；留待下次启动 / 下拉刷新与后端真值对齐
         });
     }
   }
+  // 方案 Y #131：用服务端确认值精确回填，根治「乐观改本地 + 重拉快照覆盖」回退。
+  // 仅覆盖 krs 进度与整体 progress；health/其它字段以本地为准，不覆盖用户在别处的本地状态。
+  private _applyServerGoal(goalId: string, serverGoal: Goal): void {
+    const idx: number = this._goals.findIndex((x: Goal): boolean => String(x.id) === String(goalId));
+    if (idx < 0 || !serverGoal.krs) {
+      return;
+    }
+    const base: Goal = this._goals[idx];
+    // ArkTS 禁止对象 spread（arkts-no-spread），逐字段构造新引用以触发 ForEach 重渲
+    const merged: Goal = {
+      id: base.id,
+      title: base.title,
+      type: base.type,
+      progress: typeof serverGoal.progress === 'number' ? serverGoal.progress : base.progress,
+      health: base.health,
+      nextAction: base.nextAction,
+      streakDays: base.streakDays,
+      polaris: base.polaris,
+      krs: serverGoal.krs,
+      actions: base.actions,
+      dueDays: base.dueDays,
+      stardust: base.stardust,
+      badges: base.badges,
+      archived: base.archived,
+      todayTask: base.todayTask,
+      startDate: base.startDate,
+      endDate: base.endDate,
+      aiAssessment: base.aiAssessment,
+    };
+    const next: Goal[] = [...this._goals];
+    next[idx] = merged;
+    this._goals = next;
+    this.notify();
+  }
+
 
   toggleAction(goalId: string, actionIdx: number): void {
     // 短期目标行动勾选：翻转 done + notify（computePlanProgress 据此重算目标进度）。
@@ -513,6 +662,9 @@ class BridgeGoalRepository implements GoalRepository {
   getAllBadges(): ReadonlyArray<string> { return this.active().getAllBadges(); }
   getTodayStatus(goalId: string): TodayStatus { return this.active().getTodayStatus(goalId); }
   setTodayStatus(goalId: string, status: TodayStatus): void { this.active().setTodayStatus(goalId, status); }
+  fetchCheckinHistory(from: string, to: string): Promise<void> { return this.active().fetchCheckinHistory(from, to); }
+  getCheckinDayStatus(dateStr: string): CheckinDayStatus | undefined { return this.active().getCheckinDayStatus(dateStr); }
+  getCheckinDayGoals(dateStr: string): CheckinDayGoal[] { return this.active().getCheckinDayGoals(dateStr); }
   setMilestoneProgress(goalId: string, krIdx: number, mIdx: number, progress: number): void { this.active().setMilestoneProgress(goalId, krIdx, mIdx, progress); }
   toggleAction(goalId: string, actionIdx: number): void { this.active().toggleAction(goalId, actionIdx); }
   getTodayVersion(): number { return this.active().getTodayVersion(); }

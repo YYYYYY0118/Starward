@@ -22,6 +22,40 @@ export interface GoalBoardDTO {
   reminderOptions: string[];
 }
 
+// 方案 Y #131：进度写入响应（含回写的 goal，供前端写回即拿真相，根治「重拉快照覆盖」回退）
+export interface ProgressRecordDTO {
+  id: number;
+  goalId: number;
+  krIndex: number | null;
+  milestoneIndex: number | null;
+  progress: number;
+  note: string | null;
+  date: string;
+  createdAt: string;
+  source: string;
+}
+export interface ProgressWriteResponseDTO {
+  record: ProgressRecordDTO;
+  goal: Goal;
+}
+
+// 历史打卡聚合（GET /api/goals/checkin-history）：按天返回整体状态 + 各目标明细
+export interface CheckinDayGoalDTO {
+  goalId: number;
+  title: string;
+  status: string; // none | done | partial | skipped
+}
+export interface CheckinDayDTO {
+  date: string; // YYYY-MM-DD
+  status: string; // done | partial | none
+  goals: CheckinDayGoalDTO[];
+}
+export interface CheckinHistoryDTO {
+  fromDate: string;
+  toDate: string;
+  days: CheckinDayDTO[];
+}
+
 // 后端 /api/chat/deviations 响应契约（camelCase，与真实 HTTP 输出及项目其他 DTO 基准一致）
 // 注意：goalId 为 int，前端收口为 string 以对齐 Goal.id
 export interface DeviationDTO {
@@ -121,13 +155,16 @@ export class GoalApiClient {
     await del('/api/goals/' + String(id));
   }
 
-  // 里程碑进度落库（Task#101 回写 Goal.krs）。best-effort：由调用方 .catch 吞掉失败，不阻塞 UI。
-  async postMilestoneProgress(goalId: string, krIdx: number, mIdx: number, progress: number): Promise<void> {
-    await post('/api/goals/' + String(goalId) + '/progress', {
+  // 里程碑进度落库（Task#101 回写 Goal.krs；方案 Y #131 返回服务端确认的最新 goal）。
+  // source：进度来源标记（manual=详情页 / chat=聊天建议 / checkin=日检视打卡），供后端溯源与防偏离分析。
+  async postMilestoneProgress(goalId: string, krIdx: number, mIdx: number, progress: number, source: string = 'manual'): Promise<Goal> {
+    const resp = await post<ProgressWriteResponseDTO>('/api/goals/' + String(goalId) + '/progress', {
       krIndex: krIdx,
       milestoneIndex: mIdx,
       progress: progress,
+      source: source,
     });
+    return resp.goal;
   }
 
   async postWeeklyReport(): Promise<WeeklyReport> {
@@ -139,6 +176,24 @@ export class GoalApiClient {
       return await get<WeeklyReport>('/api/chat/weekly-report', 15000);
     } catch (_e) {
       return null;
+    }
+  }
+
+  // 日检视打卡落库（接通已有 POST /api/goals/{id}/checkin）：写 checkins 表（user_id/goal_id/check_date/status）。
+  // 返回更新后的 Goal（含 streak_days / today_task），供前端精确回填连续天数与今日状态。
+  async postCheckin(goalId: string, status: string): Promise<Goal> {
+    return post<Goal>('/api/goals/' + String(goalId) + '/checkin', { status: status });
+  }
+
+  // 历史打卡聚合（方案 Y 历史视图）：按月拉取，服务端为真相、跨设备一致。失败降级空数据。
+  async getCheckinHistory(fromDate: string, toDate: string): Promise<CheckinHistoryDTO> {
+    try {
+      return await get<CheckinHistoryDTO>(
+        '/api/goals/checkin-history?from=' + fromDate + '&to=' + toDate,
+        15000
+      );
+    } catch (_e) {
+      return { fromDate: fromDate, toDate: toDate, days: [] };
     }
   }
 }

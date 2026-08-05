@@ -7,6 +7,20 @@ export type GoalType = 'long' | 'short';
 export type Health = 'green' | 'yellow' | 'red';
 export type TodayStatus = 'none' | 'done' | 'partial' | 'skipped';
 
+// 历史打卡聚合（GET /api/goals/checkin-history 响应投影）
+// status：当天活跃目标整体打卡状态（done=全部完成 / partial=有打卡但非全部 / none=无记录或未来）
+export type CheckinDayStatus = 'done' | 'partial' | 'none';
+export interface CheckinDayGoal {
+  goalId: number;
+  title: string;
+  status: TodayStatus; // none | done | partial | skipped（该目标当天打卡状态）
+}
+export interface CheckinDay {
+  date: string; // YYYY-MM-DD
+  status: CheckinDayStatus;
+  goals: CheckinDayGoal[];
+}
+
 // 量化关键结果值（对齐后端 KRValues / camelCase 序列化）
 export interface KRValues {
   startValue: number;
