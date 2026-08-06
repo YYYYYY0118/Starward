@@ -4,7 +4,8 @@
 长目标用 krs（KR+关键步骤），短目标用 actions（行动清单），均为 JSON 列，无需关系预加载。
 """
 import copy
-from datetime import date as _date, timedelta
+from datetime import date as _date, datetime, timedelta
+from zoneinfo import ZoneInfo
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -29,6 +30,13 @@ from app.capabilities.extract_goal import _default_dates
 router = APIRouter(prefix="/goals", tags=["goals"])
 
 _VALID_CHECKIN = {"done", "partial", "skipped"}
+
+# 业务时区（用户所在东八区）。打卡日期统一用业务时区，避免部署机 UTC 导致跨天错位一天。
+BIZ_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def today_biz() -> _date:
+    return datetime.now(BIZ_TZ).date()
 
 
 async def _get_owned_goal(goal_id: int, user: User, db: AsyncSession) -> Goal:
@@ -249,6 +257,7 @@ async def checkin_goal(
             goal_id=goal.id,
             status=payload.status,
             note=payload.note,
+            check_date=today_biz(),
         )
     )
     await db.commit()

@@ -33,8 +33,10 @@ export class TodayStatusStore {
   private _pref: preferences.Preferences | undefined = undefined;
   private _todayStatus: Map<string, TodayStatus> = new Map<string, TodayStatus>();
 
-  init(context: common.Context): void {
+  // onReady：今日状态从 preferences 恢复完成后回调（成功或失败都触发，确保仓库能据此翻正 todayStatusVersion 并重新发布快照）
+  init(context: common.Context, onReady?: () => void): void {
     if (this._pref !== undefined) {
+      onReady?.();
       return; // 仅首次生效
     }
     // getPreferences 是异步的（返回 Promise<Preferences>），必须在 .then 内取实例
@@ -43,9 +45,15 @@ export class TodayStatusStore {
         this._pref = pref;
         const raw: string = pref.getSync('checkin_state', '[]') as string;
         this.restore(raw);
+        if (onReady !== undefined) {
+          onReady();
+        }
       })
       .catch(() => {
-        // 首次无数据或读取失败：忽略，使用内存默认值
+        // 首次无数据或读取失败：忽略，使用内存默认值；仍通知就绪（无状态=未打卡，卡片展开）
+        if (onReady !== undefined) {
+          onReady();
+        }
       });
   }
 
@@ -75,7 +83,9 @@ export class TodayStatusStore {
       this._todayStatus.forEach((st: TodayStatus, key: string) => {
         const parts: string[] = key.split('@');
         const gid: string = parts[0];
-        const rec: CheckinRecord = { goalId: gid, status: st, date: today };
+        // 用 key 中该记录自身的真实日期，避免 set 时把所有历史记录统一刷成"今天"而污染历史
+        const d: string = parts.length > 1 ? parts[1] : today;
+        const rec: CheckinRecord = { goalId: gid, status: st, date: d };
         arr.push(rec);
       });
       const payload: string = JSON.stringify(arr);

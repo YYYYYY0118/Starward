@@ -324,7 +324,9 @@ export struct ChatPage {
   theme: string = 'liquid';
   @StorageLink('persona')
   persona: string = 'gentle'; // 'gentle' 温和陪伴 / 'strict' 严格教练
-  @State checkInIndex: number = 0; // 今日打卡卡片当前展示的计划索引
+  @State checkInIndex: number = 0; // 今日打卡卡片当前展示的计划索引（指向 checkInOrder 显示位次）
+  // 日检视卡片显示顺序：未打卡目标自然索引在前、已打卡在后（方案 Y 纯打卡：优先展示未打卡）
+  @State checkInOrder: number[] = [];
   // 日检视级联进度（Task#100）：去三按钮，改 KR→m 级联 + 滑块
   @State selectedKrIdx: number = 0;       // 当前选中的 KR 索引
   @State selectedMilestoneIdx: number = 0; // 当前选中的里程碑 m 索引；-1 表示 KR 级（该 KR 无 m）
@@ -424,6 +426,11 @@ export struct ChatPage {
         this.maxScrollY = this.messageScroller.currentOffset().yOffset;
         this.showJumpBtn = false;
       }, 800);
+
+    // 兜底初始化：仓库 init 的两帧快照在 EntryAbility.onCreate 已发布完，早于本页 @StorageLink 订阅，
+    // @Watch 不回放初始值 → onSnapshotChange 可能从不触发（打开时不折叠、且每次点选项都被误当成「首次」重置索引）。
+    // 这里在 aboutToAppear 手动跑一次，保证「打开时数据就绪即算首次折叠/排序」必定执行（与 @Watch 双保险，checkInInited 防重入）。
+    this.onSnapshotChange();
   }
 
   // SettingsPage.clearAllData 清空本地偏好(chat_messages='[]')后，经 AppStorage 信号触发本回调，
@@ -462,21 +469,49 @@ export struct ChatPage {
   // P1：rotateStatus / updateTime / statusGoal / statusHealth / statusText 已随状态轮播/时间标签
   // 下沉到 StatusCarousel / TimeLabel 子组件（各自持有 statusIndex/dateTimeStr），本页不再保留这些字段与方法。
 
-  // 上下滑动切换今日打卡卡片
-  swipeCheckIn(dir: number): void {
-    const next: number = this.checkInIndex + dir;
-    if (next >= 0 && next < this.snapshot.goals.length) {
-      this.checkInIndex = next;
+  // 首次数据就绪时初始化级联选中与滑块（bootstrap 异步，aboutToAppear 时可能尚无数据）
+  // 并显示顺序（未打卡优先）/ 默认折叠判定（方案 Y 纯打卡：当天全部已打卡则默认折叠）
+  onSnapshotChange(): void {
+    const goals: ReadonlyArray<Goal> = this.snapshot.goals;
+    if (goals.length === 0) {
+      return;
+    }
+    if (!this.checkInInited) {
+      // 今日状态尚未加载（version<0）时暂缓，避免按空状态误判折叠/排序
+      if (this.snapshot.todayStatusVersion < 0) {
+        return;
+      }
+      this.checkInInited = true;
+      this.rebuildCheckInOrder();
+      this.checkInIndex = 0; // 显示顺序已未打卡优先，0 即首个未打卡目标
+      // 首次打开：仅当所有目标都是「完成态」(done) 才直接收起；partial/skipped 视为未达成 → 展开
+      this.checkInCollapsed = this.allCheckInDoneToday();
       this.resetCheckInSelection();
+      return;
+    }
+    // 已初始化：仅当目标数量变化（增删）时重建显示顺序并夹断索引，避免滑动中乱序跳动
+    if (this.checkInOrder.length !== goals.length) {
+      this.rebuildCheckInOrder();
+      if (this.checkInIndex >= goals.length) {
+        this.checkInIndex = Math.max(0, goals.length - 1);
+        this.resetCheckInSelection();
+      }
     }
   }
 
-  // 首次数据就绪时初始化级联选中与滑块（bootstrap 异步，aboutToAppear 时可能尚无数据）
-  onSnapshotChange(): void {
-    if (!this.checkInInited && this.snapshot.goals.length > 0) {
-      this.checkInInited = true;
-      this.resetCheckInSelection();
+  // 重建日检视卡片显示顺序：未打卡目标（todayStatus==='none'）排在前，已打卡排在后（自然序稳定）
+  rebuildCheckInOrder(): void {
+    const goals: ReadonlyArray<Goal> = this.snapshot.goals;
+    const unchecked: number[] = [];
+    const checked: number[] = [];
+    for (let i: number = 0; i < goals.length; i++) {
+      if (this.currentTodayStatus(goals[i].id) === 'none') {
+        unchecked.push(i);
+      } else {
+        checked.push(i);
+      }
     }
+    this.checkInOrder = unchecked.concat(checked);
   }
 
   // 切换目标/首次就绪时重置级联选中并同步滑块到当前选中节点
@@ -760,8 +795,39 @@ export struct ChatPage {
   // 调用方应先经 hasGoals() 判空；goals 为空时返回 undefined（类型上以 Goal 兼容，运行时由 hasGoals 拦截）
   getCheckInGoal(): Goal {
     const goals: ReadonlyArray<Goal> = this.snapshot.goals;
-    const idx: number = goals.length === 0 ? 0 : this.checkInIndex % goals.length;
-    return goals[idx] ?? goals[0];
+    if (goals.length === 0) {
+      return goals[0];
+    }
+    const order: number[] = this.checkInOrder;
+    // 显示顺序已就绪（长度与 goals 一致）则用排列取目标；否则回退自然序，避免空集/长度错配闪退
+    if (order.length === goals.length) {
+      const pos: number = order[this.checkInIndex % order.length] ?? (this.checkInIndex % goals.length);
+      return goals[pos] ?? goals[0];
+    }
+    return goals[this.checkInIndex % goals.length] ?? goals[0];
+  }
+
+  // 日检视卡片 Swiper 的显示顺序（带回退）：今日状态未就绪、checkInOrder 尚未初始化时，
+  // 退回自然序 0..n-1，避免 Swiper 渲染 0 页导致卡片空白（原单卡片版 getCheckInGoal 有同级保护）
+  checkInDisplayOrder(): number[] {
+    const n: number = this.snapshot.goals.length;
+    if (this.checkInOrder.length === n) {
+      return this.checkInOrder;
+    }
+    const fallback: number[] = [];
+    for (let i: number = 0; i < n; i++) {
+      fallback.push(i);
+    }
+    return fallback;
+  }
+
+  // 日检视 Swiper 每页取目标/今日任务（@Builder 内禁 const，经方法外提，避免在 ForEach 生成器里声明 const 触发 10905209）
+  checkInGoalAt(goalPos: number): Goal {
+    return this.snapshot.goals[goalPos];
+  }
+
+  checkInTaskAt(goalPos: number): TodayTask | undefined {
+    return this.snapshot.goals[goalPos]?.todayTask;
   }
 
   // 是否存在目标（空数据兜底用：避免 getCheckInGoal() 在 Http 空数据时返回 undefined 触发崩溃）
@@ -807,11 +873,12 @@ export struct ChatPage {
     return true;
   }
 
-  // 日检视三按钮点击——纯打卡状态标记（不关联进度）。打卡后若当天全部目标都已打卡，自动折叠日检视卡
-  onCheckInOptionTap(idx: number): void {
-    const status: TodayStatus = this.optionStatus(idx);
-    this.setTodayStatus(this.getCheckInGoal().id, status);
-    if (this.allCheckInCountedToday()) {
+  // 日检视三按钮点击——纯打卡状态标记（不关联进度）。打卡后仅当当天所有目标都「完成」(done) 才自动折叠日检视卡；
+  // partial/skipped 不算完成，保持展开（与首次打开口径一致：必须是全部完成才收起）
+  onCheckInOptionTap(optIdx: number, gid: string): void {
+    const status: TodayStatus = this.optionStatus(optIdx);
+    this.setTodayStatus(gid, status);
+    if (this.allCheckInDoneToday()) {
       this.checkInCollapsed = true;
     }
   }
@@ -824,9 +891,9 @@ export struct ChatPage {
     return idx === 0 ? 'done' : idx === 1 ? 'partial' : 'skipped';
   }
 
-  // 今日打卡选项是否当前已选（三按钮高亮用）
-  isTodayOptionActive(idx: number): boolean {
-    return this.currentTodayStatus(this.getCheckInGoal().id) === this.optionStatus(idx);
+  // 今日打卡选项是否当前已选（三按钮高亮用）；按目标 id 判断（Swiper 每页独立）
+  isTodayOptionActive(optIdx: number, gid: string): boolean {
+    return this.currentTodayStatus(gid) === this.optionStatus(optIdx);
   }
 
 
@@ -1055,52 +1122,32 @@ export struct ChatPage {
     this.setVoiceIdle();
   }
 
-  // 今日打卡卡片（日检视）：上下滑动切换计划，点击按钮设置今日进度
+  // 日检视 Swiper 单页（每目标一页）：标题 + 三按钮。@Builder 内禁 const/let，目标与今日任务经
+  // checkInGoalAt/checkInTaskAt 方法外提，避免在 ForEach 生成器内声明 const 触发 10905209。
   @Builder
-  checkInCard() {
-    // 仅在 hasGoals() 时调用（build() 已判空切到 emptyState），直接渲染完整卡片
+  checkInGoalPage(goalPos: number) {
     Column({ space: 16 }) {
-      // 顶部标签行：日检视 · 目标名 · 连续 N 天（多目标时右侧显示上下切换控件）
+      // 目标名 · 连续 N 天
       Row({ space: 8 }) {
-        Row({ space: 8 }) {
-          Text('日检视')
-            .fontSize(12)
-            .fontColor(uiTokens.accentGold)
-          Text('·')
-            .fontSize(12)
-            .fontColor(uiTokens.accentGoldSoft)
-          Text(this.getCheckInGoal().title)
-            .fontSize(12)
-            .fontColor(uiTokens.accentGold)
-          Text('·')
-            .fontSize(12)
-            .fontColor(uiTokens.accentGoldSoft)
-          Text(`连续 ${this.getCheckInTask()?.streakDays ?? 0} 天`)
-            .fontSize(12)
-            .fontColor(SUCCESS_GREEN)
-        }
-        .layoutWeight(1)
-        .alignItems(VerticalAlign.Center)
-
-        // 多目标时显示位置指示（1/N）；切换由卡片上下滑手势完成，不再用点击箭头
-        if (this.hasMultiGoals()) {
-          Text(`${this.checkInIndex + 1}/${this.snapshot.goals.length}`)
-            .fontSize(12)
-            .fontColor(themeTokens(this.theme).textSecondary)
-            .alignSelf(ItemAlign.Center)
-        }
+        Text(this.checkInGoalAt(goalPos).title)
+          .fontSize(12)
+          .fontColor(uiTokens.accentGold)
+        Text(`连续 ${this.checkInTaskAt(goalPos)?.streakDays ?? 0} 天`)
+          .fontSize(12)
+          .fontColor(SUCCESS_GREEN)
       }
       .width('100%')
+      .alignItems(VerticalAlign.Center)
 
       // 标题 + 表情星
       Row({ space: 8 }) {
         Column({ space: 4 }) {
-          Text(`${this.getCheckInTask()?.title ?? '今日任务'}。`)
+          Text(`${this.checkInTaskAt(goalPos)?.title ?? '今日任务'}。`)
             .fontSize(24)
             .fontWeight(FontWeight.Bold)
             .fontColor(themeTokens(this.theme).textInk)
             .lineHeight(30)
-          Text(this.getCheckInTask()?.question ?? '完成了吗？')
+          Text(this.checkInTaskAt(goalPos)?.question ?? '完成了吗？')
             .fontSize(24)
             .fontWeight(FontWeight.Bold)
             .fontColor(themeTokens(this.theme).textInk)
@@ -1114,54 +1161,67 @@ export struct ChatPage {
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
-      // 级联进度（Task#110）：长期目标单入口 → 底部 Sheet 级联选 KR→m；短期 actions 勾选 + 滑块
-      // 今日打卡三按钮（轻量）：完成 / 做了一部分 / 没做（直接标今日状态，桥接连续天数）
+      // 今日打卡三按钮（轻量）：完成 / 做了一部分 / 没做（按目标 id 标今日状态）
       Row({ space: 10 }) {
-        ForEach(this.todayOptions, (opt: string, idx: number) => {
+        ForEach(this.todayOptions, (opt: string, optIdx: number) => {
           Row() {
             Text(opt)
               .fontSize(14)
-              .fontColor(this.isTodayOptionActive(idx) ? uiTokens.selectedBtnText : themeTokens(this.theme).textInk)
+              .fontColor(this.isTodayOptionActive(optIdx, this.checkInGoalAt(goalPos).id) ? uiTokens.selectedBtnText : themeTokens(this.theme).textInk)
           }
           .height(42)
           .layoutWeight(1)
           .justifyContent(FlexAlign.Center)
-          .backgroundColor(this.isTodayOptionActive(idx) ? uiTokens.selectedBtnBg : themeTokens(this.theme).optionBtnBg)
+          .backgroundColor(this.isTodayOptionActive(optIdx, this.checkInGoalAt(goalPos).id) ? uiTokens.selectedBtnBg : themeTokens(this.theme).optionBtnBg)
           .borderRadius(uiTokens.pillRadius)
           .border({
             width: 0.5,
-            color: this.isTodayOptionActive(idx)
+            color: this.isTodayOptionActive(optIdx, this.checkInGoalAt(goalPos).id)
               ? uiTokens.selectedBtnBg
               : (themeTokens(this.theme).isDark ? uiTokens.btnBorderDark : uiTokens.btnBorderLight)
           })
           .onClick(() => {
-            this.onCheckInOptionTap(idx);
+            this.onCheckInOptionTap(optIdx, this.checkInGoalAt(goalPos).id);
           })
-        }, (opt: string, idx: number) => 'opt_' + idx.toString())
+        }, (opt: string, optIdx: number) => 'opt_' + optIdx.toString())
       }
-      .width('100%')
       .width('100%')
       .alignItems(VerticalAlign.Center)
     }
     .width('100%')
-    .padding({ left: 20, right: 20, top: 18, bottom: 18 })
-      .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
-      .borderRadius(20)
-    .border({ width: 1, color: themeTokens(this.theme).isDark ? uiTokens.cardBorderDark : uiTokens.cardBorderLight })
-    .gesture(
-      PanGesture({ direction: PanDirection.Vertical })
-        .onActionEnd((event: GestureEvent) => {
-          if (Math.abs(event.offsetY) < 40) {
-            return; // 忽略小幅度滑动，避免误触
-          }
-          if (event.offsetY > 0) {
-            this.swipeCheckIn(-1); // 下滑：上一个
-          } else {
-            this.swipeCheckIn(1); // 上滑：下一个
-          }
-        })
-    )
+    .height('100%')
+    .padding({ left: 20, right: 20 })
+    .justifyContent(FlexAlign.Center)
+  }
+
+  // 今日打卡卡片（日检视）：Swiper 纵向轮播多目标，每目标一页（自带上下滑手势 + 切换动画），点击按钮设置今日进度
+  @Builder
+  checkInCard() {
+    // 仅在 hasGoals() 时调用（build() 已判空切到 emptyState），直接渲染完整卡片
+    Column() {
+      // Swiper 纵向：每个目标一页，自带上下滑动手势与页面切换动画（取代原 PanGesture 纯改文字，切换看得见）
+      // 构造函数无参（参数只接受 SwiperController），方向/索引用链式属性；每页经 @Builder checkInGoalPage 渲染（避免 @Builder 内 const）
+      // 去掉顶部标签行 + 底部留白：内容垂直居中，圆点指示器贴右（indicatorStyle.right 越小越靠右）
+      Swiper() {
+        ForEach(this.checkInDisplayOrder(), (goalPos: number) => {
+          this.checkInGoalPage(goalPos)
+        }, (goalPos: number) => 'ci_' + goalPos.toString())
+      }
+      .vertical(true)
+      .index(this.checkInIndex)
+      .height(200)
+      .indicator(true)
+      .indicatorStyle({ right: 4 })
+      .onChange((idx: number) => {
+        this.checkInIndex = idx;
+        this.resetCheckInSelection();
+      })
     }
+    .width('100%')
+    .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
+    .borderRadius(20)
+    .border({ width: 1, color: themeTokens(this.theme).isDark ? uiTokens.cardBorderDark : uiTokens.cardBorderLight })
+  }
 
   // 今日周打卡情况 + 连续 + 星尘（设计稿今日页时间条下方一行）
   // 左：7 个圆点（打卡完成=绿，未打卡=黄，未来星期=灰）+ 下方"一 二 三 四 五 六 日"星期，今天那格显示"今"
@@ -1290,13 +1350,15 @@ export struct ChatPage {
         const d: Date = new Date(year, month - 1, dayIndex);
         const ds: string = this.dateOnly(d);
         const st = goalRepository.getCheckinDayStatus(ds);
+        const isFut: boolean = this.isFutureDate(d);
         cells.push({
           dayNum: dayIndex,
           dateStr: ds,
-          isFuture: this.isFutureDate(d),
+          isFuture: isFut,
           isToday: ds === todayStr,
-          hasGoal: goalRepository.getCheckinDayGoals(ds).length > 0,
-          status: st ?? 'none'
+          // 未来日尚未发生，不该有任何打卡标记：强制无目标、无状态（此前后端对区间内每天都生成 goals 列表，导致 hasGoal 误判 true 画了圆点）
+          hasGoal: isFut ? false : (goalRepository.getCheckinDayGoals(ds).length > 0),
+          status: isFut ? 'none' : (st ?? 'none')
         });
       } else {
         cells.push({ dayNum: 0, dateStr: '', isFuture: false, isToday: false, hasGoal: false, status: 'none' });
@@ -1363,6 +1425,15 @@ export struct ChatPage {
     return $r('app.color.health_yellow');
   }
 
+  // 日历明细专用：只二态——已打卡（done）/ 未打卡（partial·skipped·none 均归未打卡），不显示"没做"
+  calendarStatusLabel(s: TodayStatus): string {
+    return s === 'done' ? '已打卡' : '未打卡';
+  }
+
+  calendarStatusColor(s: TodayStatus): ResourceColor {
+    return s === 'done' ? $r('app.color.health_green') : $r('app.color.health_yellow');
+  }
+
   // 历史月历 Popover（点顶部圆点条弹出）：月视图（‹ 标题 › 翻月，标题可点跳年）+ 日格明细
   @Builder
   calendarPopover() {
@@ -1413,10 +1484,13 @@ export struct ChatPage {
                         ? uiTokens.accentGold
                         : (cell.isFuture ? themeTokens(this.theme).textTertiary : themeTokens(this.theme).textPrimary)
                     )
-                  Circle()
-                    .width(6)
-                    .height(6)
-                    .fill(this.getCellColor(cell))
+                  // 未来日不画打卡圆点：尚未发生，格内只留灰色日期数字，彻底无打卡标记
+                  if (!cell.isFuture) {
+                    Circle()
+                      .width(6)
+                      .height(6)
+                      .fill(this.getCellColor(cell))
+                  }
                 }
               }
               .width('100%')
@@ -1501,9 +1575,9 @@ export struct ChatPage {
               .fontSize(13)
               .fontColor(themeTokens(this.theme).textPrimary)
               .layoutWeight(1)
-            Text(this.statusLabel(g.status))
+            Text(this.calendarStatusLabel(g.status))
               .fontSize(12)
-              .fontColor(this.statusColor(g.status))
+              .fontColor(this.calendarStatusColor(g.status))
           }
           .width('100%')
           .margin({ top: 4 })
@@ -1811,23 +1885,30 @@ export struct ChatPage {
 
         // 今日打卡卡片（日检视）：当天全部目标打卡后自动折叠为小结条（方案 Y 纯打卡）
         if (this.checkInCollapsed && this.allCheckInCountedToday()) {
-          Row({ space: 6 }) {
-            Text('✓')
-              .fontSize(14)
-              .fontColor($r('app.color.health_green'))
-            Text('今日已检视')
-              .fontSize(14)
-              .fontColor(themeTokens(this.theme).textPrimary)
-            Text('· 点按展开')
-              .fontSize(12)
-              .fontColor(themeTokens(this.theme).textTertiary)
+          // 折叠小结条：结构与展开态完全一致（外层 16 外边距 + 内层卡片 20 内边距 + 同款圆角/描边），
+          // 保证折叠与未折叠时卡片矩形与内容左右间距一致（ArkUI 的 padding 只缩内容不缩背景框，故须外层留 16）
+          Row() {
+            Row({ space: 6 }) {
+              Text('✓')
+                .fontSize(14)
+                .fontColor($r('app.color.health_green'))
+              Text('今日已检视')
+                .fontSize(14)
+                .fontColor(themeTokens(this.theme).textPrimary)
+              Text('· 点按展开')
+                .fontSize(12)
+                .fontColor(themeTokens(this.theme).textTertiary)
+            }
+            .width('100%')
+            .padding({ left: 20, right: 20, top: 14, bottom: 14 })
+            .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
+            .borderRadius(20)
+            .border({ width: 1, color: themeTokens(this.theme).isDark ? uiTokens.cardBorderDark : uiTokens.cardBorderLight })
+            .onClick(() => { this.checkInCollapsed = false; })
           }
           .width('100%')
           .margin({ top: 12 })
-          .padding({ left: 16, right: 16, top: 14, bottom: 14 })
-          .linearGradient({ angle: 180, colors: themeTokens(this.theme).cardGrad })
-          .borderRadius(uiTokens.cardRadius)
-          .onClick(() => { this.checkInCollapsed = false; })
+          .padding({ left: 16, right: 16 })
         } else {
           Row() {
             this.checkInCard()
@@ -2506,9 +2587,9 @@ export struct ChatPage {
         // 聚焦刚保存的目标：让日检视卡片即时反映新目标（左滑滚动条由快照 seam 自动刷新）
         // ⑨ .then 回调里 @StorageLink 可能尚未 flush，直接读仓库源取最新长度
         const len: number = goalRepository.getGoals().length;
-        if (len > 0) {
-          this.checkInIndex = len - 1;
-        }
+        this.rebuildCheckInOrder();
+        // 新建目标必为未打卡，重排后落到未打卡组；定位到首张（首个未打卡）以即时聚焦
+        this.checkInIndex = 0;
         this.dismissGoalDraft(m);
         // A3：提交后让 AI 继续输出一段目标总结（流式），替代原 toast
         this.streamGoalSummary(draft);

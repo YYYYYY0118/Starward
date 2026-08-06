@@ -129,7 +129,7 @@ class MockGoalRepository implements GoalRepository {
   private _reminderOptions: string[] = reminderOptions;
   private _today: TodayStatusStore = new TodayStatusStore();
   private _listeners: RepositoryListener[] = [];
-  private _todayVersion: number = 0; // ⑨：打卡版本号，驱动快照 todayStatusVersion
+  private _todayVersion: number = -1; // ⑨：打卡版本号，驱动快照 todayStatusVersion；初值 -1 = 今日状态尚未从 preferences 恢复（未就绪）
 
   getDeviations(): ReadonlyArray<Deviation> {
     return this._deviations;
@@ -155,8 +155,14 @@ class MockGoalRepository implements GoalRepository {
   }
 
   init(context: common.Context): void {
-    this._today.init(context);
-    publishSnapshot(this); // ⑨：首帧快照（种子数据），保三 Tab build 前 AppStorage 已有值
+    // 同步发首帧快照：保三 Tab build 前 AppStorage 已有值；此刻今日状态未恢复 → todayStatusVersion=-1（未就绪）
+    publishSnapshot(this);
+    // 今日状态异步从 preferences 恢复；完成后翻正版本号并重新发布快照，
+    // 让 ChatPage 的 onSnapshotChange 在「状态就绪」后才跑首次折叠判断（否则会读空 Map 误判为未打卡）
+    this._today.init(context, () => {
+      this._todayVersion = 0;
+      publishSnapshot(this);
+    });
   }
 
   async bootstrap(): Promise<void> {
@@ -344,7 +350,7 @@ class HttpGoalRepository implements GoalRepository {
   private _reminderOptions: string[] = reminderOptions;
   private _today: TodayStatusStore = new TodayStatusStore();
   private _listeners: RepositoryListener[] = [];
-  private _todayVersion: number = 0; // ⑨：打卡版本号，驱动快照 todayStatusVersion
+  private _todayVersion: number = -1; // ⑨：打卡版本号，驱动快照 todayStatusVersion；初值 -1 = 今日状态尚未从 preferences 恢复（未就绪）
   private _healthRefreshTimer: number = 0; // 进度变更后防抖刷新 health 的定时器句柄（0=空闲）
 
   getDeviations(): ReadonlyArray<Deviation> {
@@ -382,8 +388,14 @@ class HttpGoalRepository implements GoalRepository {
   }
 
   init(context: common.Context): void {
-    this._today.init(context);
-    publishSnapshot(this); // ⑨：首帧空快照，保三 Tab build 前 AppStorage 已有值
+    // 同步发首帧快照：保三 Tab build 前 AppStorage 已有值；此刻今日状态未恢复 → todayStatusVersion=-1（未就绪）
+    publishSnapshot(this);
+    // 今日状态异步从 preferences 恢复；完成后翻正版本号并重新发布快照，
+    // 让 ChatPage 的 onSnapshotChange 在「状态就绪」后才跑首次折叠判断（否则读空 Map 误判为未打卡）
+    this._today.init(context, () => {
+      this._todayVersion = 0;
+      publishSnapshot(this);
+    });
   }
 
   async bootstrap(): Promise<void> {
