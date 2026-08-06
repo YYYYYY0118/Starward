@@ -187,6 +187,7 @@ class CheckinHistoryResponse(BaseSchema):
     from_date: str
     to_date: str
     days: List[CheckinDay] = []
+    account_streak: int = 0  # 账户级连续绿日：从今天往回数「当天全部活跃目标都完成」的连续天数（今天未打卡不算中断）
 
 
 class ReminderOptionsUpdate(BaseSchema):

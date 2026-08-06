@@ -39,6 +39,91 @@ def today_biz() -> _date:
     return datetime.now(BIZ_TZ).date()
 
 
+# —— 连续天数（连续之光）反推：必须从打卡历史计算，杜绝「只增不减」累加器的虚高/错位 ——
+# 统一口径：从今天往回数；今天尚未打卡不算中断（grace）——若今天非绿/未完成，则从昨天起算。
+
+async def _compute_account_streak(
+    db: AsyncSession, user_id: int, today: _date, max_days: int = 400
+) -> int:
+    """账户级连续绿日：从今天往回数「当天全部活跃目标都 done」的连续天数。
+    今天未打卡不算中断（grace）；过去任何一天未全完成即中断。无活跃目标→0。"""
+    from_d = today - timedelta(days=max_days)
+    goals = (
+        await db.execute(
+            select(Goal.id, Goal.created_at).where(
+                Goal.user_id == user_id, Goal.archived.is_(False)
+            )
+        )
+    ).all()
+    active: List[tuple] = [
+        (g[0], (g[1].date() if g[1] else _date.min)) for g in goals
+    ]
+    if not active:
+        return 0
+    recs = (
+        await db.execute(
+            select(Checkin)
+            .where(
+                Checkin.user_id == user_id,
+                Checkin.check_date >= from_d,
+                Checkin.check_date <= today,
+            )
+            .order_by(Checkin.id.asc())
+        )
+    ).scalars().all()
+    latest: dict = {}
+    for c in recs:
+        if c.goal_id is None or c.check_date is None:
+            continue
+        latest[(c.check_date, c.goal_id)] = c.status
+
+    def is_green(day: _date) -> bool:
+        denom = [g for g in active if g[1] <= day]
+        if not denom:
+            return False
+        for (gid, _c) in denom:
+            if latest.get((day, gid)) != "done":
+                return False
+        return True
+
+    d = today
+    if not is_green(d):
+        d = d - timedelta(days=1)  # grace：今天未全完成→从昨天起算
+    streak = 0
+    while is_green(d):
+        streak += 1
+        d = d - timedelta(days=1)
+    return streak
+
+
+async def _compute_goal_streak(
+    db: AsyncSession, user_id: int, goal_id: int, today: _date, max_days: int = 400
+) -> int:
+    """单目标连续完成天数：从今天往回数该目标 status=='done' 的连续天数（今天未打不算中断）。"""
+    from_d = today - timedelta(days=max_days)
+    recs = (
+        await db.execute(
+            select(Checkin.check_date, Checkin.status)
+            .where(
+                Checkin.user_id == user_id,
+                Checkin.goal_id == goal_id,
+                Checkin.check_date >= from_d,
+                Checkin.check_date <= today,
+            )
+            .order_by(Checkin.check_date.desc())
+        )
+    ).all()
+    done_dates = {r[0] for r in recs if r[1] == "done" and r[0] is not None}
+    if not done_dates:
+        return 0
+    d = today if today in done_dates else today - timedelta(days=1)  # grace
+    streak = 0
+    while d in done_dates:
+        streak += 1
+        d = d - timedelta(days=1)
+    return streak
+
+
 async def _get_owned_goal(goal_id: int, user: User, db: AsyncSession) -> Goal:
     goal = (
         await db.execute(
@@ -183,7 +268,12 @@ async def checkin_history(
             st_agg = "none"
         days.append(CheckinDay(date=d_iso, status=st_agg, goals=detail))
         d = d + timedelta(days=1)
-    return CheckinHistoryResponse(from_date=from_date, to_date=to_date, days=days)
+
+    # 账户级连续绿日：从打卡历史反推（与 from/to 区间无关，始终以今天为终点、含 grace）
+    account_streak = await _compute_account_streak(db, current_user.id, today_biz())
+    return CheckinHistoryResponse(
+        from_date=from_date, to_date=to_date, days=days, account_streak=account_streak
+    )
 
 
 @router.get("/{goal_id}", response_model=GoalSchema)
@@ -244,13 +334,6 @@ async def checkin_goal(
         )
     goal = await _get_owned_goal(goal_id, current_user, db)
 
-    tt = dict(goal.today_task or {})
-    tt["status"] = payload.status
-    if payload.status == "done":
-        goal.streak_days += 1
-        tt["streakDays"] = goal.streak_days
-    goal.today_task = tt
-
     db.add(
         Checkin(
             user_id=current_user.id,
@@ -260,6 +343,15 @@ async def checkin_goal(
             check_date=today_biz(),
         )
     )
+    await db.flush()  # 让刚写入的打卡记录对下方连胜反推查询可见
+
+    tt = dict(goal.today_task or {})
+    tt["status"] = payload.status
+    # 单目标连续完成天数：从打卡历史反推（含 grace：今天未打不算中断），取代只增不减的累加器
+    goal.streak_days = await _compute_goal_streak(db, current_user.id, goal.id, today_biz())
+    tt["streakDays"] = goal.streak_days
+    goal.today_task = tt
+
     await db.commit()
     await db.refresh(goal)
     return goal

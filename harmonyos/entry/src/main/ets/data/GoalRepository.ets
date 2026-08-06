@@ -75,6 +75,8 @@ export interface GoalRepository {
   getCheckinDayStatus(dateStr: string): CheckinDayStatus | undefined;
   // 取某天各目标打卡明细（点开日格看详情）；无记录返回空数组
   getCheckinDayGoals(dateStr: string): CheckinDayGoal[];
+  // 账户级连续绿日（后端反推：从今天往回数「当天全部活跃目标都完成」的连续天数，今天未打卡不算中断）
+  getAccountStreak(): number;
   // —— 日检视卡片级联进度写入（Task#100 本地版；Task#101 改调 POST /api/goals/{id}/progress）——
   // 叶子 m 进度：可变改 m.progress + notify（UI 经 snapshot 重渲刷新）
   setMilestoneProgress(goalId: string, krIdx: number, mIdx: number, progress: number): void;
@@ -125,6 +127,7 @@ class MockGoalRepository implements GoalRepository {
   private _weeklyMarkedWeekStart: string = ''; // 本周是否已生成（内存防重，配合后端同周 upsert）
   // 历史打卡缓存（dateStr -> CheckinDay）；Mock 无后端，保持空，前端降级为全 'none'
   private _history: Map<string, CheckinDay> = new Map<string, CheckinDay>();
+  private _accountStreak: number = 0; // 账户级连续绿日（Mock 无后端，恒 0；真实值由 Http 版从后端回填）
   private _allBadges: string[] = allBadges;
   private _reminderOptions: string[] = reminderOptions;
   private _today: TodayStatusStore = new TodayStatusStore();
@@ -252,6 +255,7 @@ class MockGoalRepository implements GoalRepository {
           goals: d.goals as CheckinDayGoal[]
         });
       }
+      this._accountStreak = typeof dto.accountStreak === 'number' ? dto.accountStreak : 0;
       this.notify();
     } catch (_e) {
       // 拉取失败不阻塞主流程
@@ -264,6 +268,9 @@ class MockGoalRepository implements GoalRepository {
 
   getCheckinDayGoals(dateStr: string): CheckinDayGoal[] {
     return this._history.get(dateStr)?.goals ?? [];
+  }
+  getAccountStreak(): number {
+    return this._accountStreak;
   }
 
   // 打卡落库后回填打卡相关字段（streakDays / todayTask），避免覆盖本地其它状态。
@@ -345,6 +352,8 @@ class HttpGoalRepository implements GoalRepository {
   private _allBadges: string[] = [];
   // 历史打卡缓存（dateStr -> CheckinDay）：fetchCheckinHistory 拉取后回填，供圆点条/日历读
   private _history: Map<string, CheckinDay> = new Map<string, CheckinDay>();
+  // 账户级连续绿日（后端从打卡历史反推，含 grace：今天未打卡不算中断）：top-right「连续 N 天」展示用
+  private _accountStreak: number = 0;
   // 收星时刻候选是固定产品配置：用种子常量初始化，保证首帧就有选项、不依赖网络/后端；
   // 后端若返回非空的用户自定义列表才覆盖（见 bootstrap）。
   private _reminderOptions: string[] = reminderOptions;
@@ -521,6 +530,7 @@ class HttpGoalRepository implements GoalRepository {
           goals: d.goals as CheckinDayGoal[]
         });
       }
+      this._accountStreak = typeof dto.accountStreak === 'number' ? dto.accountStreak : 0;
       this.notify();
     } catch (_e) {
       // 拉取失败不阻塞主流程
@@ -533,6 +543,9 @@ class HttpGoalRepository implements GoalRepository {
 
   getCheckinDayGoals(dateStr: string): CheckinDayGoal[] {
     return this._history.get(dateStr)?.goals ?? [];
+  }
+  getAccountStreak(): number {
+    return this._accountStreak;
   }
 
   // 打卡落库后回填打卡相关字段（streakDays / todayTask），避免覆盖本地其它状态。
@@ -677,6 +690,7 @@ class BridgeGoalRepository implements GoalRepository {
   fetchCheckinHistory(from: string, to: string): Promise<void> { return this.active().fetchCheckinHistory(from, to); }
   getCheckinDayStatus(dateStr: string): CheckinDayStatus | undefined { return this.active().getCheckinDayStatus(dateStr); }
   getCheckinDayGoals(dateStr: string): CheckinDayGoal[] { return this.active().getCheckinDayGoals(dateStr); }
+  getAccountStreak(): number { return this.active().getAccountStreak(); }
   setMilestoneProgress(goalId: string, krIdx: number, mIdx: number, progress: number): void { this.active().setMilestoneProgress(goalId, krIdx, mIdx, progress); }
   toggleAction(goalId: string, actionIdx: number): void { this.active().toggleAction(goalId, actionIdx); }
   getTodayVersion(): number { return this.active().getTodayVersion(); }

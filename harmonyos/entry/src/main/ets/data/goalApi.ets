@@ -54,6 +54,7 @@ export interface CheckinHistoryDTO {
   fromDate: string;
   toDate: string;
   days: CheckinDayDTO[];
+  accountStreak: number; // 账户级连续绿日：从今天往回数「当天全部活跃目标都完成」的连续天数（今天未打卡不算中断）
 }
 
 // 后端 /api/chat/deviations 响应契约（camelCase，与真实 HTTP 输出及项目其他 DTO 基准一致）
@@ -193,7 +194,7 @@ export class GoalApiClient {
         15000
       );
     } catch (_e) {
-      return { fromDate: fromDate, toDate: toDate, days: [] };
+      return { fromDate: fromDate, toDate: toDate, days: [], accountStreak: 0 };
     }
   }
 }

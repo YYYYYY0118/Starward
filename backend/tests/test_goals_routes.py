@@ -4,6 +4,16 @@
 - short 目标：用 actions 行动清单，不产 krs
 - long 目标：用 krs 关键结果树
 """
+from datetime import datetime, timedelta
+import asyncio
+from zoneinfo import ZoneInfo
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
+from app.models import Checkin, Goal
+
+BIZ_TZ = ZoneInfo("Asia/Shanghai")
+
+
 def test_create_short_goal_uses_actions(client, auth_headers):
     resp = client.post(
         "/api/goals",
@@ -119,3 +129,63 @@ def test_checkin_goal_with_today_task_preserves_fields(client, auth_headers):
     assert tt["title"] == "单词"
     assert tt["question"] == "背了没有？"
     assert tt["status"] == "done"
+
+
+def test_account_streak_grace_and_break(client, auth_headers, db_engine):
+    """连续绿日反推：今天未打卡不算中断（grace），过去任一天未全完成即中断。
+
+    场景：单目标，昨天/前天都 done（绿），今天未打卡 → account_streak 应为 2（从昨天起算）。
+    """
+    gid = 9001
+    today = datetime.now(BIZ_TZ).date()
+    created = datetime(today.year, today.month, today.day) - timedelta(days=30)
+
+    # 直接建目标 + 回日期打卡记录（绕过 POST，便于控制 created_at / check_date）
+    async def _seed():
+        Session = async_sessionmaker(db_engine, expire_on_commit=False)
+        async with Session() as s:
+            s.add(Goal(id=gid, user_id=1, title="连续绿日验证", type="short",
+                       created_at=created))
+            s.add(Checkin(user_id=1, goal_id=gid, status="done",
+                          check_date=today - timedelta(days=2)))
+            s.add(Checkin(user_id=1, goal_id=gid, status="done",
+                          check_date=today - timedelta(days=1)))
+            await s.commit()
+    asyncio.run(_seed())
+
+    # 拉取一段包含今天的历史，断言 account_streak（今天未打卡 → grace 从昨天算 = 2）
+    resp = client.get(
+        f"/api/goals/checkin-history?from={(today - timedelta(days=7)).isoformat()}"
+        f"&to={today.isoformat()}",
+        headers=auth_headers,
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["accountStreak"] == 2, body
+
+
+def test_account_streak_breaks_when_yesterday_missed(client, auth_headers, db_engine):
+    """断更判定：今天未打卡、且昨天也未完成 → 连胜归零。"""
+    gid = 9002
+    today = datetime.now(BIZ_TZ).date()
+    created = datetime(today.year, today.month, today.day) - timedelta(days=30)
+
+    Session = async_sessionmaker(db_engine, expire_on_commit=False)
+
+    async def _seed():
+        async with Session() as s:
+            s.add(Goal(id=gid, user_id=1, title="断更验证", type="short",
+                       created_at=created))
+            # 仅前天 done；昨天、今天都不打卡 → 昨天空缺即中断
+            s.add(Checkin(user_id=1, goal_id=gid, status="done",
+                          check_date=today - timedelta(days=2)))
+            await s.commit()
+    asyncio.run(_seed())
+
+    resp = client.get(
+        f"/api/goals/checkin-history?from={(today - timedelta(days=7)).isoformat()}"
+        f"&to={today.isoformat()}",
+        headers=auth_headers,
+    )
+    assert resp.status_code == 200
+    assert resp.json()["accountStreak"] == 0

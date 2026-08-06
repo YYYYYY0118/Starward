@@ -337,6 +337,8 @@ export struct ChatPage {
   @State pickerStep: string = 'kr';        // 面板当前步：'kr' 选关键结果 | 'm' 选里程碑
   // 方案 Y（纯打卡）：当天所有目标都打卡后，日检视卡自动折叠为小结条；点按可重新展开
   @State checkInCollapsed: boolean = false;
+  // 账户级连续绿日（后端反推）：经 @State 显式回流，避免「行内读非响应式 repository 方法」在异步回填后不重渲
+  @State accountStreak: number = 0;
   // 历史打卡月历（方案 Y 历史视图）：点顶部圆点条弹出 Popover 月历
   @State calendarYear: number = new Date().getFullYear();
   @State calendarMonth: number = new Date().getMonth() + 1; // 1-12
@@ -487,6 +489,9 @@ export struct ChatPage {
       // 首次打开：仅当所有目标都是「完成态」(done) 才直接收起；partial/skipped 视为未达成 → 展开
       this.checkInCollapsed = this.allCheckInDoneToday();
       this.resetCheckInSelection();
+      // 拉取本周打卡历史（回填 _history + 后端反推的 accountStreak）；此前该方法是死代码，
+      // 导致每周圆点与 top-right「连续天数」在打开时都拿不到数据。此处数据就绪时拉一次即可。
+      this.refreshWeekCheckinHistory();
       return;
     }
     // 已初始化：仅当目标数量变化（增删）时重建显示顺序并夹断索引，避免滑动中乱序跳动
@@ -1279,7 +1284,10 @@ export struct ChatPage {
   refreshWeekCheckinHistory(): void {
     const mon: string = mondayOfThisWeekIso();
     const sun: string = this.dateAddDays(mon, 6);
-    goalRepository.fetchCheckinHistory(mon, sun);
+    // 异步回填 _history + 后端反推的 accountStreak；完成后经 @State 回流到 top-right，避免不重渲
+    goalRepository.fetchCheckinHistory(mon, sun)
+      .then((): void => { this.accountStreak = goalRepository.getAccountStreak(); })
+      .catch((): void => {});
   }
 
   // 当前月历所显月份的历史拉取
@@ -1287,7 +1295,10 @@ export struct ChatPage {
     const start: string = this.dateOnly(new Date(this.calendarYear, this.calendarMonth - 1, 1));
     const end: string = this.dateOnly(new Date(this.calendarYear, this.calendarMonth, 0));
     goalRepository.fetchCheckinHistory(start, end)
-      .then((): void => { this.applyCalendarMonth(); })
+      .then((): void => {
+        this.applyCalendarMonth();
+        this.accountStreak = goalRepository.getAccountStreak();
+      })
       .catch((): void => {});
   }
 
@@ -1636,9 +1647,10 @@ export struct ChatPage {
         })
 
       // 右：连续 + 星尘（字号整体调小：标签/单位 11、数字 11）
+      // 连续天数=账户级连续绿日（后端从打卡历史反推：从今天往回数「当天全部目标都完成」的连续天数，今天未打卡不算中断）
       Row({ space: 5 }) {
         Row({ space: 4 }) {
-          Text(`连续 ${this.getCheckInTask()?.streakDays ?? 0} 天`)
+          Text(`连续 ${this.accountStreak} 天`)
             .fontSize(10)
             .fontColor(themeTokens(this.theme).textTertiary)
         }

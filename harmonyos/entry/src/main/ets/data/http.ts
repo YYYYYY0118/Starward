@@ -32,7 +32,7 @@ const ENFORCE_HTTPS: boolean = false;
 //  - ACTIVE_ENV = null  -> 沿用 string.json 的 api_base_url（生产/默认，保持 S2 安全模型）
 //  - 'LOCAL'    -> 本机预览 / 本地 Mac 起后端（localhost:8000）
 //  - 'EMULATOR' -> 模拟器访问宿主机（10.0.2.2:8000，注意不是 192.168.x.x）
-//  - 'LAN'      -> 真机连 Mac 局域网后端（改成你 Mac 实际局域网 IP；此处记 192.168.1.82）
+//  - 'LAN'      -> 真机连 Mac 局域网后端（改成你 Mac 实际局域网 IP；当前 192.168.1.80，DHCP 会变，连不上时先 ifconfig 确认）
 //  - 'REMOTE'   -> 部署服务器（101.133.239.7）
 // 注：预设均为 http:// 明文，仅限内网联调；上架前请将 ACTIVE_ENV 设回 null，由
 //     ENFORCE_HTTPS + string.json(https 域名) 接管，杜绝 JWT 明文。
@@ -47,7 +47,7 @@ interface ApiEnvMap {
 const API_ENVIRONMENTS: ApiEnvMap = {
   LOCAL: 'http://localhost:8000',
   EMULATOR: 'http://10.0.2.2:8000',
-  LAN: 'http://192.168.1.82:8000',
+  LAN: 'http://192.168.1.80:8000',
   REMOTE: 'http://101.133.239.7'
 };
 
