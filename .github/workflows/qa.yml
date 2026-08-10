@@ -31,12 +31,17 @@ jobs:
         # （华为下载中心获取 Linux 版直链，如 commandline-tools-linux-6.1.1.300.zip）。
         # 注意：该包约 1.9GB，CI 下载+解压耗时较长。未配置则跳过，降级为 guardrail grep 级。
         # 若 codelinter 运行报缺 JRE，需额外加 setup-java step。
-        if: ${{ secrets.CODELINTER_LINUX_URL != '' }}
+        # 注意：GitHub Actions 的 step if 表达式不支持 secrets 上下文，故在 shell 内判断。
         run: |
-          curl -L -o /tmp/clt.zip "${{ secrets.CODELINTER_LINUX_URL }}"
-          mkdir -p /opt/harmonyos
-          unzip -q /tmp/clt.zip -d /opt/harmonyos
-          echo "CODELINTER_BIN=$(find /opt/harmonyos -name codelinter -type f | head -1)" >> "$GITHUB_ENV"
+          if [ -n "${{ secrets.CODELINTER_LINUX_URL }}" ]; then
+            curl -L -o /tmp/clt.zip "${{ secrets.CODELINTER_LINUX_URL }}"
+            mkdir -p /opt/harmonyos
+            unzip -q /tmp/clt.zip -d /opt/harmonyos
+            echo "CODELINTER_BIN=$(find /opt/harmonyos -name codelinter -type f | head -1)" >> "$GITHUB_ENV"
+            echo "codelinter 下载完成: $CODELINTER_BIN"
+          else
+            echo "CODELINTER_LINUX_URL 未配置，跳过 codelinter 下载（前端降级为 guardrail grep 级）"
+          fi
 
       - name: Run QA (pytest 非 integration + 前端 guardrail + codelinter)
         # 前端 .ets：guardrail 做 grep 级守门；codelinter（若 CI 已下载）做语义级检查
