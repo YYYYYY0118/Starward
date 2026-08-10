@@ -444,6 +444,83 @@ def g6_test_structure(root: Path, _files: list[Path], report: Report,
 
 
 # ---------------------------------------------------------------------------
+# 规则 G7: ArkTS 铁律 grep（开发阶段自查自动化）
+# ---------------------------------------------------------------------------
+RE_BINDPOPOVER = re.compile(r"""\.bindPopover\s*\(""")
+RE_KIT_PLACEMENT = re.compile(
+    r"""import\s*\{[^}]*Placement[^}]*\}\s*from\s*['"]@kit\.[A-Za-z0-9_.]+['"]""")
+
+
+def g7_arkts_dogma(root: Path, files: list[Path], report: Report,
+                   ignore: set[str]) -> None:
+    """ArkTS 开发阶段铁律 grep（对应 code-reviewer arkts.md Development-Phase Guardrails）。
+
+    只覆盖「确定性高、零误报、会直接编译失败」的写法，避免门禁误阻现存可编译代码：
+      - bindPopover 在 API13 已移除 → ERROR（必须改 bindPopup）
+      - Placement 等全局枚举从 @kit import → ERROR（10605040 类，直接用裸名）
+      - @Builder 函数体内声明 const/let → WARN（解耦反模式，应提为组件级状态/常规方法）
+
+    注：`{} as X`（空对象类型断言）未纳入——项目里 `{} as Goal` 是 @State 初始值的
+    普遍合法写法（ArkTS 对 interface 断言合规，可编译）；grep 无法区分合法 interface
+    断言与误用 class 实例，一律判错会误阻现有代码。如需覆盖请提供具体触发样例。
+    """
+    for f in files:
+        if f.suffix not in SRC_EXTS:
+            continue
+        rel = f.relative_to(root).as_posix()
+        in_builder = False
+        b_depth = 0
+        for i, line in enumerate(read_lines(f), 1):
+            stripped = line.lstrip()
+            is_comment = stripped.startswith("//") or stripped.startswith("*")
+
+            # 进入 @Builder 定义（用单词边界避免误命中 @BuilderParam）
+            if not is_comment and re.search(r"@Builder\b", line):
+                # 单行闭合且体内含 const/let：直接 warn 并结束该 builder
+                if re.search(r"\{[^}]*(const|let)\s+\w+[^}]*\}", line):
+                    if not is_ignored("G7", rel, ignore):
+                        report.warn(rel, i, "G7",
+                                    "@Builder 函数体内不应声明 const/let（应提为组件级 "
+                                    "@State 或常规方法）；ArkTS 编译期可能报 10605092/"
+                                    "解耦反模式")
+                    in_builder = False
+                    continue
+                in_builder = True
+                b_depth = line.count("{") - line.count("}")
+                if b_depth > 0 and re.search(r"\b(const|let)\s+\w+", line):
+                    if not is_ignored("G7", rel, ignore):
+                        report.warn(rel, i, "G7",
+                                    "@Builder 函数体内不应声明 const/let（应提为组件级 "
+                                    "@State 或常规方法）")
+                continue
+
+            if in_builder:
+                if not is_comment:
+                    b_depth += line.count("{") - line.count("}")
+                    if b_depth > 0 and re.search(r"^\s*(const|let)\s+\w+", line):
+                        if not is_ignored("G7", rel, ignore):
+                            report.warn(rel, i, "G7",
+                                        "@Builder 函数体内不应声明 const/let（应提为组件级 "
+                                        "@State 或常规方法）")
+                    if b_depth <= 0:
+                        in_builder = False
+                continue
+
+            # 普通区域：跳过注释行，避免注释里的示例误报
+            if is_comment:
+                continue
+            if RE_BINDPOPOVER.search(line):
+                if not is_ignored("G7", rel, ignore):
+                    report.error(rel, i, "G7",
+                                 "bindPopover 在 API13 已移除，会编译失败；改用 bindPopup")
+            if RE_KIT_PLACEMENT.search(line):
+                if not is_ignored("G7", rel, ignore):
+                    report.error(rel, i, "G7",
+                                 "Placement 是 ArkUI 全局枚举，不可从 @kit import"
+                                 "（触发 10605040 类）；直接用裸名 Placement")
+
+
+# ---------------------------------------------------------------------------
 # 规则注册表
 # ---------------------------------------------------------------------------
 RULES: dict[str, callable] = {
@@ -453,6 +530,7 @@ RULES: dict[str, callable] = {
     "G4": g4_hex8,
     "G5": g5_userinfo_rest,
     "G6": g6_test_structure,
+    "G7": g7_arkts_dogma,
 }
 
 
@@ -461,7 +539,7 @@ RULES: dict[str, callable] = {
 # ---------------------------------------------------------------------------
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Starward 静态守门员（G1-G6）")
+        description="Starward 静态守门员（G1-G7）")
     parser.add_argument("--root", default=None,
                         help="仓库根目录（默认脚本上级目录）")
     parser.add_argument("--staged", action="store_true",

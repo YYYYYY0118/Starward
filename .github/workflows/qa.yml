@@ -1,0 +1,48 @@
+name: QA
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  qa:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: |
+          python -m venv .venv
+          . .venv/bin/activate
+          pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Download HarmonyOS Command Line Tools (Linux) for codelinter
+        # 前端 .ets 语义级检查用华为官方 codelinter（Command Line Tools）。
+        # CI 为 ubuntu，必须使用 Linux 版；请在仓库 Secrets 配置 CODELINTER_LINUX_URL
+        # （华为下载中心获取 Linux 版直链，如 commandline-tools-linux-6.1.1.300.zip）。
+        # 注意：该包约 1.9GB，CI 下载+解压耗时较长。未配置则跳过，降级为 guardrail grep 级。
+        # 若 codelinter 运行报缺 JRE，需额外加 setup-java step。
+        if: ${{ secrets.CODELINTER_LINUX_URL != '' }}
+        run: |
+          curl -L -o /tmp/clt.zip "${{ secrets.CODELINTER_LINUX_URL }}"
+          mkdir -p /opt/harmonyos
+          unzip -q /tmp/clt.zip -d /opt/harmonyos
+          echo "CODELINTER_BIN=$(find /opt/harmonyos -name codelinter -type f | head -1)" >> "$GITHUB_ENV"
+
+      - name: Run QA (pytest 非 integration + 前端 guardrail + codelinter)
+        # 前端 .ets：guardrail 做 grep 级守门；codelinter（若 CI 已下载）做语义级检查
+        run: ./scripts/qa.sh
+        env:
+          CODELINTER_BIN: ${{ env.CODELINTER_BIN }}
+          # 如需跑需真 key 的 integration 测试，注入 secrets 后开启：
+          # QA_INTEGRATION: "1"
+          # VOLCENGINE_API_KEY: ${{ secrets.VOLCENGINE_API_KEY }}
