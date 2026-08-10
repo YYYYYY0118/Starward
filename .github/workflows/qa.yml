@@ -12,6 +12,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Set up Java (codelinter 是 jar，需 JRE)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -29,19 +35,35 @@ jobs:
         # 前端 .ets 语义级检查用华为官方 codelinter（Command Line Tools）。
         # CI 为 ubuntu，必须使用 Linux 版；请在仓库 Secrets 配置 CODELINTER_LINUX_URL
         # （华为下载中心获取 Linux 版直链，如 commandline-tools-linux-6.1.1.300.zip）。
-        # 注意：该包约 1.9GB，CI 下载+解压耗时较长。未配置则跳过，降级为 guardrail grep 级。
-        # 若 codelinter 运行报缺 JRE，需额外加 setup-java step。
-        # 注意：GitHub Actions 的 step if 表达式不支持 secrets 上下文，故在 shell 内判断。
+        # 注意：step if 不支持 secrets 上下文，故在 shell 内判断。
+        # 下载失败（URL 过期/下到登录页）仅降级为 guardrail grep 级（continue-on-error），
+        # 并打出 HTTP 码/文件类型诊断，便于定位，不阻塞整体 QA。
+        continue-on-error: true
         run: |
-          if [ -n "${{ secrets.CODELINTER_LINUX_URL }}" ]; then
-            curl -L -o /tmp/clt.zip "${{ secrets.CODELINTER_LINUX_URL }}"
-            mkdir -p /opt/harmonyos
-            unzip -q /tmp/clt.zip -d /opt/harmonyos
-            echo "CODELINTER_BIN=$(find /opt/harmonyos -name codelinter -type f | head -1)" >> "$GITHUB_ENV"
-            echo "codelinter 下载完成: $CODELINTER_BIN"
-          else
-            echo "CODELINTER_LINUX_URL 未配置，跳过 codelinter 下载（前端降级为 guardrail grep 级）"
+          set +e
+          if [ -z "${{ secrets.CODELINTER_LINUX_URL }}" ]; then
+            echo "CODELINTER_LINUX_URL 未配置，跳过（前端降级为 guardrail grep 级）"
+            exit 0
           fi
+          URL="${{ secrets.CODELINTER_LINUX_URL }}"
+          echo "下载主机: $(echo "$URL" | sed -E 's#https?://([^/]+).*#\1#')"
+          HTTP_CODE=$(curl -fsSL -w "%{http_code}" -o /tmp/clt.zip "$URL" 2>/dev/null)
+          echo "下载 HTTP 状态码: $HTTP_CODE"
+          echo "文件大小(bytes): $(wc -c < /tmp/clt.zip 2>/dev/null || echo unknown)"
+          echo "文件类型: $(file -b /tmp/clt.zip 2>/dev/null || echo unknown)"
+          if [ "$HTTP_CODE" != "200" ] || ! head -c 4 /tmp/clt.zip 2>/dev/null | grep -q 'PK'; then
+            echo "::error::下载内容不是有效 zip（HTTP=$HTTP_CODE，文件头非 PK 签名）。多半是 CODELINTER_LINUX_URL 的 token 过期或被重定向到登录页。请重新复制 Linux 版有效直链并更新仓库 Secret。"
+            exit 1
+          fi
+          mkdir -p /opt/harmonyos
+          unzip -q /tmp/clt.zip -d /opt/harmonyos
+          BIN=$(find /opt/harmonyos -name codelinter -type f | head -1)
+          if [ -z "$BIN" ]; then
+            echo "::error::解压后未找到 codelinter 可执行文件"
+            exit 1
+          fi
+          echo "CODELINTER_BIN=$BIN" >> "$GITHUB_ENV"
+          echo "codelinter 就绪: $BIN"
 
       - name: Run QA (pytest 非 integration + 前端 guardrail + codelinter)
         # 前端 .ets：guardrail 做 grep 级守门；codelinter（若 CI 已下载）做语义级检查
