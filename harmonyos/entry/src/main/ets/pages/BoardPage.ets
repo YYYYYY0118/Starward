@@ -46,9 +46,9 @@ export struct BoardPage {
   // ⑨ 应用级快照：仓库独占写，本页经 @StorageLink 单向读（I6）；派生计数由快照算好，无需本地镜像
   @StorageLink('repoSnapshot')
   snapshot: RepoSnapshot = EMPTY_REPO_SNAPSHOT;
-  @State showDetail: boolean = false;
+  @Link showDetail: boolean;
   @State selectedGoal: Goal = {} as Goal;
-  @State showShortDetail: boolean = false;
+  @Link showShortDetail: boolean;
   @State selectedShortGoal: Goal = {} as Goal;
   @State hangarExpanded: boolean = false;
   @StorageLink('theme')

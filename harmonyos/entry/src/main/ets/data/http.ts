@@ -47,7 +47,7 @@ interface ApiEnvMap {
 const API_ENVIRONMENTS: ApiEnvMap = {
   LOCAL: 'http://localhost:8000',
   EMULATOR: 'http://10.0.2.2:8000',
-  LAN: 'http://192.168.1.80:8000',
+  LAN: 'http://192.168.1.82:8000',
   REMOTE: 'http://101.133.239.7'
 };
 

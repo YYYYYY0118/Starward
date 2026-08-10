@@ -11,8 +11,6 @@
 
 ios-frame.jsx
 support.js
-目标守护-MVP需求文档.md
-目标守护-高保真-iOS-v2.dc.html
 
 # --- 后端：运行/验证产物与依赖 ---
 __pycache__/
@@ -24,4 +22,8 @@ starward.db
 *.db.bak*
 backend/.venv/
 backend/.env
+
+
+# --- 教学：运行/验证产物与依赖 ---
 teaching/
+scripts/github_monitor.py

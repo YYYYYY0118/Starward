@@ -19,6 +19,8 @@ import { promptAction, window } from '@kit.ArkUI';
 @Component
 struct Index {
   @State currentTab: number = 0;
+  @State boardShowDetail: boolean = false;       // 星图页( BoardPage )长期目标详情 Sheet 开关
+  @State boardShowShortDetail: boolean = false;  // 星图页( BoardPage )短期目标详情 Sheet 开关
   @State private ready: boolean = false;
   @State private loadError: string = '';
   @State private showWeeklySheet: boolean = false;
@@ -326,7 +328,7 @@ struct Index {
         }.tabBar(this.tabBar('今日', $r('sys.symbol.checkmark_circle'), $r('sys.symbol.checkmark_circle_fill'), 0, true))
 
         TabContent() {
-          BoardPage()
+          BoardPage({ showDetail: $boardShowDetail, showShortDetail: $boardShowShortDetail })
         }.tabBar(this.tabBar('星图', $r('sys.symbol.star'), $r('sys.symbol.star_fill'), 1, false))
 
         TabContent() {
@@ -336,6 +338,9 @@ struct Index {
       .divider({ strokeWidth: 0 })
       .onChange((index: number) => {
         this.currentTab = index;
+        // 切换 tab 时关闭星图页( BoardPage )的目标详情 Sheet，避免跨 tab 残留覆盖
+        this.boardShowDetail = false;
+        this.boardShowShortDetail = false;
       })
       .backgroundColor(themeTokens(this.theme).pageBg)
       .expandSafeArea()

@@ -206,7 +206,8 @@ export struct StarMap {
       const baseScale: number = it.isFocus ? 1.25 : it.scale;
       const r: number = baseR * baseScale;
       const bb: number = it.isFocus ? Math.min(1, it.bright + 0.35) : it.bright; // 焦点星提亮
-      this.drawNodeStar(ctx, it.sx, it.sy, r, bb);
+      const pp: number = it.progress / 100;
+      this.drawNodePoint(ctx, it.sx, it.sy, r, bb, pp);
 
       if (it.deviating) {
         ctx.beginPath();
@@ -233,14 +234,6 @@ export struct StarMap {
       const statusText: string = it.deviating ? `${shownPct}% · 停滞` : `${shownPct}%`;
       ctx.fillText(statusText, it.sx, it.sy + r + 12 + titleFont * 0.9);
 
-      // 焦点星额外加一圈柔光聚焦环
-      if (it.isFocus) {
-        ctx.beginPath();
-        ctx.arc(it.sx, it.sy, r + 8, 0, 2 * Math.PI);
-        ctx.strokeStyle = 'rgba(232,212,158,0.35)';
-        ctx.lineWidth = 1;
-        ctx.stroke();
-      }
     });
   }
 
@@ -386,6 +379,44 @@ export struct StarMap {
     ctx.globalAlpha = Math.max(0.5, bright * 0.9);
     ctx.beginPath();
     ctx.arc(sx[8], sy[8], R * 0.13, 0, 2 * Math.PI);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  // 目标星光点（替代原四角钻）：纯 2D 柔光晕 + 白热核心；进度越高越明亮、光晕越强、色相暗蓝→亮青白
+  // 北极星仍用 drawNodeStar(暖金立体钻) 保留星星样式，本方法仅服务于环绕的目标光点。
+  private drawNodePoint(ctx: CanvasRenderingContext2D, x: number, y: number, R: number, bright: number, p: number): void {
+    ctx.save();
+    // 基色随进度插值：低进度暗蓝 → 高进度亮青白（色相微移，不撞北极星金）
+    const lowC: number[] = [80, 120, 190];
+    const highC: number[] = [190, 245, 255];
+    const cr: number = Math.round(lowC[0] + (highC[0] - lowC[0]) * p);
+    const cg: number = Math.round(lowC[1] + (highC[1] - lowC[1]) * p);
+    const cb: number = Math.round(lowC[2] + (highC[2] - lowC[2]) * p);
+    const col: string = `${cr},${cg},${cb}`;
+
+    // 1) 外层柔光晕：半径与浓度随进度增强（越明显），整体收紧避免与北极星光晕糊在一起
+    const glowR: number = R * (1.4 + 1.0 * p);
+    const glowA: number = (0.18 + 0.55 * p) * bright;
+    const glow: CanvasGradient = ctx.createRadialGradient(x, y, R * 0.15, x, y, glowR);
+    glow.addColorStop(0, `rgba(${col},${glowA.toFixed(3)})`);
+    glow.addColorStop(0.4, `rgba(${col},${(glowA * 0.4).toFixed(3)})`);
+    glow.addColorStop(1, `rgba(${col},0)`);
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(x, y, glowR, 0, 2 * Math.PI);
+    ctx.fill();
+
+    // 2) 核心光点：白热中心 + 基色外缘，半径随进度微增（整体收紧）
+    const coreR: number = R * (0.36 + 0.20 * p);
+    const core: CanvasGradient = ctx.createRadialGradient(x, y, 0, x, y, coreR);
+    core.addColorStop(0, `rgba(255,255,255,${Math.min(1, bright * 1.15).toFixed(3)})`);
+    core.addColorStop(0.55, `rgba(${col},${bright.toFixed(3)})`);
+    core.addColorStop(1, `rgba(${col},${(bright * 0.45).toFixed(3)})`);
+    ctx.fillStyle = core;
+    ctx.beginPath();
+    ctx.arc(x, y, coreR, 0, 2 * Math.PI);
     ctx.fill();
 
     ctx.restore();
@@ -659,19 +690,12 @@ export struct StarMap {
           if (cnt === 0) {
             return;
           }
-          if (cnt === 1) {
-            // 单星：向左/右滑动都让这颗星绕星轨一整圈回到顶部焦点位（中间）
-            const swipe: number = this.rotation - this.rotationStart; // 本次滑动净弧度（方向）
-            const eps: number = 0.02; // 约 2px 才判为有效滑动，避免误触抖动
-            if (Math.abs(swipe) < eps) {
-              this.rotationTarget = this.rotationStart; // 未明显滑动，停在当前（已是中间）
-            } else {
-              const dir: number = swipe > 0 ? 1 : -1;
-              this.rotationTarget = this.rotationStart + dir * 2 * Math.PI; // 绕一整圈回中间
-            }
-            this.startAnimLoop();
-            return;
-          }
+      if (cnt === 1) {
+        // 单星：拖动多少转多少，松手即停在当前角度（不再默认绕一整圈回中间）
+        this.rotationTarget = this.rotation;
+        this.startAnimLoop();
+        return;
+      }
           // 多星：松手吸附到最近一格（2π/n），缓动把相邻目标转到星轨顶部焦点位
           const step: number = 2 * Math.PI / cnt;
           const k: number = Math.round(this.rotation / step);
